@@ -19,6 +19,7 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unused-parameter")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -Wextra -Werror")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-unused-parameter")
 
+add_subdirectory(pipelines/fire-smoke-detect)
 add_subdirectory(pipelines/ppe)
 add_subdirectory(pipelines/rz)
 add_subdirectory(pipelines/vehicle)
