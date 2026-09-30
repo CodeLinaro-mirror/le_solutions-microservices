@@ -66,6 +66,11 @@ public:
 private:
     static int estimateTokens(const std::string& text_fragment);
 
+    // Walks `byte_offset` backward past any UTF-8 continuation bytes so a
+    // truncation point computed from a raw token/byte estimate never splits
+    // a multi-byte character in half.
+    static int clampToUtf8Boundary(const std::string& text, int byte_offset);
+
     int budget_;
     int remaining_;
     int counted_ = 0;

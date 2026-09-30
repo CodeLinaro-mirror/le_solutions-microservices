@@ -7,9 +7,14 @@
 
 #include "qai_forge/orchestration/IGenerativeOrchestrator.h"
 #include "qai_forge/InternalDTOs.h"
+#include "qai_forge/managers/ModelConfigManager.h"
+#include "qai_forge/backend/IGenerativeBackend.h"
+
+#include "minja/chat-template.hpp"
 
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -77,11 +82,36 @@ private:
 
     void validateRequest(const CreateChatCompletionRequest& request) const;
 
+    /**
+     * Build the compacted context prompt for the inference worker by
+     * rendering the model's own Jinja chat template (via minja) from an
+     * assembled OpenAI-style `messages` array. See the .cpp for the
+     * message-assembly and polyfill-override rationale.
+     *
+     * Requires the resolved model to have a usable Jinja chat template
+     * (ModelConfig::jinja_chat_template, sourced from the bundle's
+     * tokenizer_config.json) — throws GenAIException if initJinjaIfNeeded()
+     * can't compile one, or if rendering itself throws.
+     *
+     * @param has_tool_response Whether the submitted round contains tool output.
+     */
     std::string buildContextPrompt(const ConversationSession& session,
                                    const CreateChatCompletionRequest& request,
                                    int thinking_budget = 0,
                                    int answer_budget = 0,
                                    bool has_tool_response = false) const;
+
+    /**
+     * Lazily compiles the model's Jinja chat template (if any) into
+     * chat_template_, caching the result for the lifetime of this
+     * orchestrator instance (one instance per resident model — see
+     * BackendFactory::createRuntimePair()).
+     *
+     * @return true if a template is available and compiled successfully —
+     *         false means buildContextPrompt() will throw rather than
+     *         render (no legacy fallback).
+     */
+    bool initJinjaIfNeeded(const std::string& model_id) const;
 
     StandardResponse executeBlockingPrepared(
         const qai_forge::GenerationJobInfo& info,
@@ -109,6 +139,13 @@ private:
     void postTurnProcessing(ConversationSession& session,
                             const std::string& model_id,
                             qai_forge::IGenerativeBackend& backend) const;
+
+    // ── Jinja template state (lazily initialized, cached for this instance's
+    // lifetime — one GenieOrchestrator instance per resident model) ──────────
+    mutable std::string jinja_template_;
+    mutable std::unique_ptr<minja::chat_template> chat_template_;
+    mutable bool jinja_initialized_ = false;
+    mutable std::mutex jinja_mutex_;
 };
 
 #endif // QAI_FORGE_BUILD_GENIE

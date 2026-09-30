@@ -80,6 +80,42 @@ std::string normalizeRuntime(const std::string& runtime) {
     return it != aliases.end() ? it->second : runtime;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// loadJinjaChatTemplate — populate ModelConfig::jinja_chat_template /
+// jinja_bos_token from bundle_path/tokenizer_config.json, if present.
+//
+// This is the standard HuggingFace chat template schema (a raw Jinja2 string
+// under the "chat_template" key), shipped by GenieX_qairt/AI-Hub bundles
+// alongside the bundle's other manifest files. It is unrelated to — and
+// deliberately kept separate from — the legacy prefix/suffix ModelConfig::
+// chat_template object populated from metadata.json/geniex.json's "genie."
+// "chat_template" field just above each call site: both can be present in
+// the same bundle at once, since they live in different files with different
+// schemas, not different versions of the same thing.
+//
+// Missing file / missing or empty "chat_template" field / malformed JSON are
+// all treated as "no Jinja template available" — GenieOrchestrator falls
+// back to the legacy prefix/suffix prompt builder in that case, so failures
+// here are logged and swallowed rather than propagated.
+// ─────────────────────────────────────────────────────────────────────────────
+void loadJinjaChatTemplate(ModelConfig& config, const std::string& bundle_path) {
+    const std::string path = bundle_path + "/tokenizer_config.json";
+    if (!fs::exists(path)) return;
+    try {
+        std::ifstream f(path);
+        json tok_cfg = json::parse(f);
+        std::string tmpl = tok_cfg.value("chat_template", "");
+        if (!tmpl.empty()) {
+            config.jinja_chat_template = std::move(tmpl);
+            config.jinja_bos_token = tok_cfg.value("bos_token", "");
+        }
+    } catch (const std::exception& e) {
+        LOG_WARN("[ModelConfigManager] Failed to parse tokenizer_config.json in "
+                 << bundle_path << ": " << e.what());
+        // Leave jinja_chat_template empty — caller falls back to the legacy path.
+    }
+}
+
 bool isSafeRelativePath(const fs::path& path) {
     const fs::path normalized = path.lexically_normal();
     if (normalized.empty() || normalized.is_absolute() || normalized.has_root_name()) {
@@ -701,6 +737,7 @@ std::string ModelConfigManager::processBundle(const std::string& bundle_path,
         patchDialogSamplerConfig(data, bundle_name, relative_file.string());
         applyContextCapping(data, bundle_name, relative_file.string());
         patchHtpPollingConfig(data, bundle_name, relative_file.string());
+        patchPositionalEncodingConfig(data, bundle_name, relative_file.string());
 
         data = rewritePaths(data, bundle_path, output_dir.string());
 
@@ -763,6 +800,30 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
     }
 
     auto pipeline_nodes = genie.value("pipeline", json::object()).value("nodes", json::object());
+
+    // generateVlmGenieConfig() below only copies whichever of these three keys
+    // happen to be present (no error if some are missing), but vlm-engine.cpp's
+    // VlmEngine constructor requires all three via nodes.at(...) — a bundle that
+    // declares genie.supports_vision=true without a complete genie.pipeline.nodes
+    // would otherwise pass metadata parsing and only fail later, inside the VLM
+    // worker subprocess, with a confusing "key 'imageEncoder' not found" error far
+    // from this root cause. Demote to text-only instead, consistent with this
+    // file's and GenieOrchestrator's existing pattern of warning + falling back
+    // rather than hard-failing on incomplete/malformed bundle metadata.
+    if (config.supports_vision) {
+        static const char* kRequiredVlmNodes[] = {"imageEncoder", "lutEncoder", "textGenerator"};
+        bool pipeline_complete = true;
+        for (const char* key : kRequiredVlmNodes) {
+            if (!pipeline_nodes.contains(key)) { pipeline_complete = false; break; }
+        }
+        if (!pipeline_complete) {
+            LOG_WARN("[ModelConfigManager] Bundle at " << bundle_path
+                     << " declares genie.supports_vision=true but genie.pipeline.nodes "
+                        "is missing one or more of imageEncoder/lutEncoder/textGenerator "
+                        "— disabling vision and loading as text-only.");
+            config.supports_vision = false;
+        }
+    }
 
     if (config.model_type == "predictive") {
         auto model_files = metadata.value("model_files", json::object());
@@ -857,6 +918,7 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
 
     config.memory_requirement_mb = calculateMemoryFromBinFiles(bundle_path, metadata.value("model_files", json::object()));
     config.chat_template = genie.value("chat_template", json::object());
+    loadJinjaChatTemplate(config, bundle_path);
 
     if (genie.contains("vision_preprocessing") && !genie["vision_preprocessing"].is_null()) {
         config.vision_preprocessing = genie["vision_preprocessing"];
@@ -1194,6 +1256,12 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
 
     config.mmproj_path = mmproj_resolved;
 
+    // GenieX/HF-manifest pulls don't carry the legacy prefix/suffix chat_template
+    // object (this manifest format has no "genie.chat_template" field at all),
+    // but may still ship a standard tokenizer_config.json alongside geniex.json/
+    // hf_manifest.json — pick up its Jinja chat_template if present.
+    loadJinjaChatTemplate(config, bundle_path);
+
     return {config};
 }
 
@@ -1433,6 +1501,62 @@ void ModelConfigManager::patchHtpPollingConfig(json& data, const std::string& bu
                 }
             }
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// patchPositionalEncodingConfig
+//
+// Rewrites the legacy two-key "positional-encoding" + "local-positional-encoding"
+// object pair (seen in some GenieX-exported bundles) into the single
+// "positional-encoding" array-with-"prefix" shape QAIRT's GenieDialog SDK
+// actually expects — confirmed against the SDK's own bundled
+// examples/Genie/configs/gemma4/gemma4-e2b-htp.json. Without this, GenieDialog
+// rejects "local-positional-encoding" as an unknown key and model load fails
+// entirely ("[LlmEngine] Failed to create dialog config").
+// ─────────────────────────────────────────────────────────────────────────────
+void ModelConfigManager::patchPositionalEncodingConfig(json& data, const std::string& bundle_name,
+                                                        const std::string& filename) {
+    auto patch_node = [&](json& node, const std::string& node_key) {
+        if (!node.is_object()) return;
+        auto engine_it = node.find("engine");
+        if (engine_it == node.end() || !engine_it->is_object()) return;
+        auto& engine = *engine_it;
+        auto model_it = engine.find("model");
+        if (model_it == engine.end() || !model_it->is_object()) return;
+        auto& model = *model_it;
+
+        auto local_it = model.find("local-positional-encoding");
+        if (local_it == model.end()) return;
+        if (model.contains("positional-encoding") && model["positional-encoding"].is_array()) {
+            return;  // already the shape the SDK expects
+        }
+
+        std::string local_prefix = "swa_";
+        if (engine.contains("cache-groups") && engine["cache-groups"].is_array()) {
+            for (const auto& group : engine["cache-groups"]) {
+                if (group.value("longcontext", json::object()).value("type", "") == "sliding-window" &&
+                    group.contains("prefix")) {
+                    local_prefix = group.value("prefix", local_prefix);
+                    break;
+                }
+            }
+        }
+
+        json global_entry = model.value("positional-encoding", json::object());
+        json local_entry = *local_it;
+        local_entry["prefix"] = local_prefix;
+
+        model["positional-encoding"] = json::array({global_entry, local_entry});
+        model.erase("local-positional-encoding");
+
+        LOG_WARN("[ModelConfigManager] Rewrote legacy local-positional-encoding -> "
+                 "positional-encoding[] (prefix=" << local_prefix << ") in "
+                 << bundle_name << "/" << filename << " (" << node_key << ")");
+    };
+
+    for (const auto& key : {"dialog", "text-generator", "text_generator", "textGenerator"}) {
+        if (data.contains(key)) patch_node(data[key], key);
     }
 }
 

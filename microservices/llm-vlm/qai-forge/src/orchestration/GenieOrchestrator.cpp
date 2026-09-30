@@ -17,6 +17,10 @@
 #include "qai_forge/utils/ImageUtils.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/utils/TokenEstimation.h"
+
+#include "minja/minja.hpp"
+#include "minja/chat-template.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <exception>
@@ -139,39 +143,6 @@ std::string messageText(const json& message) {
     return text.str();
 }
 
-std::string renderToolCallsForPrompt(const json& tool_calls) {
-    if (!tool_calls.is_array() || tool_calls.empty()) {
-        return "";
-    }
-
-    std::ostringstream oss;
-    for (const auto& tool_call : tool_calls) {
-        if (!tool_call.is_object()) {
-            continue;
-        }
-        json function = tool_call.value("function", json::object());
-        std::string name = function.value("name", "");
-        if (name.empty()) {
-            continue;
-        }
-
-        json arguments = json::object();
-        std::string raw_arguments = function.value("arguments", "{}");
-        try {
-            arguments = json::parse(raw_arguments);
-        } catch (...) {
-            arguments = raw_arguments;
-        }
-
-        json protocol = {
-            {"name", name},
-            {"arguments", arguments}
-        };
-        oss << "<tool_call>\n" << protocol.dump() << "\n</tool_call>\n";
-    }
-    return oss.str();
-}
-
 std::vector<std::vector<uint8_t>> preprocessImagesToBuffers(
     const json& messages,
     const std::vector<std::vector<uint8_t>>& raw_images,
@@ -292,6 +263,75 @@ std::string buildSingleTurnPrompt(
     return oss.str();
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Jinja-path message transforms (buildContextPrompt() only) — convert
+// messages into the shape the model's own Jinja chat template expects.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Historical assistant tool_calls are stored with function.arguments as a
+// JSON-encoded STRING (see e.g. GemmaAdapter::parseToolCalls(), which does
+// `function["arguments"] = fc_call.value("arguments", json::object()).dump();`
+// to match the client-facing OpenAI response shape). Standard HF chat
+// templates — this one included, confirmed by direct inspection of the real
+// bundle's tokenizer_config.json chat_template — require `arguments` to
+// already be a parsed JSON object/mapping: feeding a string either throws
+// via the template's own raise_exception(), or (with minja's tool-call
+// polyfills disabled, as buildContextPrompt() does — see there for why)
+// is passed through verbatim as an unusable string. Re-parse defensively.
+json normalizeForJinja(const json& msg) {
+    json out = msg;
+    if (out.contains("tool_calls") && out["tool_calls"].is_array()) {
+        for (auto& tool_call : out["tool_calls"]) {
+            if (!tool_call.is_object() || !tool_call.contains("function")) continue;
+            auto& function = tool_call["function"];
+            if (function.contains("arguments") && function["arguments"].is_string()) {
+                try {
+                    function["arguments"] = json::parse(function["arguments"].get<std::string>());
+                } catch (const std::exception& e) {
+                    LOG_WARN("[GenieOrchestrator] Jinja path: failed to re-parse tool_call "
+                             "arguments as JSON, using empty object: " << e.what());
+                    function["arguments"] = json::object();
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Injects `raw_images_count` structured `{"type":"image"}` content parts into
+// the first role=="user" message of `messages` — the current turn's OIP
+// raw_images/images_shm carry image bytes outside of `messages` entirely, so
+// there is no image_url content part to mark their position. Mirrors the
+// legacy path's "inject one marker pair into the current turn's text"
+// behavior (see Qwen3Adapter::preprocessVision()), but with a structured
+// content part instead of a literal vision_start/vision_end string splice —
+// this template hardcodes a single `<|image|>` token per {"type":"image"}
+// part, independent of the tokenizer_config vision_start/vision_end fields
+// the legacy path reads. Pre-existing image_url content parts already in
+// `messages` are left untouched — the template understands them natively.
+json injectVisionParts(json messages, int raw_images_count) {
+    if (raw_images_count <= 0 || !messages.is_array()) {
+        return messages;
+    }
+    for (auto& msg : messages) {
+        if (getStringOrDefault(msg, "role", "") != "user") continue;
+
+        json parts = json::array();
+        for (int i = 0; i < raw_images_count; ++i) {
+            parts.push_back({{"type", "image"}});
+        }
+        if (msg.contains("content") && msg["content"].is_array()) {
+            for (const auto& part : msg["content"]) parts.push_back(part);
+        } else {
+            std::string text = messageText(msg);
+            if (!text.empty()) parts.push_back({{"type", "text"}, {"text", text}});
+        }
+        msg["content"] = std::move(parts);
+        break;
+    }
+    return messages;
+}
+
 } // namespace
 
 // GenieOrchestrator::PreparedState — concrete opaque prepared-state
@@ -364,25 +404,54 @@ void GenieOrchestrator::validateRequest(
 // Slot 4: History queue (recent turns, oldest-first)
 // Slot 5: Current turn (new user/tool messages)
 // ─────────────────────────────────────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// buildContextPrompt — renders the model's own Jinja chat template
+//
+// Folds Slot 1 / 1.25 / 1.5 / 2 / 3 (system prompt, tool-continuation
+// steering, facts, summary) into a single leading system message, because
+// the real Gemma4 canonical template (and standard HF templates generally)
+// only special-cases messages[0] as "the" system turn — any later
+// role=="system" message renders as its own separate turn instead of being
+// merged, confirmed by direct inspection of the template source.
+//
+// There is no free-text reasoning-budget notice ("use at most N tokens...")
+// here — this template only exposes a boolean `enable_thinking` extra_context
+// variable, with no slot for free-text budget instructions.
+//
+// Slot 4 (session.getHistoryMessages()) and Slot 5 (request.messages, minus
+// any system entries) are appended additively — this relies on the same
+// non-overlap invariant createJob() already guarantees: getHistoryMessages()
+// is empty in stateless mode (the full transcript arrives via
+// request.messages) and non-empty in private-memory mode (where
+// request.messages is pre-trimmed to system-only), so no "which mode"
+// branching is needed here.
+//
+// Requires the resolved model to have a usable Jinja chat template — throws
+// GenAIException if initJinjaIfNeeded() can't compile one, or if rendering
+// itself throws. There is no fallback to a different prompt format: a model
+// bundle without a working Jinja chat_template is a configuration problem
+// that should surface as a clear request failure, not silently produce a
+// differently-shaped prompt.
+// ─────────────────────────────────────────────────────────────────────────────
 std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& session,
-                                                   const CreateChatCompletionRequest& request,
-                                                   int thinking_budget,
-                                                   int answer_budget,
-                                                   bool has_tool_response) const {
-    auto& config_mgr = ModelConfigManager::getInstance();
-    json chat_template = config_mgr.getChatTemplate(request.model);
-    const auto& adapter = ModelAdapterFactory::getAdapter(request.model);
+                                                    const CreateChatCompletionRequest& request,
+                                                    int thinking_budget,
+                                                    int answer_budget,
+                                                    bool has_tool_response) const {
+    if (!initJinjaIfNeeded(request.model)) {
+        throw GenAIException(
+            GenAIErrorCode::INFERENCE_FAILED,
+            "Model " + request.model + " has no usable Jinja chat template "
+            "(missing tokenizer_config.json chat_template, or it failed to compile)",
+            500);
+    }
 
-    std::string system_prefix = chat_template.value("system_prefix", "<|system|>\n");
-    std::string system_suffix = chat_template.value("system_suffix", "\n");
-    std::string user_prefix = chat_template.value("user_prefix", "<|user|>\n");
-    std::string user_suffix = chat_template.value("user_suffix", "\n");
-    std::string assistant_prefix = chat_template.value("assistant_prefix", "<|assistant|>\n");
-    std::string assistant_suffix = chat_template.value("assistant_suffix", "\n");
+    // answer_budget has no equivalent in this template (see the free-text
+    // budget notice note above) — only thinking_budget feeds enable_thinking.
+    (void)answer_budget;
+    json tools = request.tools.value_or(json::array());
 
-    std::ostringstream prompt;
-
-    // ── Slot 1: System block (with tool instructions injected by adapter) ──────
+    // ── Leading system message (folds Slot 1 / 1.25 / 1.5 / 2 / 3) ─────────────
     std::string user_system;
     for (const auto& msg : request.messages) {
         if (getStringOrDefault(msg, "role", "") == "system") {
@@ -390,90 +459,120 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
             break;
         }
     }
-    json tools = request.tools.value_or(json::array());
-    std::string system_content = adapter.buildSystemPrompt(chat_template, user_system, tools);
-    if (!system_content.empty()) {
-        prompt << system_prefix << system_content << system_suffix;
-    }
 
-    // ── Slot 1.25: Tool-continuation steering ──────────────────────────────────
+    std::ostringstream sys;
+    bool sys_has_content = false;
+    auto append_sys = [&](const std::string& text) {
+        if (text.empty()) return;
+        if (sys_has_content) sys << "\n\n";
+        sys << text;
+        sys_has_content = true;
+    };
+    append_sys(user_system);
     if (!tools.empty() && tools.is_array() && has_tool_response) {
-        prompt << system_prefix
-               << "[Tool Result Received]: You already have the result of your "
-                  "tool call above. Use it to answer the user's question in "
-                  "plain natural language now. Do NOT output another JSON tool "
-                  "call unless you genuinely need to call a different tool to "
-                  "fully answer the question."
-               << system_suffix;
+        append_sys(
+            "[Tool Result Received]: You already have the result of your "
+            "tool call above. Use it to answer the user's question in "
+            "plain natural language now. Do NOT output another JSON tool "
+            "call unless you genuinely need to call a different tool to "
+            "fully answer the question.");
     }
-
-    // ── Slot 1.5: Budget info (reasoning budget notification) ─────────────────
-    if (thinking_budget > 0 && answer_budget > 0) {
-        prompt << system_prefix
-               << "[Reasoning Budget]: Use at most " << thinking_budget
-               << " tokens for internal thinking and reserve " << answer_budget
-               << " tokens for the final answer. Stop thinking when the "
-               << "thinking budget is used. Do not mention this budget in "
-               << "the final answer."
-               << system_suffix;
-    }
-
-    // ── Slot 2: Persistent facts (key-value pairs extracted from evicted history)
     std::string facts_text = session.formatFacts();
     if (!facts_text.empty()) {
-        prompt << system_prefix << "[Key facts from prior conversation]:\n"
-               << facts_text << system_suffix;
+        append_sys("[Key facts from prior conversation]:\n" + facts_text);
     }
-
-    // ── Slot 3: Episodic summary ──────────────────────────────────────────────
     if (!session.summary_content.empty()) {
-        prompt << system_prefix << "[Summary of previous conversation]: "
-               << session.summary_content << system_suffix;
+        append_sys("[Summary of previous conversation]: " + session.summary_content);
     }
 
-    // ── Slot 4: History queue (messages not yet evicted) ──────────────────────
-    auto clean_messages = session.getHistoryMessages();
-    for (const auto& msg : clean_messages) {
-        std::string role = getStringOrDefault(msg, "role", "");
-        std::string content = messageText(msg);
-        if (role == "user") {
-            prompt << user_prefix << content << user_suffix;
-        } else if (role == "assistant") {
-            prompt << assistant_prefix << content;
-            if (msg.contains("tool_calls")) {
-                prompt << renderToolCallsForPrompt(msg["tool_calls"]);
-	    }
-            prompt << assistant_suffix;
-        } else if (role == "tool") {
-            prompt << user_prefix
-                   << adapter.formatToolResponse(json::array({msg}))
-                   << user_suffix;
-        }
+    json messages = json::array();
+    if (sys_has_content) {
+        messages.push_back({{"role", "system"}, {"content", sys.str()}});
     }
 
-    // ── Slot 5: Current turn ──────────────────────────────────────────────────
-    json processed_messages = adapter.preprocessVision(
-        request.messages, chat_template, static_cast<int>(request.raw_images.size()));
-    for (const auto& msg : processed_messages) {
-        std::string role = getStringOrDefault(msg, "role", "");
-        std::string content = messageText(msg);
-        if (role == "user") {
-            prompt << user_prefix << content << user_suffix;
-        } else if (role == "tool") {
-            prompt << user_prefix << adapter.formatToolResponse(json::array({msg})) << user_suffix;
-        } else if (role == "assistant") {
-            prompt << assistant_prefix << content;
-            if (msg.contains("tool_calls")) {
-                prompt << renderToolCallsForPrompt(msg["tool_calls"]);
-            }
-            prompt << assistant_suffix;
-        }
+    // ── Slot 4: history queue ────────────────────────────────────────────────
+    for (const auto& msg : session.getHistoryMessages()) {
+        messages.push_back(normalizeForJinja(msg));
     }
 
-    // ── Assistant turn start ──────────────────────────────────────────────────
-    prompt << assistant_prefix;
+    // ── Slot 5: current turn ────────────────────────────────────────────────
+    json current_turn = json::array();
+    for (const auto& msg : request.messages) {
+        if (getStringOrDefault(msg, "role", "") == "system") continue;
+        current_turn.push_back(msg);
+    }
+    current_turn = injectVisionParts(std::move(current_turn),
+                                      static_cast<int>(request.raw_images.size()));
+    for (const auto& msg : current_turn) {
+        messages.push_back(normalizeForJinja(msg));
+    }
 
-    return prompt.str();
+    // ── Render ───────────────────────────────────────────────────────────────
+    minja::chat_template_inputs inputs;
+    inputs.messages = std::move(messages);
+    inputs.tools = tools;
+    inputs.add_generation_prompt = true;
+    inputs.extra_context = json::object();
+    inputs.extra_context["enable_thinking"] = (thinking_budget > 0);
+
+    // Disable only the three tool-related polyfills. minja's capability probe
+    // (run once in the chat_template constructor) misdetects this template as
+    // "doesn't natively support tool calls", because it renders arguments as
+    // bare, unquoted `key:value` pairs — a syntax the probe's pattern list
+    // (JSON-quoted keys / `<parameter=X>` XML style) doesn't recognize. With
+    // default polyfills, minja silently replaces ANY message containing
+    // tool_calls with a generic JSON dump instead of the template's real
+    // `<|tool_call>call:NAME{...}<tool_call|>` macro output — without
+    // throwing, so a try/catch fallback would not catch this. Confirmed via a
+    // standalone repro against the real template before writing this code.
+    // The other polyfills (system-role, tool-declarations, typed-content) are
+    // independently confirmed correct for this template and left at their
+    // defaults so other/future bundles that genuinely need them aren't hurt.
+    minja::chat_template_options opts;
+    opts.polyfill_tool_calls = false;
+    opts.polyfill_object_arguments = false;
+    opts.polyfill_tool_responses = false;
+
+    try {
+        return chat_template_->apply(inputs, opts);
+    } catch (const std::exception& e) {
+        throw GenAIException(
+            GenAIErrorCode::INFERENCE_FAILED,
+            "Jinja prompt rendering failed for model=" + request.model +
+                ": " + e.what(),
+            500);
+    }
+}
+
+bool GenieOrchestrator::initJinjaIfNeeded(const std::string& model_id) const {
+    std::lock_guard<std::mutex> lock(jinja_mutex_);
+    if (jinja_initialized_) {
+        return chat_template_ != nullptr;
+    }
+    jinja_initialized_ = true;
+
+    const auto config = ModelConfigManager::getInstance().getModelConfig(model_id);
+    if (!config || config->jinja_chat_template.empty()) {
+        return false;
+    }
+
+    jinja_template_ = config->jinja_chat_template;
+    try {
+        // bos_token is passed as the real token string (e.g. "<bos>"), not
+        // empty — unlike LiteRTLMOrchestrator's usage, this template renders
+        // `{{ bos_token }}` literally at the very top, and the GenIE SDK
+        // expects that literal text in the prompt string (confirmed against
+        // the real bundle's sample_prompt.txt golden reference, which starts
+        // with "<bos>" text).
+        chat_template_ = std::make_unique<minja::chat_template>(
+            jinja_template_, /*bos_token=*/config->jinja_bos_token, /*eos_token=*/"");
+    } catch (const std::exception& e) {
+        LOG_WARN("[GenieOrchestrator] Failed to compile minja chat template for "
+                 << model_id << ": " << e.what());
+        chat_template_.reset();
+        return false;
+    }
+    return true;
 }
 
 // prepare() builds the final prompt, computes the reasoning budget,

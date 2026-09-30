@@ -37,6 +37,18 @@ int ReasoningBudgetTracker::estimateTokens(const std::string& text_fragment) {
     return fragment_tokens;
 }
 
+int ReasoningBudgetTracker::clampToUtf8Boundary(const std::string& text, int byte_offset) {
+    // A UTF-8 continuation byte matches the bit pattern 10xxxxxx. If the
+    // byte sitting at the proposed cut point is a continuation byte, the
+    // cut falls inside a multi-byte character — walk back to that
+    // character's lead byte so it's excluded whole rather than split.
+    while (byte_offset > 0 && byte_offset < static_cast<int>(text.size()) &&
+           (static_cast<unsigned char>(text[byte_offset]) & 0xC0) == 0x80) {
+        --byte_offset;
+    }
+    return byte_offset;
+}
+
 BudgetState ReasoningBudgetTracker::accept(const std::string& text_fragment) {
     if (state_ == BudgetState::COUNTING) {
         int fragment_tokens = estimateTokens(text_fragment);
@@ -75,6 +87,7 @@ int ReasoningBudgetTracker::acceptWithinBudget(const std::string& text_fragment)
     int accepted_chars = std::min(
         static_cast<int>(text_fragment.size()),
         accepted_tokens * 4);
+    accepted_chars = clampToUtf8Boundary(text_fragment, accepted_chars);
     counted_ += accepted_tokens;
     remaining_ = 0;
     state_ = BudgetState::FORCING;

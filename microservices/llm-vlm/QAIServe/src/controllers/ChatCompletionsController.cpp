@@ -247,6 +247,9 @@ void ChatCompletionsController::createChatCompletion(
         if (body.contains("presence_penalty") && !body["presence_penalty"].is_null()) {
             forge_request.presence_penalty = body["presence_penalty"].get<float>();
         }
+        if (body.contains("reasoning_effort") && !body["reasoning_effort"].is_null()) {
+            forge_request.reasoning_effort = body["reasoning_effort"].get<std::string>();
+        }
         if (body.contains("tools") && !body["tools"].is_null()) {
             forge_request.tools = body["tools"];
         }

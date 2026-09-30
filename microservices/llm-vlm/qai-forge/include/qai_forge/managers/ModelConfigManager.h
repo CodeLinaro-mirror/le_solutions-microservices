@@ -53,6 +53,18 @@ struct ModelConfig {
     json chat_template = json::object();    // Chat template config from metadata.json
     std::optional<json> vision_preprocessing; // VLM-specific preprocessing params
 
+    // Raw Jinja2 chat template string from the bundle's tokenizer_config.json
+    // "chat_template" field (standard HuggingFace schema — distinct from the
+    // legacy prefix/suffix `chat_template` object above, which comes from a
+    // different file with a different, GenIE-private schema; the two can and
+    // do coexist in the same bundle). Empty when no tokenizer_config.json is
+    // present or it has no "chat_template" field — callers fall back to the
+    // legacy chat_template object in that case.
+    std::string jinja_chat_template;
+    // tokenizer_config.json "bos_token" (e.g. "<bos>"), passed verbatim into
+    // minja::chat_template's constructor alongside jinja_chat_template.
+    std::string jinja_bos_token;
+
     // Runtime identifier from metadata.json "runtime" field.
     // Used by BackendFactory to select the correct qai_forge::IGenerativeBackend.
     // Defaults to "genie" for backward compatibility with existing bundles
@@ -274,6 +286,14 @@ private:
      */
     static void patchHtpPollingConfig(json& data, const std::string& bundle_name,
                                       const std::string& filename);
+
+    /**
+     * Rewrite legacy "positional-encoding" + "local-positional-encoding" object
+     * pair into the single "positional-encoding" array-with-"prefix" shape
+     * QAIRT's GenieDialog SDK expects.
+     */
+    static void patchPositionalEncodingConfig(json& data, const std::string& bundle_name,
+                                              const std::string& filename);
 
     // ── State ──────────────────────────────────────────────────────────────────
     mutable std::shared_mutex mutex_;

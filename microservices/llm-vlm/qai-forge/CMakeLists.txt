@@ -107,9 +107,10 @@ set(stb_SOURCE_DIR "${STB_SOURCE_DIR}")
 # ── minja (MIT — purpose-built Jinja2 subset for HuggingFace chat templates) ──
 # Used by LiteRTLMOrchestrator::renderPrompt() to render each model's chat
 # template (Jinja2 syntax, as provided by the LiteRT-LM worker's METADATA
-# message) into a flat prompt string. Only needed when LiteRT-LM support is
-# enabled — LiteRTLMOrchestrator.cpp (the only consumer) is compiled behind
-# QAI_FORGE_BUILD_LITERT_LM.
+# message), and by GenieOrchestrator::buildContextPromptJinja() to render a
+# GenIE bundle's tokenizer_config.json "chat_template" the same way. Needed
+# whenever either LiteRT-LM or GenIE support is enabled — fetched once and
+# shared by both.
 # Header-only INTERFACE target — no shared library to build/install/RPATH.
 #
 # NOT fetched during CMake configure. The source must be pre-fetched
@@ -117,15 +118,16 @@ set(stb_SOURCE_DIR "${STB_SOURCE_DIR}")
 # path is in use (Dockerfile RUN step or scripts/build.sh) and its location
 # passed in via -DMINJA_SOURCE_DIR=<path>. This avoids any network/git
 # activity at configure time.
-if(QAI_FORGE_BUILD_LITERT_LM)
+if(QAI_FORGE_BUILD_LITERT_LM OR QAI_FORGE_BUILD_GENIE)
     set(MINJA_SOURCE_DIR "" CACHE PATH "Path to pre-fetched minja source (must contain CMakeLists.txt)")
     if(NOT MINJA_SOURCE_DIR)
         message(FATAL_ERROR
-            "[qai-forge] QAI_FORGE_BUILD_LITERT_LM=ON but MINJA_SOURCE_DIR is not set.\n"
+            "[qai-forge] QAI_FORGE_BUILD_LITERT_LM or QAI_FORGE_BUILD_GENIE is ON but MINJA_SOURCE_DIR is not set.\n"
             "  minja must be pre-fetched (pinned commit 021c2293c187789ef13d56c6cfd89c9b134fd80f)\n"
             "  before configuring qai-forge. Pass:\n"
             "  -DMINJA_SOURCE_DIR=<path-containing-minja/CMakeLists.txt>")
     endif()
+
 
     # minja's own CMakeLists.txt unconditionally does its own
     # FetchContent_Declare(json ...) + FetchContent_MakeAvailable(json).
@@ -420,8 +422,9 @@ endif()
 
 # ── Conditionally add LiteRT-LM generative backend sources ───────────────────
 # LiteRTLMOrchestrator.cpp depends on minja (see the minja FetchContent
-# block above, itself gated on this same flag) — gating these together
-# ensures a non-LiteRT-LM build never pulls in the minja dependency.
+# block above, now gated on QAI_FORGE_BUILD_LITERT_LM OR QAI_FORGE_BUILD_GENIE
+# — GenieOrchestrator.cpp needs it too) — gating these together ensures a
+# build with neither flag set never pulls in the minja dependency.
 if(QAI_FORGE_BUILD_LITERT_LM)
     # LiteRTLMBackend.cpp, LiteRTLMOrchestrator.cpp, and
     # LiteRTLMWorkerManager.cpp have moved into the qaiforge_plugin_litertlm
@@ -607,11 +610,13 @@ if(QAI_FORGE_BUILD_LLAMACPP)
 endif()
 
 # minja is a header-only INTERFACE target — target_link_libraries() alone
-# propagates its include directories automatically. Only needed when
-# LiteRTLMOrchestrator.cpp (the sole consumer) is actually compiled.
-if(QAI_FORGE_BUILD_LITERT_LM)
+# propagates its include directories automatically. Needed whenever either
+# LiteRTLMOrchestrator.cpp or GenieOrchestrator.cpp (the two consumers) is
+# actually compiled.
+if(QAI_FORGE_BUILD_LITERT_LM OR QAI_FORGE_BUILD_GENIE)
     target_link_libraries(qai_forge PRIVATE
         # minja template engine — used by LiteRTLMOrchestrator::renderPrompt()
+        # and GenieOrchestrator::buildContextPromptJinja()
         minja
     )
 endif()
@@ -716,6 +721,7 @@ if(QAI_FORGE_BUILD_GENIE)
     )
     target_link_libraries(qaiforge_plugin_genie PRIVATE
         qai_forge
+        minja
         nlohmann_json::nlohmann_json
         Threads::Threads
     )
