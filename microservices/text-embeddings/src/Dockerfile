@@ -279,18 +279,157 @@ RUN git clone --branch ${FASTRPC_VERSION} --depth 1 https://github.com/quic/fast
     CFLAGS='-UMACHINE_NAME_PATH -DMACHINE_NAME_PATH=\"/run/device-model\"'                         \
             ./configure --prefix=/usr --libdir=/usr/lib                                         && \
     make -j"$(nproc)"                                                                           && \
-    make install
+    make install                                                                                && \
+    install -Dm644 "$(find . -type f -name remote.h -print -quit)" /opt/fastrpc/include/remote.h
+
+
+###############################################
+# Stage 4: amd64 Dependencies Base
+# Adds the amd64 runtime libraries required by the Hexagon QAIC host tool.
+###############################################
+
+FROM --platform=linux/arm64 ubuntu:24.04 AS amd64_deps_ubuntu
+
+RUN <<'AMD64_DEPS'
+set -eu
+
+dpkg --add-architecture amd64
+UBUNTU_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")"
+{
+    echo "deb [arch=amd64] http://archive.ubuntu.com/ubuntu ${UBUNTU_CODENAME} main restricted universe multiverse"
+    echo "deb [arch=amd64] http://archive.ubuntu.com/ubuntu ${UBUNTU_CODENAME}-updates main restricted universe multiverse"
+    echo "deb [arch=amd64] http://archive.ubuntu.com/ubuntu ${UBUNTU_CODENAME}-security main restricted universe multiverse"
+} > /etc/apt/sources.list.d/amd64.list
+if [ -s /etc/apt/sources.list.d/ubuntu.sources ]; then
+    sed -i '/^Types:/i Architectures: arm64' /etc/apt/sources.list.d/ubuntu.sources
+fi
+if [ -s /etc/apt/sources.list ]; then
+    sed -i 's/^deb /deb [arch=arm64] /' /etc/apt/sources.list
+fi
+apt-get update
+apt-get install -y --no-install-recommends \
+    libc6:amd64 libstdc++6:amd64 libgmp10:amd64
+rm -rf /var/lib/apt/lists/*
+AMD64_DEPS
+
+###############################################
+# Stage 5: llama.cpp Builder
+# Builds shared llama.cpp libraries with the Hexagon SDK.
+###############################################
+
+FROM amd64_deps_ubuntu AS llamacpp_builder
+
+ENV LLAMACPP_VERSION=b10182                                                                        \
+    HEXAGON_SDK_VERSION=6.6.0.0                                                                    \
+    HEXAGON_TOOLS_VERSION=19.0.02                                                                  \
+    HEXAGON_ARCH=v73
+
+COPY --from=fastrpc-builder /opt/fastrpc/include/remote.h /usr/include/remote.h
+COPY --from=fastrpc-builder /usr/lib/libcdsprpc.so* /usr/lib/
+
+RUN apt-get update                                                                              && \
+    apt-get install -y --no-install-recommends                                                     \
+            autoconf automake build-essential ca-certificates cmake git libbsd-dev libgomp1        \
+            libtool libyaml-dev m4 ninja-build pkg-config qemu-user-static unzip wget           && \
+    apt-get clean                                                                               && \
+    rm -rf /var/lib/apt/lists/* /var/tmp/*
+
+RUN <<'LLAMACPP_BUILD'
+set -eu
+
+DEPLOY_ROOT=/mnt/deploy/usr
+WORK_DIR=/mnt/work/
+
+mkdir -p "${DEPLOY_ROOT}/lib"
+mkdir -p "${WORK_DIR}"
+
+echo "Building llama.cpp ${LLAMACPP_VERSION} with Hexagon backend"
+
+    wget --no-check-certificate                                                                    \
+            "https://softwarecenter.qualcomm.com/api/download/software/sdks/Hexagon_SDK/Linux/Debian/${HEXAGON_SDK_VERSION}/Hexagon_SDK_Linux.zip" \
+            -O /tmp/hexagon_sdk.zip
+    unzip -q /tmp/hexagon_sdk.zip -d /opt
+    rm /tmp/hexagon_sdk.zip
+
+    wget --no-check-certificate                                                                    \
+            "https://softwarecenter.qualcomm.com/api/download/software/tools/Hexagon_open_access/Linux/ARM64/Debian/${HEXAGON_TOOLS_VERSION}/Hexagon_open_access.Core.${HEXAGON_TOOLS_VERSION}.Linux-ARM64.tar.gz" \
+            -O /tmp/hexagon_tools.tar.gz
+    mkdir -p /opt/hexagon
+    tar -xzf /tmp/hexagon_tools.tar.gz -C /opt/hexagon/
+    rm /tmp/hexagon_tools.tar.gz
+
+    HEXAGON_SDK_ROOT="/opt/Hexagon_SDK/${HEXAGON_SDK_VERSION}"
+    HEXAGON_CMAKE_ROOT="${HEXAGON_SDK_ROOT}/build/cmake"
+    HEXAGON_TOOLS_ROOT=/opt/hexagon
+    export HEXAGON_SDK_ROOT HEXAGON_CMAKE_ROOT HEXAGON_TOOLS_ROOT
+    export PATH="/opt/hexagon/Tools/bin:${PATH}"
+
+    cp /usr/include/remote.h                                                                       \
+            "${HEXAGON_SDK_ROOT}/ipc/fastrpc/remote/ship/UbuntuARM_aarch64/"
+    cp /usr/include/remote.h                                                                       \
+            "${HEXAGON_SDK_ROOT}/ipc/fastrpc/remote/ship/android_aarch64/"                         \
+            2>/dev/null || true
+    sed -i 's/string(FIND ${PREBUILT_LIB_DIR} /string(FIND "${PREBUILT_LIB_DIR}" /g'               \
+        "${HEXAGON_SDK_ROOT}/build/cmake/hexagon_fun.cmake"
+
+    mkdir -p "${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/bin"
+    printf '%s\n'                                                                                  \
+            '#!/bin/sh'                                                                            \
+            "exec qemu-x86_64-static ${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/Ubuntu/qaic \"\$@\""     \
+            > "${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/bin/qaic"
+    chmod +x "${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/bin/qaic"
+
+    git clone --depth 1 --branch "${LLAMACPP_VERSION}"                                             \
+            https://github.com/ggerganov/llama.cpp.git ${WORK_DIR}/llama.cpp
+    sed -i 's/GGML_SCHED_MAX_SPLIT_INPUTS [0-9]*/GGML_SCHED_MAX_SPLIT_INPUTS 256/'                 \
+            ${WORK_DIR}/llama.cpp/ggml/src/ggml-backend.cpp
+
+    cmake -S ${WORK_DIR}/llama.cpp -B ${WORK_DIR}/llama.cpp/build                                  \
+            -DCMAKE_BUILD_TYPE=Release                                                             \
+            -DGGML_HEXAGON=ON                                                                      \
+            -DGGML_NATIVE=OFF                                                                      \
+            -DGGML_BACKEND_DL=OFF                                                                  \
+            -DBUILD_SHARED_LIBS=ON                                                                 \
+            -DLLAMA_BUILD_COMMON=OFF                                                               \
+            -DLLAMA_BUILD_TESTS=OFF                                                                \
+            -DLLAMA_BUILD_EXAMPLES=OFF                                                             \
+            -DLLAMA_BUILD_SERVER=OFF                                                               \
+            -DLLAMA_BUILD_TOOLS=OFF                                                                \
+            -DLLAMA_BUILD_APP=OFF                                                                  \
+            -DHEXAGON_SDK_ROOT="${HEXAGON_SDK_ROOT}"                                               \
+            -DHEXAGON_TOOLS_ROOT="${HEXAGON_TOOLS_ROOT}"                                           \
+            -DHEXAGON_CMAKE_ROOT="${HEXAGON_CMAKE_ROOT}"                                           \
+            -DHEXAGON_ARCH="${HEXAGON_ARCH}"                                                       \
+            -DPREBUILT_LIB_DIR=linux_aarch64                                                       \
+            -DCMAKE_INSTALL_PREFIX="${DEPLOY_ROOT}"                                                \
+            -GNinja
+    cmake --build ${WORK_DIR}/llama.cpp/build -j"$(nproc)"
+    cmake --install ${WORK_DIR}/llama.cpp/build
+
+    if ! find "${DEPLOY_ROOT}/lib" -maxdepth 1 -name '*.so' -print -quit | grep -q .; then
+            find ${WORK_DIR}/llama.cpp/build -name '*.so' -type f                                  \
+            -exec cp {} "${DEPLOY_ROOT}/lib/" \;
+    fi
+    mkdir -p "${DEPLOY_ROOT}/lib/rfsa/adsp"
+    find "${DEPLOY_ROOT}/lib" -maxdepth 1 -name 'libggml-htp-v*.so'                                \
+            -exec cp {} "${DEPLOY_ROOT}/lib/rfsa/adsp/" \;                                         \
+            2>/dev/null || true
+
+rm -rf ${WORK_DIR}/llama.cpp
+
+LLAMACPP_BUILD
 
 #########################
-# Stage 4: Runtime Stage
+# Stage 6: Runtime Stage
 #########################
 
 FROM --platform=linux/arm64 debian:trixie-slim AS service
 WORKDIR /root/app/site-packages
 
 # Installing Runtime dependencies
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends libatomic1 libbsd0 libmd0 libc++1 libc++abi1     && \
+RUN apt-get update                                                                              && \
+    apt-get install -y --no-install-recommends libatomic1 libbsd0 libmd0 libc++1 libc++abi1        \
+            libgomp1                                                                            && \
     rm -rf /var/lib/apt/lists/* /var/tmp/*
 
 # Create directory structure for application and make it world-accessible
@@ -310,6 +449,9 @@ COPY --from=qnn_sdk_downloader /mnt/work/deploy/usr /usr
 # Copy FastRPC libraries for CDSP communication
 COPY --from=fastrpc-builder /usr/lib/libcdsprpc.so* /usr/lib/
 COPY --from=fastrpc-builder /usr/lib/aarch64-linux-gnu/libyaml* /usr/lib/
+
+# Copy the pinned llama.cpp and GGML shared libraries.
+COPY --from=llamacpp_builder /mnt/deploy/usr /usr
 
 # Install python3 as a runtime dependency (pip not needed — venv is pre-built)
 RUN apt-get update                                                                              && \
