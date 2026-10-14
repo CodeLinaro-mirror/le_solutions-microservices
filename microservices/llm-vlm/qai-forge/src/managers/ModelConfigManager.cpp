@@ -94,9 +94,12 @@ std::string normalizeRuntime(const std::string& runtime) {
 // schemas, not different versions of the same thing.
 //
 // Missing file / missing or empty "chat_template" field / malformed JSON are
-// all treated as "no Jinja template available" — GenieOrchestrator falls
-// back to the legacy prefix/suffix prompt builder in that case, so failures
-// here are logged and swallowed rather than propagated.
+// all treated as "no Jinja template available" — GenieOrchestrator has no
+// other way to build a prompt for this model, so every generation request
+// against it will fail with a clear error once that happens (see
+// GenieOrchestrator::buildContextPrompt()). Failures here are only logged,
+// not propagated, so bundle scanning itself still succeeds and other models
+// are unaffected.
 // ─────────────────────────────────────────────────────────────────────────────
 void loadJinjaChatTemplate(ModelConfig& config, const std::string& bundle_path) {
     const std::string path = bundle_path + "/tokenizer_config.json";
@@ -112,7 +115,8 @@ void loadJinjaChatTemplate(ModelConfig& config, const std::string& bundle_path) 
     } catch (const std::exception& e) {
         LOG_WARN("[ModelConfigManager] Failed to parse tokenizer_config.json in "
                  << bundle_path << ": " << e.what());
-        // Leave jinja_chat_template empty — caller falls back to the legacy path.
+        // Leave jinja_chat_template empty — caller will fail requests for
+        // this model with a clear error (no legacy path to fall back to).
     }
 }
 
@@ -823,6 +827,10 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
                         "— disabling vision and loading as text-only.");
             config.supports_vision = false;
         }
+    }
+
+    if (config.supports_vision) {
+        patchVlmImageEncoderVisionParam(metadata, pipeline_nodes, bundle_path, processed_config_dir);
     }
 
     if (config.model_type == "predictive") {
@@ -1557,6 +1565,119 @@ void ModelConfigManager::patchPositionalEncodingConfig(json& data, const std::st
 
     for (const auto& key : {"dialog", "text-generator", "text_generator", "textGenerator"}) {
         if (data.contains(key)) patch_node(data[key], key);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// patchVlmImageEncoderVisionParam
+//
+// Some AI-Hub-published VLM bundles carry a "vision-param": {"height", "width"}
+// override in their image-encoder HTP config, inherited from a Qwen2VL-style
+// generation path even when the model's actual vision encoder consumes plain
+// NCHW pixel_values (not a pre-patchified sequence). QAIRT's own validator
+// (confirmed against examples/Genie/Genie/src/qualla/engines/qnn-htp/
+// nsp-image-model.cpp in the SDK) checks whether height*width appears
+// verbatim as one of the dimensions of the real pixel_values input shape —
+// true for patch-sequence layouts (where it's required and correct), always
+// false for NCHW layouts (where no height*width value can ever equal one of
+// {batch, channels, height, width}). Rather than guessing from the model's
+// name/architecture, replicate that exact check here against the bundle's
+// own declared shape (metadata.json model_files[...].inputs[...].shape) and
+// only drop the field when it would fail validation anyway — a model that
+// genuinely needs it is never touched.
+// ─────────────────────────────────────────────────────────────────────────────
+void ModelConfigManager::patchVlmImageEncoderVisionParam(
+    const json& metadata, const json& pipeline_nodes,
+    const std::string& bundle_name, const std::string& processed_config_dir) {
+    std::string image_encoder_file = pipeline_nodes.value("imageEncoder", "");
+    if (image_encoder_file.empty()) return;
+
+    fs::path config_path = fs::path(processed_config_dir) / image_encoder_file;
+    std::ifstream in(config_path);
+    if (!in) return;
+    json data;
+    try {
+        in >> data;
+    } catch (...) {
+        return;
+    }
+
+    bool modified = false;
+
+    // Image-encoder configs use a single top-level key (e.g. "image-encoder")
+    // naming the node — mirror patchPositionalEncodingConfig's defensive
+    // style of not assuming which key, just checking every top-level object.
+    for (auto& [node_key, node] : data.items()) {
+        if (!node.is_object()) continue;
+        auto engine_it = node.find("engine");
+        if (engine_it == node.end() || !engine_it->is_object()) continue;
+        auto& engine = *engine_it;
+        auto model_it = engine.find("model");
+        if (model_it == engine.end() || !model_it->is_object()) continue;
+        auto& model = *model_it;
+        if (!model.contains("vision-param")) continue;
+
+        auto& vision_param = model["vision-param"];
+        uint64_t height = vision_param.value("height", 0);
+        uint64_t width  = vision_param.value("width", 0);
+        uint64_t product = height * width;
+
+        // Collect every input shape declared for the ctx-bin(s) this node
+        // actually loads, from metadata.json's model_files — the ground
+        // truth for what the compiled graph really expects.
+        std::vector<std::vector<int64_t>> declared_shapes;
+        auto ctx_bins = model.value("binary", json::object()).value("ctx-bins", json::array());
+        auto model_files = metadata.value("model_files", json::object());
+        for (const auto& bin_name : ctx_bins) {
+            if (!bin_name.is_string()) continue;
+            // ctx-bins entries have already been rewritten to absolute paths
+            // by rewritePaths() by the time this runs (processBundle() runs
+            // before parseMetadataJson()) — metadata.json's model_files keys
+            // are bare filenames, so match on the basename.
+            std::string key = fs::path(bin_name.get<std::string>()).filename().string();
+            auto file_it = model_files.find(key);
+            if (file_it == model_files.end()) continue;
+            // Bind to a named variable before calling .items() — the
+            // iteration_proxy it returns holds a pointer back into this
+            // object, and nlohmann::json's range-based-for lifetime
+            // extension only covers the proxy itself, not an intermediate
+            // temporary from .value(...) chained directly into .items().
+            json inputs = file_it->value("inputs", json::object());
+            for (const auto& [input_name, input_spec] : inputs.items()) {
+                if (input_spec.contains("shape") && input_spec["shape"].is_array()) {
+                    declared_shapes.push_back(input_spec["shape"].get<std::vector<int64_t>>());
+                }
+            }
+        }
+
+        bool matches_some_shape = false;
+        for (const auto& shape : declared_shapes) {
+            if (std::find(shape.begin(), shape.end(), static_cast<int64_t>(product)) != shape.end()) {
+                matches_some_shape = true;
+                break;
+            }
+        }
+
+        if (!matches_some_shape && !declared_shapes.empty()) {
+            // image_encoder_file (from genie.pipeline.nodes) has already been
+            // rewritten to an absolute path by rewritePaths() by the time
+            // metadata reaches this function — log config_path directly
+            // rather than re-prefixing it with bundle_name, which would
+            // otherwise double up into a nonsensical concatenated path.
+            LOG_WARN("[ModelConfigManager] Dropping vision-param (height=" << height
+                     << " width=" << width << ") from " << config_path.string()
+                     << " (" << node_key << ") — height*width=" << product
+                     << " does not appear in any declared pixel_values shape; "
+                        "QAIRT would reject this at load time, so this field "
+                        "was likely carried over incorrectly during packaging.");
+            model.erase("vision-param");
+            modified = true;
+        }
+    }
+
+    if (modified) {
+        std::ofstream out(config_path);
+        out << data.dump(2);
     }
 }
 

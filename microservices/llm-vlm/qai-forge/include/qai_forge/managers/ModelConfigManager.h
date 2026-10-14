@@ -295,6 +295,15 @@ private:
     static void patchPositionalEncodingConfig(json& data, const std::string& bundle_name,
                                               const std::string& filename);
 
+    /**
+     * Drop a VLM image-encoder's "vision-param" override when height*width
+     * cannot possibly match the bundle's own declared pixel_values shape
+     * (data-driven — never touches a bundle where the field is actually needed).
+     */
+    static void patchVlmImageEncoderVisionParam(
+        const json& metadata, const json& pipeline_nodes,
+        const std::string& bundle_name, const std::string& processed_config_dir);
+
     // ── State ──────────────────────────────────────────────────────────────────
     mutable std::shared_mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<const ModelConfig>> models_;
