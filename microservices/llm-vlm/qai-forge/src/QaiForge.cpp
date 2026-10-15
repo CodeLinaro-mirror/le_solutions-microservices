@@ -572,6 +572,60 @@ struct QaiForge::Impl {
         return toDecisionResponse(future.get());
     }
 
+    EmbeddingResponse embed(const EmbeddingRequest& request) {
+        const std::string job_id = request.request_id.empty()
+            ? generatedPredictiveJobId()
+            : request.request_id;
+        scheduler::EmbeddingJobContext context{
+            job_id,
+            request.model,
+            request,
+        };
+
+        auto promise =
+            std::make_shared<std::promise<EmbeddingResponse>>();
+        auto future = promise->get_future();
+        auto callback_mutex = std::make_shared<std::mutex>();
+        auto completed = std::make_shared<bool>(false);
+
+        scheduler::EmbeddingCallbacks callbacks;
+        callbacks.on_complete =
+            [promise, callback_mutex, completed](
+                const EmbeddingResponse& response) {
+                setPromiseOnce(
+                    promise,
+                    callback_mutex,
+                    completed,
+                    [&response](std::promise<EmbeddingResponse>& value) {
+                        value.set_value(response);
+                    });
+            };
+        callbacks.on_error =
+            [promise, callback_mutex, completed](const GenAIException& error) {
+                setPromiseOnce(
+                    promise,
+                    callback_mutex,
+                    completed,
+                    [&error](std::promise<EmbeddingResponse>& value) {
+                        value.set_exception(std::make_exception_ptr(error));
+                    });
+            };
+
+        auto job = BackendFactory::createEmbeddingOrchestrator()->createJob(
+            std::move(context), std::move(callbacks));
+        scheduler::EmbeddingScheduleMetadata metadata{
+            job->job_id,
+            job->model_id,
+        };
+        scheduler::EmbeddingRuntimeHandle handle =
+            scheduler_.reserve(metadata);
+        const scheduler::SubmitResult result = handle.submit(job);
+        if (!result.accepted()) {
+            throw submitErrorToException(result);
+        }
+        return future.get();
+    }
+
     void start() {
         std::lock_guard<std::mutex> lock(maintenance_mutex_);
         if (started_) {
@@ -1145,6 +1199,10 @@ TensorInferenceResponse QaiForge::infer(TensorInferenceRequest&& request) {
 
 DecisionResponse QaiForge::decide(DecisionRequest request) {
     return impl_->decide(std::move(request));
+}
+
+EmbeddingResponse QaiForge::embed(const EmbeddingRequest& request) {
+    return impl_->embed(request);
 }
 
 void QaiForge::start() {

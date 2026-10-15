@@ -133,6 +133,10 @@ services:
       - SNPE_DELEGATE=${SNPE_DELEGATE:-dsp}
       - LITERT_HW_ACCELERATORS=${LITERT_HW_ACCELERATORS:-5}
 
+      # Dedicated llama.cpp text-embedding worker (separate from chat).
+      - LLAMACPP_EMBEDDING_WORKER_BINARY=/usr/bin/llamacpp-embedding-worker
+
+      # LiteRT-LM generative AI worker (LLM inference via LiteRT-LM on Qualcomm NPU).
       # LITERT_LM_BACKEND=cpu|gpu|npu explicitly to override.
       - LITERT_LM_DISPATCH_LIB_DIR=${LITERT_LM_DISPATCH_LIB_DIR:-/usr/lib}
 

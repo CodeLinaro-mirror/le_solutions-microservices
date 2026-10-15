@@ -176,6 +176,22 @@ public:
                                           const std::string& user_system,
                                           const json& tools) const = 0;
 
+    // ── Embeddings ─────────────────────────────────────────────────────────────
+
+    /**
+     * Format one input according to this model family's embedding instruction
+     * convention. The default is intentionally a no-op for plain encoders.
+     *
+     * @param text Raw text for one embedding input.
+     * @param task Caller task hint (for example "query" or "document").
+     */
+    virtual std::string formatEmbeddingInstruction(
+        const std::string& text,
+        const std::string& task) const {
+        (void)task;
+        return text;
+    }
+
     // ── Model Identity ─────────────────────────────────────────────────────────
 
     /**

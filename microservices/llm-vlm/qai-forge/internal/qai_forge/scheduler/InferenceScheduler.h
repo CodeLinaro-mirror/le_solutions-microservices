@@ -5,6 +5,7 @@
 
 #include "qai_forge/backend/BackendFactory.h"
 #include "qai_forge/scheduler/CancelResult.h"
+#include "qai_forge/scheduler/EmbeddingModelPool.h"
 #include "qai_forge/scheduler/GenerativeJob.h"
 #include "qai_forge/scheduler/ModelLoadCoordinator.h"
 #include "qai_forge/scheduler/PredictiveModelPool.h"
@@ -40,6 +41,11 @@ struct PredictiveScheduleMetadata {
         qai_forge::RuntimePriority::NORMAL;
 };
 
+struct EmbeddingScheduleMetadata {
+    std::string job_id;
+    std::string model_id;
+};
+
 inline WarmModelPoolConfig defaultPredictivePoolConfig() {
     WarmModelPoolConfig config;
     config.max_queue_depth_per_model = 12;
@@ -49,6 +55,7 @@ inline WarmModelPoolConfig defaultPredictivePoolConfig() {
 struct InferenceSchedulerConfig {
     WarmModelPoolConfig generative_pool_config;
     WarmModelPoolConfig predictive_pool_config = defaultPredictivePoolConfig();
+    WarmModelPoolConfig embedding_pool_config = defaultPredictivePoolConfig();
 };
 
 class GenerativeRuntimeHandle {
@@ -75,6 +82,33 @@ private:
     WarmModelPool* pool_ = nullptr;
     ModelRuntime* runtime_ = nullptr;
     GenerativeScheduleMetadata metadata_;
+    bool active_ = false;
+};
+
+class EmbeddingRuntimeHandle {
+public:
+    EmbeddingRuntimeHandle() = default;
+    ~EmbeddingRuntimeHandle();
+
+    EmbeddingRuntimeHandle(const EmbeddingRuntimeHandle&) = delete;
+    EmbeddingRuntimeHandle& operator=(const EmbeddingRuntimeHandle&) = delete;
+    EmbeddingRuntimeHandle(EmbeddingRuntimeHandle&& other) noexcept;
+    EmbeddingRuntimeHandle& operator=(EmbeddingRuntimeHandle&& other) noexcept;
+
+    SubmitResult submit(EmbeddingJobPtr job);
+    bool valid() const;
+
+private:
+    friend class InferenceScheduler;
+
+    EmbeddingRuntimeHandle(EmbeddingModelPool* pool,
+                           EmbeddingModelRuntime* runtime,
+                           EmbeddingScheduleMetadata metadata) noexcept;
+    void release() noexcept;
+
+    EmbeddingModelPool* pool_ = nullptr;
+    EmbeddingModelRuntime* runtime_ = nullptr;
+    EmbeddingScheduleMetadata metadata_;
     bool active_ = false;
 };
 
@@ -112,7 +146,8 @@ public:
     explicit InferenceScheduler(
         InferenceSchedulerConfig config = {},
         ModelRuntimePairFactory generative_factory = {},
-        PredictiveBackendFactory predictive_factory = {});
+        PredictiveBackendFactory predictive_factory = {},
+        EmbeddingBackendFactory embedding_factory = {});
     ~InferenceScheduler();
 
     InferenceScheduler(const InferenceScheduler&) = delete;
@@ -127,6 +162,8 @@ public:
         const GenerativeScheduleMetadata& metadata);
     PredictiveRuntimeHandle reserve(
         const PredictiveScheduleMetadata& metadata);
+    EmbeddingRuntimeHandle reserve(
+        const EmbeddingScheduleMetadata& metadata);
     std::shared_ptr<ConversationMemoryCoordinator> memoryCoordinator() const;
     CancelResult cancel(const std::string& job_id);
 
@@ -164,6 +201,7 @@ private:
     std::shared_ptr<PlacementAdmissionGateway> placement_context_;
     WarmModelPool generative_pool_;
     PredictiveModelPool predictive_pool_;
+    EmbeddingModelPool embedding_pool_;
 };
 
 } // namespace scheduler

@@ -1,0 +1,183 @@
+// Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+
+#include "qai_forge/worker/LlamaCppEmbeddingWorkerManager.h"
+#include "qai_forge/InternalDTOs.h"
+
+#include <stdexcept>
+#include <cstring>
+#include <cmath>
+#include <utility>
+
+LlamaCppEmbeddingWorkerManager::LlamaCppEmbeddingWorkerManager()
+    : InferenceWorkerManager("llamacpp-embed") {}
+
+LlamaCppEmbeddingWorkerManager::~LlamaCppEmbeddingWorkerManager() {
+    // Join the reader while the derived dispatch state still exists.
+    terminateWorker(true);
+}
+
+json LlamaCppEmbeddingWorkerManager::executeEmbeddingRequest(
+    const json& command, int timeout_seconds) {
+    if (timeout_seconds <= 0) {
+        throw std::invalid_argument("Invalid embedding timeout");
+    }
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    const std::string event_id =
+        "embed-" + std::to_string(next_event_id_.fetch_add(1));
+    const json request = InferenceProtocol::createEmbeddingCommand(
+        event_id, command.at("model").get<std::string>(), command.at("inputs"));
+    auto pending = std::make_shared<std::promise<json>>();
+    auto future = pending->get_future();
+    {
+        std::lock_guard<std::mutex> pending_lock(pending_embedding_mutex_);
+        if (!pending_embedding_.emplace(event_id, pending).second) {
+            throw std::runtime_error("Duplicate embedding event ID");
+        }
+    }
+    beginCustomRequest();
+    try {
+        sendMessage(request);
+        if (future.wait_for(std::chrono::seconds(timeout_seconds)) ==
+            std::future_status::timeout) {
+            forceKillActiveWorker();
+            throw std::runtime_error("Embedding worker timed out");
+        }
+        auto response = future.get();
+        if (response.value("type", "") == "ERROR") {
+            throw GenAIException(
+                GenAIErrorCode::INFERENCE_FAILED,
+                response.value("message", "Embedding inference failed"));
+        }
+        endCustomRequest();
+        return response;
+    } catch (...) {
+        endCustomRequest();
+        std::lock_guard<std::mutex> pending_lock(pending_embedding_mutex_);
+        pending_embedding_.erase(event_id);
+        throw;
+    }
+}
+
+bool LlamaCppEmbeddingWorkerManager::dispatchCustomEvent(const json& message) {
+    const auto type = message.value("type", "");
+    const auto event_id = message.value("event_id", "");
+    if (event_id.empty() || (type != "EMBED_RESULT" && type != "ERROR")) {
+        return false;
+    }
+    std::shared_ptr<std::promise<json>> pending;
+    {
+        std::lock_guard<std::mutex> lock(pending_embedding_mutex_);
+        auto it = pending_embedding_.find(event_id);
+        if (it == pending_embedding_.end()) return false;
+        pending = it->second;
+        pending_embedding_.erase(it);
+    }
+    try {
+        pending->set_value(message);
+    } catch (...) {
+        try { pending->set_exception(std::current_exception()); } catch (...) {}
+    }
+    return true;
+}
+
+void LlamaCppEmbeddingWorkerManager::failCustomPending(const std::string& reason) {
+    std::lock_guard<std::mutex> lock(pending_embedding_mutex_);
+    for (auto& [id, pending] : pending_embedding_) {
+        try {
+            pending->set_exception(std::make_exception_ptr(
+                std::runtime_error("Worker connection lost: " + reason)));
+        } catch (...) {}
+    }
+    pending_embedding_.clear();
+}
+
+void LlamaCppEmbeddingWorkerManager::ensureEmbeddingWorkerRunning(
+    const std::string& model_id,
+    const std::string& model_path,
+    int context_size,
+    const std::string& pooling_type,
+    int threads) {
+    if (model_id.empty() || model_path.empty() ||
+        context_size <= 0 || threads <= 0) {
+        throw std::invalid_argument("Invalid embedding worker configuration");
+    }
+    setInitOptions({
+        {"embedding_mode", true},
+        {"model_path", model_path},
+        {"context_size", context_size},
+        {"pooling_type", pooling_type},
+        {"threads", threads},
+        {"embedding_shm_fd", shared_memory_.fd()},
+        {"embedding_shm_dir_bytes", shared_memory_.dirBytes()}
+    });
+    ensureWorkerRunning(model_id, model_path, "",
+        [this](const json& ready) {
+            if (!ready.value("embedding_mode", false) ||
+                ready.value("native_dimensions", 0) <= 0) {
+                throw std::runtime_error("Worker did not initialize embedding mode");
+            }
+            native_dimensions_ = ready.at("native_dimensions").get<int>();
+        });
+}
+
+qai_forge::EmbeddingResponse LlamaCppEmbeddingWorkerManager::embed(
+    const qai_forge::EmbeddingRequest& request) {
+    if (request.model.empty() || request.inputs.empty() ||
+        !request.raw_images.empty()) {
+        throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                             "Embedding transport requires model and text inputs");
+    }
+    json inputs = json::array();
+    for (const auto& input : request.inputs) {
+        if (input.content.empty()) {
+            throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                 "Embedding input requires text parts");
+        }
+        json parts = json::array();
+        for (const auto& part : input.content) {
+            if (part.type != "text" || !part.text || part.text->empty() ||
+                part.image_url) {
+                throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                     "llama.cpp embeddings support text only");
+            }
+            parts.push_back(*part.text);
+        }
+        inputs.push_back(std::move(parts));
+    }
+    const auto result = executeEmbeddingRequest(
+        {{"model", request.model}, {"inputs", std::move(inputs)}});
+    if (result.at("model").get<std::string>() != request.model) {
+        throw std::runtime_error("Embedding worker returned the wrong model");
+    }
+    const auto count = result.at("count").get<std::size_t>();
+    const auto dimensions = result.at("dimensions").get<std::size_t>();
+    const auto offset = result.at("output_offset").get<std::size_t>();
+    const auto bytes = result.at("output_bytes").get<std::size_t>();
+    if (count != request.inputs.size() || native_dimensions_ <= 0 ||
+        dimensions != static_cast<std::size_t>(native_dimensions_) ||
+        offset != shared_memory_.dirBytes() ||
+        dimensions > shared_memory_.dirBytes() / sizeof(float) ||
+        count > shared_memory_.dirBytes() / sizeof(float) / dimensions ||
+        bytes != count * dimensions * sizeof(float)) {
+        throw std::runtime_error("Embedding worker returned invalid shared-memory bounds");
+    }
+    std::vector<std::vector<float>> vectors(count, std::vector<float>(dimensions));
+    for (std::size_t i = 0; i < count; ++i) {
+        std::memcpy(vectors[i].data(),
+                    shared_memory_.data() + offset + i * dimensions * sizeof(float),
+                    dimensions * sizeof(float));
+        for (float value : vectors[i]) {
+            if (!std::isfinite(value)) {
+                throw std::runtime_error("Embedding worker returned non-finite values");
+            }
+        }
+    }
+    qai_forge::EmbeddingResponse response;
+    response.model = request.model;
+    response.prompt_tokens = result.at("prompt_tokens").get<int>();
+    for (std::size_t i = 0; i < vectors.size(); ++i) {
+        response.data.push_back({static_cast<int>(i), std::move(vectors[i])});
+    }
+    return response;
+}

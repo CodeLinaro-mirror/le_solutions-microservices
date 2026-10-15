@@ -426,10 +426,16 @@ void ModelConfigManager::scanModelBundles() {
                         continue;
                     }
                     config.bundle_path = bundle_path;
+                    const std::string loaded_type = config.model_type;
+                    const std::string loaded_runtime = config.runtime;
+                    const std::string loaded_file = config.config_file;
                     new_models[geniex_id] = std::move(config);
                     if (new_default.empty()) new_default = geniex_id;
-                    LOG_INFO("[ModelConfigManager] Loaded GenieX model: "
-                             << geniex_id << " from " << bundle_name);
+                    LOG_INFO("[ModelConfigManager] Loaded GenieX model: id='"
+                             << geniex_id << "' type='" << loaded_type
+                             << "' runtime='" << loaded_runtime
+                             << "' config='" << loaded_file
+                             << "' bundle='" << bundle_name << "'");
                 }
 
             } catch (const std::exception& e) {
@@ -477,10 +483,16 @@ void ModelConfigManager::scanModelBundles() {
                         continue;
                     }
                     config.bundle_path = bundle_path;
+                    const std::string loaded_type = config.model_type;
+                    const std::string loaded_runtime = config.runtime;
+                    const std::string loaded_file = config.config_file;
                     new_models[hf_id] = std::move(config);
                     if (new_default.empty()) new_default = hf_id;
-                    LOG_INFO("[ModelConfigManager] Loaded HF direct model: "
-                             << hf_id << " from " << bundle_name);
+                    LOG_INFO("[ModelConfigManager] Loaded HF direct model: id='"
+                             << hf_id << "' type='" << loaded_type
+                             << "' runtime='" << loaded_runtime
+                             << "' config='" << loaded_file
+                             << "' bundle='" << bundle_name << "'");
                 }
 
             } catch (const std::exception& e) {
@@ -644,8 +656,24 @@ void ModelConfigManager::scanModelBundles() {
             config.id                  = model_id;
             config.display_name        = stem;
             config.runtime             = "llamacpp";
-            config.model_type          = is_decision ? "decision" : "generative";
-            config.decision_type       = is_decision ? meta.decisionType : "";
+
+            // Embedding-focused GGUFs identify that role in
+            // general.architecture (for example, "gemma-embedding").
+            // Preserve the conservative generative fallback for unknown,
+            // invalid, and ordinary language-model architectures.
+            std::string architecture = meta.architecture;
+            std::transform(
+                architecture.begin(), architecture.end(),
+                architecture.begin(),
+                [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+            const bool is_embedding =
+                architecture.find("embedding") != std::string::npos;
+            config.model_type =
+                is_decision ? "decision" : (is_embedding ? "embedding" : "generative");
+
+            config.decision_type = is_decision ? meta.decisionType : "";
             config.config_file         = file_path;
             config.context_size        = meta.isValid ? meta.contextLength : 4096;
 
@@ -660,12 +688,8 @@ void ModelConfigManager::scanModelBundles() {
                 } catch (...) {}
             }
 
-            // Resolve thinking support/tags by verifying each of the
-            // adapter's candidate tags against this file's own GGUF
-            // vocabulary — a model-id match alone can't tell which
-            // convention a specific file actually uses.
-            // Decision models return results, not token streams.
-            config.supports_streaming  = !is_decision;
+            // Decision and embedding models do not stream tokens.
+            config.supports_streaming = !is_decision && !is_embedding;
             config.supports_thinking   = false;
             config.thinking_start_tag  = "<think>";
             config.thinking_end_tag    = "</think>";
@@ -711,12 +735,17 @@ void ModelConfigManager::scanModelBundles() {
                 : 4096;
 
             config.bundle_path = entry.path().parent_path().string();
+            const int loaded_context_size = config.context_size;
+            const std::string loaded_model_type = config.model_type;
             new_models[model_id] = std::move(config);
             if (new_default.empty()) new_default = model_id;
 
-            LOG_INFO("[ModelConfigManager] Auto-discovered llama.cpp model: "
-                     << model_id << " -> " << file_path
-                     << " (ctx=" << config.context_size << ")");
+            LOG_INFO("[ModelConfigManager] Auto-discovered llama.cpp model: id='"
+                     << model_id << "' type='" << loaded_model_type
+                     << "' runtime='llamacpp'"
+                     << " architecture='" << architecture
+                     << "' config='" << file_path
+                     << "' ctx=" << loaded_context_size);
 
         } catch (const std::exception& e) {
             discovery_failed = true;
@@ -900,6 +929,35 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
         config.model_type = predictive_runtimes.count(config.runtime) ? "predictive" : "generative";
     }
 
+    static const std::set<std::string> supported_model_types = {
+        "generative", "predictive", "embedding",
+    };
+    if (supported_model_types.count(config.model_type) == 0) {
+        throw std::runtime_error("Unsupported model_type: " + config.model_type);
+    }
+
+    const auto embedding = metadata.value("embedding", json::object());
+    config.embedding_dimensions = embedding.value(
+        "dimensions", metadata.value("embedding_dimensions", 0));
+    config.pooling_type = embedding.value(
+        "pooling_type", metadata.value("pooling_type", "mean"));
+    config.normalize_embeddings = embedding.value(
+        "normalize", metadata.value("normalize_embeddings", true));
+    config.supports_multimodal_embedding = embedding.value(
+        "supports_multimodal",
+        metadata.value("supports_multimodal_embedding", false));
+
+    static const std::set<std::string> supported_pooling_types = {
+        "model", "mean", "cls", "last",
+    };
+    if (supported_pooling_types.count(config.pooling_type) == 0) {
+        throw std::runtime_error(
+            "Unsupported embedding pooling_type: " + config.pooling_type);
+    }
+    if (config.embedding_dimensions < 0) {
+        throw std::runtime_error("embedding dimensions cannot be negative");
+    }
+
     auto pipeline_nodes = genie.value("pipeline", json::object()).value("nodes", json::object());
 
     // generateVlmGenieConfig() below only copies whichever of these three keys
@@ -930,11 +988,59 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
         patchVlmImageEncoderVisionParam(metadata, pipeline_nodes, bundle_path, processed_config_dir);
     }
 
-    if (config.model_type == "predictive") {
+    if (config.model_type == "embedding") {
+        const auto model_files =
+            metadata.value("model_files", json::object());
+        const fs::path bundle_root = fs::weakly_canonical(bundle_path);
+        for (const auto& [model_file, _] : model_files.items()) {
+            const fs::path candidate =
+                fs::weakly_canonical(bundle_root / model_file);
+            const auto relative = candidate.lexically_relative(bundle_root);
+            const bool inside_bundle =
+                !relative.empty() &&
+                *relative.begin() != fs::path("..");
+            if (config.runtime == "llamacpp" && inside_bundle &&
+                candidate.extension() == ".gguf" &&
+                fs::is_regular_file(candidate)) {
+                config.config_file = candidate.string();
+                break;
+            }
+        }
+        if (config.runtime == "llamacpp" && config.config_file.empty()) {
+            const fs::path manifest_path =
+                fs::path(bundle_path) / "geniex.json";
+            if (fs::is_regular_file(manifest_path)) {
+                std::ifstream stream(manifest_path);
+                const json manifest = json::parse(stream);
+                const auto files =
+                    manifest.value("ModelFile", json::object());
+                for (const auto& [_, value] : files.items()) {
+                    if (!value.value("Downloaded", false)) continue;
+                    const fs::path candidate = fs::weakly_canonical(
+                        bundle_root / value.value("Name", ""));
+                    const auto relative =
+                        candidate.lexically_relative(bundle_root);
+                    const bool inside_bundle =
+                        !relative.empty() &&
+                        *relative.begin() != fs::path("..");
+                    if (inside_bundle &&
+                        candidate.extension() == ".gguf" &&
+                        fs::is_regular_file(candidate)) {
+                        config.config_file = candidate.string();
+                        break;
+                    }
+                }
+            }
+        }
+        if (config.runtime == "llamacpp" && config.config_file.empty()) {
+            throw std::runtime_error(
+                "llama.cpp embedding bundle has no GGUF model file");
+        }
+    }
+    else if (config.model_type == "predictive") {
         auto model_files = metadata.value("model_files", json::object());
-        std::string model_file;
         if (!model_files.empty()) {
-            model_file = model_files.begin().key();
+            const std::string model_file = model_files.begin().key();
             config.config_file = resolveBundleRelativePath(
                 model_file, bundle_path, "model file").string();
         }
@@ -1311,13 +1417,19 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
     // ModelType is "llm"/"vlm" (string). Also honor an int form (0=LLM,1=VLM)
     // and a presence of a non-empty MMProjFile as a VLM signal.
     bool is_vlm = false;
+    bool is_embedding = false;
     const char* mt_key = manifest.contains("ModelType") ? "ModelType"
                        : (manifest.contains("model_type") ? "model_type" : nullptr);
     if (mt_key) {
         const auto& mt = manifest[mt_key];
         if (mt.is_string()) {
             std::string s = mt.get<std::string>();
-            is_vlm = (s == "vlm" || s == "VLM");
+            std::transform(s.begin(), s.end(), s.begin(),
+                           [](unsigned char c) {
+                               return static_cast<char>(std::tolower(c));
+                           });
+            is_vlm = s == "vlm";
+            is_embedding = s == "embedding";
         } else if (mt.is_number_integer()) {
             is_vlm = (mt.get<int>() == 1);  // geniex_ModelType: 0=LLM, 1=VLM
         }
@@ -1332,9 +1444,8 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
         }
     }
     config.supports_vision = is_vlm;
-    // GenieX models are generative (LLM/VLM), routed to the generative pipeline.
-    config.model_type = "generative";
-    config.supports_streaming = true;
+    config.model_type = is_embedding ? "embedding" : "generative";
+    config.supports_streaming = !is_embedding;
 
     // ClipNpu/FlashAttnType only apply to the mmproj context, so they
     // live under MMProjFile; GpuLayers/TensorSplit are main-model-level.

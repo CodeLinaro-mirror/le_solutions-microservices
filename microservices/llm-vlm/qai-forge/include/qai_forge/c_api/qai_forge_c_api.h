@@ -122,6 +122,25 @@ int qai_forge_infer(const char*  request_json,
                     char**       error_out);
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Embeddings — batched text/image vectors
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// request_json:
+// {
+//   "model":"embeddinggemma-llamacpp",
+//   "inputs":[{"content":[{"type":"text","text":"hello"}]}],
+//   "dimensions":256,
+//   "task":"query",
+//   "request_id":"optional"
+// }
+//
+// response_json:
+// {"model":"...","data":[{"index":0,"embedding":[...]}],"prompt_tokens":5}
+int qai_forge_embed(const char* request_json,
+                    char** response_json_out,
+                    char** error_out);
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Lifecycle
 // ─────────────────────────────────────────────────────────────────────────────
 

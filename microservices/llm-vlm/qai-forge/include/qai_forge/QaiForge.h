@@ -5,6 +5,7 @@
 
 #include "qai_forge/InternalDTOs.h"
 #include "qai_forge/DecisionDTOs.h"
+#include "qai_forge/dto/EmbeddingDTOs.h"
 #include "qai_forge/dto/TensorDTOs.h"
 #include <functional>
 #include <memory>
@@ -27,10 +28,12 @@
 //                                    pass, via the same generative scheduler
 //                                    path as generate()
 //
+//   embed()                        → text/image embedding models
+//                                    via dedicated scheduler lanes
+//
 // Future modalities (stubs — not yet implemented):
 //   transcribe()   → audio-to-text (ASR)
 //   synthesize()   → text-to-audio (TTS)
-//   embed()        → text/image embeddings
 //
 // Thread safety: all methods are thread-safe. Multiple callers may call
 // generate() concurrently; the internal scheduler serializes per-model.
@@ -186,6 +189,16 @@ public:
      */
     DecisionResponse decide(DecisionRequest request);
 
+    // ── Embeddings ────────────────────────────────────────────────────────────
+
+    /**
+     * Produce one embedding vector per batched text/image input.
+     *
+     * This is a blocking, stateless operation. The embedding scheduler manages
+     * warm model residency, bounded per-model queues, and backend isolation.
+     */
+    EmbeddingResponse embed(const EmbeddingRequest& request);
+
     // ── Future modalities (not yet implemented) ───────────────────────────────
     //
     // AudioResponse transcribe(const AudioRequest& request);
@@ -194,8 +207,6 @@ public:
     // AudioResponse synthesize(const TextToSpeechRequest& request);
     //     → TTS: text → audio bytes
     //
-    // EmbeddingResponse embed(const EmbeddingRequest& request);
-    //     → Embeddings: text/image → float vector
 
     // ── Lifecycle ─────────────────────────────────────────────────────────────
 

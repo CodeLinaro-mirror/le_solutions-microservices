@@ -201,6 +201,15 @@ endif()
 if(NOT DEFINED LLAMACPP_INCLUDE_PATH)
     set(LLAMACPP_INCLUDE_PATH "" CACHE PATH "Path to llama.cpp headers (root containing ggml/include/gguf.h)")
 endif()
+if(NOT DEFINED LLAMACPP_LIBRARY_PATH)
+    if(DEFINED LLAMACPP_LIB_PATH)
+        set(LLAMACPP_LIBRARY_PATH "${LLAMACPP_LIB_PATH}" CACHE PATH
+            "Path to llama.cpp libraries from the same build as LLAMACPP_INCLUDE_PATH")
+    else()
+        set(LLAMACPP_LIBRARY_PATH "" CACHE PATH
+            "Path to llama.cpp libraries from the same build as LLAMACPP_INCLUDE_PATH")
+    endif()
+endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Layer 4: genai-lib
@@ -356,6 +365,9 @@ set(QAI_FORGE_SOURCES
     src/execution/providers/SnpeExecutionProvider.cpp
     src/execution/providers/LiteRtExecutionProvider.cpp
     src/execution/providers/LiteRtLmExecutionProvider.cpp
+    # Embedding scheduler (stateless batched text embedding inference)
+    src/scheduler/EmbeddingModelRuntime.cpp
+    src/scheduler/EmbeddingModelPool.cpp
 
     # Orchestration (Layer 2)
     src/orchestration/PredictiveOrchestrator.cpp
@@ -375,6 +387,11 @@ set(QAI_FORGE_SOURCES
     # OrchestratorAdapter.cpp's role on the backend side.
     src/backend/BackendAdapter.cpp
     src/backend/PredictiveBackendAdapter.cpp
+    src/orchestration/EmbeddingOrchestrator.cpp
+
+    # Embedding backend adapter. The native llama.cpp implementation is added
+    # below only when QAI_FORGE_BUILD_LLAMACPP is enabled.
+    src/backend/EmbeddingBackendAdapter.cpp
 
     # Reasoning (Layer 2)
     src/reasoning/ReasoningRouter.cpp
@@ -523,11 +540,11 @@ endif()
 
 # ── Add llama.cpp include path if enabled ────────────────────────────────────
 if(QAI_FORGE_BUILD_LLAMACPP)
-    if(NOT LLAMACPP_INCLUDE_PATH)
+    if(NOT LLAMACPP_INCLUDE_PATH OR NOT LLAMACPP_LIBRARY_PATH)
         message(FATAL_ERROR
-            "[qai-forge] QAI_FORGE_BUILD_LLAMACPP=ON but LLAMACPP_INCLUDE_PATH is not set.\n"
-            "  Pass -DLLAMACPP_INCLUDE_PATH=<path> where <path> contains ggml/include/gguf.h.\n"
-            "  Example: -DLLAMACPP_INCLUDE_PATH=/install/include")
+            "[qai-forge] QAI_FORGE_BUILD_LLAMACPP=ON requires both llama.cpp paths.\n"
+            "  Pass -DLLAMACPP_INCLUDE_PATH=<prefix>/include and\n"
+            "       -DLLAMACPP_LIBRARY_PATH=<prefix>/lib from the same llama.cpp build.")
     endif()
 
     # Only ggml/include (gguf.h) is needed here — ${LLAMACPP_INCLUDE_PATH}
@@ -538,76 +555,23 @@ if(QAI_FORGE_BUILD_LLAMACPP)
     )
     message(STATUS "[qai-forge] Added llama.cpp ggml include path: ${LLAMACPP_INCLUDE_PATH}/ggml/include")
 
-    # Locate libllama, libggml, and its modular dependencies (base, cpu, common)
-    find_library(LLAMACPP_LLAMA_LIB
-        NAMES llama libllama
-        HINTS
-            ${LLAMACPP_INCLUDE_PATH}/../lib
-            ${CMAKE_PREFIX_PATH}/lib
-            ${CMAKE_PREFIX_PATH}
-        PATHS
-            /usr/lib
-            /usr/local/lib
-            /usr/lib/aarch64-linux-gnu
-    )
-    find_library(LLAMACPP_GGML_LIB
-        NAMES ggml libggml
-        HINTS
-            ${LLAMACPP_INCLUDE_PATH}/../lib
-            ${CMAKE_PREFIX_PATH}/lib
-            ${CMAKE_PREFIX_PATH}
-        PATHS
-            /usr/lib
-            /usr/local/lib
-            /usr/lib/aarch64-linux-gnu
-    )
-    find_library(LLAMACPP_GGML_BASE_LIB
-        NAMES ggml-base libggml-base
-        HINTS
-            ${LLAMACPP_INCLUDE_PATH}/../lib
-            ${CMAKE_PREFIX_PATH}/lib
-            ${CMAKE_PREFIX_PATH}
-        PATHS
-            /usr/lib
-            /usr/local/lib
-            /usr/lib/aarch64-linux-gnu
-    )
-    find_library(LLAMACPP_GGML_CPU_LIB
-        NAMES ggml-cpu libggml-cpu
-        HINTS
-            ${LLAMACPP_INCLUDE_PATH}/../lib
-            ${CMAKE_PREFIX_PATH}/lib
-            ${CMAKE_PREFIX_PATH}
-        PATHS
-            /usr/lib
-            /usr/local/lib
-            /usr/lib/aarch64-linux-gnu
-    )
-    find_library(LLAMACPP_COMMON_LIB
-        NAMES llama-common libllama-common common libcommon
-        HINTS
-            ${LLAMACPP_INCLUDE_PATH}/../lib
-            ${CMAKE_PREFIX_PATH}/lib
-            ${CMAKE_PREFIX_PATH}
-        PATHS
-            /usr/lib
-            /usr/local/lib
-            /usr/lib/aarch64-linux-gnu
-    )
-    # mtmd: multimodal (vision/--mmproj) support, only linked into
-    # llamacpp-inference-worker (see its target block below) — llama.cpp
-    # builds this by default alongside libllama/libggml.
-    find_library(LLAMACPP_MTMD_LIB
-        NAMES mtmd libmtmd
-        HINTS
-            ${LLAMACPP_INCLUDE_PATH}/../lib
-            ${CMAKE_PREFIX_PATH}/lib
-            ${CMAKE_PREFIX_PATH}
-        PATHS
-            /usr/lib
-            /usr/local/lib
-            /usr/lib/aarch64-linux-gnu
-    )
+    # Resolve all native libraries from the explicitly selected build only.
+    # Clear cached results so changing the prefix cannot retain another ABI.
+    foreach(component LLAMA GGML GGML_BASE GGML_CPU COMMON MTMD)
+        unset(LLAMACPP_${component}_LIB CACHE)
+    endforeach()
+    find_library(LLAMACPP_LLAMA_LIB NAMES llama
+        PATHS "${LLAMACPP_LIBRARY_PATH}" NO_DEFAULT_PATH REQUIRED)
+    find_library(LLAMACPP_GGML_LIB NAMES ggml
+        PATHS "${LLAMACPP_LIBRARY_PATH}" NO_DEFAULT_PATH REQUIRED)
+    find_library(LLAMACPP_GGML_BASE_LIB NAMES ggml-base
+        PATHS "${LLAMACPP_LIBRARY_PATH}" NO_DEFAULT_PATH)
+    find_library(LLAMACPP_GGML_CPU_LIB NAMES ggml-cpu
+        PATHS "${LLAMACPP_LIBRARY_PATH}" NO_DEFAULT_PATH)
+    find_library(LLAMACPP_COMMON_LIB NAMES llama-common common
+        PATHS "${LLAMACPP_LIBRARY_PATH}" NO_DEFAULT_PATH REQUIRED)
+    find_library(LLAMACPP_MTMD_LIB NAMES mtmd
+        PATHS "${LLAMACPP_LIBRARY_PATH}" NO_DEFAULT_PATH)
 
     if (NOT LLAMACPP_LLAMA_LIB OR NOT LLAMACPP_GGML_LIB)
         message(WARNING "[qai-forge] Core llama.cpp libraries (libllama/libggml) not found. Build may fail during linking.")
@@ -655,20 +619,9 @@ target_link_libraries(qai_forge
 )
 
 if(QAI_FORGE_BUILD_LLAMACPP AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
-    # Important: llama-common must come before llama/ggml in the link order
-    # to resolve GGUF symbols properly when statically or modularly linked
-    if(LLAMACPP_COMMON_LIB)
-        target_link_libraries(qai_forge PUBLIC ${LLAMACPP_COMMON_LIB})
-    endif()
-
-    target_link_libraries(qai_forge PUBLIC ${LLAMACPP_LLAMA_LIB} ${LLAMACPP_GGML_LIB})
-
-    # Link modular libraries if they exist on the target system
+    target_link_libraries(qai_forge PRIVATE ${LLAMACPP_GGML_LIB})
     if(LLAMACPP_GGML_BASE_LIB)
-        target_link_libraries(qai_forge PUBLIC ${LLAMACPP_GGML_BASE_LIB})
-    endif()
-    if(LLAMACPP_GGML_CPU_LIB)
-        target_link_libraries(qai_forge PUBLIC ${LLAMACPP_GGML_CPU_LIB})
+        target_link_libraries(qai_forge PRIVATE ${LLAMACPP_GGML_BASE_LIB})
     endif()
 endif()
 
@@ -799,6 +752,27 @@ endif()
 
 # ── qaiforge_plugin_llamacpp ──────────────────────────────────────────────────
 if(QAI_FORGE_BUILD_LLAMACPP)
+    add_library(qaiforge_plugin_embed_llamacpp SHARED
+        src/backend/LlamaCppEmbeddingBackend.cpp
+        src/worker/LlamaCppEmbeddingWorkerManager.cpp
+        src/backend/plugins/LlamaCppEmbeddingPluginEntry.cpp
+    )
+    target_include_directories(qaiforge_plugin_embed_llamacpp PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/internal
+    )
+    target_link_libraries(qaiforge_plugin_embed_llamacpp PRIVATE
+        qai_forge nlohmann_json::nlohmann_json Threads::Threads
+    )
+    set_target_properties(qaiforge_plugin_embed_llamacpp PROPERTIES
+        BUILD_RPATH "$ORIGIN/.."
+        INSTALL_RPATH "$ORIGIN/.."
+    )
+    if(QAI_FORGE_INSTALL)
+        install(TARGETS qaiforge_plugin_embed_llamacpp
+            LIBRARY DESTINATION ${QAI_FORGE_PLUGIN_INSTALL_SUBDIR})
+    endif()
+
     add_library(qaiforge_plugin_llamacpp SHARED
         src/backend/LlamaCppBackend.cpp
         src/orchestration/LlamaCppOrchestrator.cpp
@@ -959,6 +933,7 @@ endif()
 # Model-adapter plugin: Gemma tool-calling adapter (LiteRT-LM FC grammar).
 if(QAI_FORGE_BUILD_ADAPTER_GEMMA)
     add_library(qaiforge_plugin_adapter_gemma SHARED
+        src/adapters/EmbeddingGemmaAdapter.cpp
         src/adapters/GemmaAdapter.cpp
         src/adapters/plugins/GemmaAdapterPluginEntry.cpp
     )
@@ -1388,7 +1363,32 @@ endif() # QAI_FORGE_BUILD_LITERT_LM
 # structure. Reuses the libllama/libggml libraries already located above for
 # qai_forge's own GgufMetadataReader.
 # ─────────────────────────────────────────────────────────────────────────────
-if(QAI_FORGE_BUILD_LLAMACPP AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
+if(QAI_FORGE_BUILD_LLAMACPP AND QAI_FORGE_BUILD_WORKERS AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
+    add_executable(llamacpp-embedding-worker
+        src/worker/llamacpp-embed/main.cpp
+        lib/src/embedding-engine.cpp
+        lib/src/llama-embedding-engine.cpp
+    )
+    target_include_directories(llamacpp-embedding-worker PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/lib/include
+        ${LLAMACPP_INCLUDE_PATH}
+        ${LLAMACPP_INCLUDE_PATH}/ggml/include
+    )
+    target_link_libraries(llamacpp-embedding-worker PRIVATE
+        ${LLAMACPP_LLAMA_LIB} ${LLAMACPP_GGML_LIB}
+        nlohmann_json::nlohmann_json Threads::Threads
+    )
+    if(LLAMACPP_GGML_BASE_LIB)
+        target_link_libraries(llamacpp-embedding-worker PRIVATE ${LLAMACPP_GGML_BASE_LIB})
+    endif()
+    if(LLAMACPP_GGML_CPU_LIB)
+        target_link_libraries(llamacpp-embedding-worker PRIVATE ${LLAMACPP_GGML_CPU_LIB})
+    endif()
+    if(QAI_FORGE_INSTALL)
+        install(TARGETS llamacpp-embedding-worker
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+
     add_executable(llamacpp-inference-worker
         src/worker/llamacpp/main.cpp
         # DecisionScoring.cpp now lives under src/decision/ — shared verbatim
@@ -1400,10 +1400,10 @@ if(QAI_FORGE_BUILD_LLAMACPP AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
         src/worker/llamacpp/decision/DecisionPrompt.cpp
         src/worker/llamacpp/decision/DecisionExec.cpp
     )
-    # llama.cpp's common-chat library is built with its bundled nlohmann/json
-    # (v3.12.0). Keep that header ABI isolated from qai-forge's v3.11.3 target;
-    # mixing the two changes the common_chat_* symbol names and breaks linking.
+    # llama.cpp common-chat uses its bundled nlohmann/json (v3.12.0).
+    # Preserve header ABI isolation from qai-forge pinned v3.11.3.
     target_include_directories(llamacpp-inference-worker BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/lib/include
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${LLAMACPP_INCLUDE_PATH}
         ${LLAMACPP_INCLUDE_PATH}/ggml/include

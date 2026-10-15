@@ -7,6 +7,7 @@
 #include "qai_forge/adapters/VisionPreprocessAdapter.h"
 #include "qai_forge/adapters/DefaultAdapter.h"
 #include "qai_forge/adapters/DefaultVisionPreprocessAdapter.h"
+#include "qai_forge/backend/EmbeddingBackendAdapter.h"
 #include "qai_forge/backend/BackendAdapter.h"
 #include "qai_forge/backend/IGenerativeBackend.h"
 #include "qai_forge/backend/IInferenceBackend.h"
@@ -38,6 +39,38 @@ void PluginRegistry::registerPredictive(const std::string& runtime,
                                          PredictiveEntry entry) {
     std::lock_guard<std::mutex> lock(mutex_);
     predictive_[runtime] = std::move(entry);
+}
+
+void PluginRegistry::registerEmbedding(const std::string& runtime,
+                                       EmbeddingEntry entry) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    embedding_[runtime] = std::move(entry);
+}
+
+std::unique_ptr<EmbeddingBackendAdapter> PluginRegistry::createEmbeddingBackend(
+    const std::string& runtime) const {
+    std::function<std::unique_ptr<qai_forge::IEmbeddingBackend>()> factory;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = embedding_.find(runtime);
+        if (it == embedding_.end() || !it->second.create_backend) {
+            return nullptr;
+        }
+        factory = it->second.create_backend;
+    }
+    auto backend = factory();
+    if (!backend) return nullptr;
+    return std::make_unique<EmbeddingBackendAdapter>(std::move(backend));
+}
+
+std::vector<std::string> PluginRegistry::registeredEmbeddingRuntimes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> runtimes;
+    for (const auto& [runtime, entry] : embedding_) {
+        if (entry.create_backend) runtimes.push_back(runtime);
+    }
+    std::sort(runtimes.begin(), runtimes.end());
+    return runtimes;
 }
 
 std::unique_ptr<BackendAdapter> PluginRegistry::createGenerativeBackend(
@@ -117,6 +150,12 @@ std::vector<std::string> PluginRegistry::registeredPredictiveRuntimes() const {
 
 void PluginRegistry::validateRegistrations() const {
     std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [runtime, entry] : embedding_) {
+        if (!entry.create_backend) {
+            LOG_WARN("[PluginRegistry] Embedding runtime '" << runtime
+                     << "' has no backend factory");
+        }
+    }
     for (const auto& [runtime, entry] : generative_) {
         const bool has_backend = static_cast<bool>(entry.create_backend);
         const bool has_orchestrator = static_cast<bool>(entry.create_orchestrator);

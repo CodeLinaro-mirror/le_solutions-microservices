@@ -134,6 +134,9 @@ set(SERVER_SOURCES
     src/ChatCompletionStore.cpp
     src/controllers/ChatCompletionsController.cpp
 
+    # Embeddings endpoint (OpenAI-compatible POST /v1/embeddings, GET /v1/ping)
+    src/controllers/EmbeddingsController.cpp
+
     # Shared utilities (used by HTTP + WebSocket controllers)
     src/ResponsesUtils.cpp
     src/ResponseStore.cpp

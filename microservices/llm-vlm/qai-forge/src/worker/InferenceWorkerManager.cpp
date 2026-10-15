@@ -288,6 +288,10 @@ void InferenceWorkerManager::startWorker(
         worker_bin_env = std::getenv("LITERT_LM_WORKER_BINARY");
         default_bin    = "/usr/local/bin/litert-lm-inference-worker";
         socket_fd_var  = "LLM_SOCKET_FD=" + std::to_string(child_fd);
+    } else if (process_type_ == "llamacpp-embed") {
+        worker_bin_env = std::getenv("LLAMACPP_EMBEDDING_WORKER_BINARY");
+        default_bin    = "/usr/local/bin/llamacpp-embedding-worker";
+        socket_fd_var  = "LLM_SOCKET_FD=" + std::to_string(child_fd);
     } else if (process_type_ == "llamacpp") {
         worker_bin_env = std::getenv("LLAMACPP_WORKER_BINARY");
         default_bin    = "/usr/local/bin/llamacpp-inference-worker";
@@ -688,6 +692,9 @@ void InferenceWorkerManager::readerThreadFunc() {
         std::string event_id   = msg.value("event_id", "");
         std::string command_id = msg.value("command_id", "");
 
+        if (dispatchCustomEvent(msg)) {
+            continue;
+        }
         if (!event_id.empty() &&
             (type == ResponseType::TOKEN || type == ResponseType::DONE)) {
             dispatchExecuteEvent(type, event_id, msg);
@@ -761,6 +768,7 @@ void InferenceWorkerManager::dispatchCommandEvent(const std::string& type,
 }
 
 void InferenceWorkerManager::failAllPending(const std::string& reason) {
+    failCustomPending(reason);
     std::vector<std::shared_ptr<PendingExecute>> executes;
     {
         std::lock_guard<std::mutex> lock(pending_execute_mutex_);

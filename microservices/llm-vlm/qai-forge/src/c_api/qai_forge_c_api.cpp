@@ -130,6 +130,21 @@ static std::string serialize_tensor_response(const TensorInferenceResponse& resp
     return j.dump();
 }
 
+static std::string serialize_embedding_response(
+    const qai_forge::EmbeddingResponse& response) {
+    json j;
+    j["model"] = response.model;
+    j["prompt_tokens"] = response.prompt_tokens;
+    j["data"] = json::array();
+    for (const auto& result : response.data) {
+        j["data"].push_back({
+            {"index", result.index},
+            {"embedding", result.embedding},
+        });
+    }
+    return j.dump();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // C API implementation
 // ─────────────────────────────────────────────────────────────────────────────
@@ -309,6 +324,90 @@ int qai_forge_infer(const char*  request_json,
         return -1;
     } catch (...) {
         if (error_out) *error_out = alloc_str("Unknown error in qai_forge_infer");
+        return -1;
+    }
+}
+
+// ── Embeddings ────────────────────────────────────────────────────────────────
+
+int qai_forge_embed(const char* request_json,
+                    char** response_json_out,
+                    char** error_out) {
+    if (error_out) *error_out = nullptr;
+    if (response_json_out) *response_json_out = nullptr;
+    if (!request_json) {
+        if (error_out) *error_out = alloc_str("request_json must not be NULL");
+        return -1;
+    }
+
+    try {
+        const json j = json::parse(request_json);
+        qai_forge::EmbeddingRequest request;
+        request.model = j.value("model", "");
+        request.request_id = j.value("request_id", j.value("id", ""));
+        if (j.contains("dimensions") && !j["dimensions"].is_null()) {
+            request.dimensions = j["dimensions"].get<int>();
+        }
+        if (j.contains("task") && !j["task"].is_null()) {
+            request.task = j["task"].get<std::string>();
+        }
+
+        if (j.contains("inputs") && j["inputs"].is_array()) {
+            for (const auto& input_json : j["inputs"]) {
+                qai_forge::EmbeddingInput input;
+                if (input_json.contains("content") &&
+                    input_json["content"].is_array()) {
+                    for (const auto& part_json : input_json["content"]) {
+                        qai_forge::EmbeddingContentPart part;
+                        part.type = part_json.value("type", "");
+                        if (part_json.contains("text") &&
+                            !part_json["text"].is_null()) {
+                            part.text = part_json["text"].get<std::string>();
+                        }
+                        if (part_json.contains("image_url") &&
+                            !part_json["image_url"].is_null()) {
+                            if (part_json["image_url"].is_string()) {
+                                part.image_url =
+                                    part_json["image_url"].get<std::string>();
+                            } else if (part_json["image_url"].is_object()) {
+                                part.image_url =
+                                    part_json["image_url"].value("url", "");
+                            }
+                        }
+                        input.content.push_back(std::move(part));
+                    }
+                }
+                request.inputs.push_back(std::move(input));
+            }
+        }
+
+        if (j.contains("raw_images") && j["raw_images"].is_array()) {
+            for (const auto& image_json : j["raw_images"]) {
+                std::vector<std::uint8_t> image;
+                for (const auto& byte : image_json) {
+                    image.push_back(byte.get<std::uint8_t>());
+                }
+                request.raw_images.push_back(std::move(image));
+            }
+        }
+
+        const auto response =
+            qai_forge::QaiForge::getInstance().embed(request);
+        if (response_json_out) {
+            *response_json_out =
+                alloc_str(serialize_embedding_response(response));
+        }
+        return 0;
+    } catch (const GenAIException& error) {
+        if (error_out) *error_out = alloc_str(error.message);
+        return qai_forge::errors::httpStatusFor(error.code);
+    } catch (const std::exception& error) {
+        if (error_out) *error_out = alloc_str(error.what());
+        return -1;
+    } catch (...) {
+        if (error_out) {
+            *error_out = alloc_str("Unknown error in qai_forge_embed");
+        }
         return -1;
     }
 }

@@ -121,8 +121,12 @@ void ModelsController::listModelsV1(const HttpRequestPtr& /*req*/,
 
     json data = json::array();
     for (const auto& m : models) {
-        // OpenAI /v1/models only lists generative models
-        if (m.model_type != "generative") continue;
+        // OpenAI /v1/models lists models usable through the /v1 API:
+        // generative (chat/responses) and embedding (/v1/embeddings).
+        // Predictive (tensor-only) models are reachable only via /v2.
+        if (m.model_type != "generative" && m.model_type != "embedding") {
+            continue;
+        }
         data.push_back({
             {"id",       m.id},
             {"object",   "model"},

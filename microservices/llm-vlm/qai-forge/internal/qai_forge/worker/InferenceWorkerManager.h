@@ -483,9 +483,6 @@ private:
      */
     void stopWatchdog();
 
-    // sendMessage() takes write_mutex_ internally — safe to call from any thread.
-    void sendMessage(const json& msg);
-
     // readMessage() must only ever be called from the reader thread (or,
     // before the reader thread is started, synchronously during the
     // startWorker() handshake).
@@ -513,6 +510,14 @@ private:
     static std::string generateSocketPath(const std::string& model_id);
 
 protected:
+    // Protocol extensions run on the sole reader thread. Derived destructors
+    // must terminateWorker() before destroying state accessed by these hooks.
+    virtual bool dispatchCustomEvent(const json&) { return false; }
+    virtual void failCustomPending(const std::string&) {}
+    void sendMessage(const json& msg);
+    void beginCustomRequest() { ++active_request_count_; }
+    void endCustomRequest() { --active_request_count_; }
+
     // ── Protected state — accessible to subclasses (e.g. VlmInferenceWorkerManager)
 
     // Exclusive lock: worker lifecycle (start/cleanup/model-switch/shutdown).

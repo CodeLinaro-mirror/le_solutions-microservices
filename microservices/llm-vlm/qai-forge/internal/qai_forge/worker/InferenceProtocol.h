@@ -50,6 +50,7 @@ inline std::string ipcGetStringOrDefault(const json& obj,
 namespace CommandType {
     constexpr const char* INIT          = "INIT";
     constexpr const char* EXECUTE       = "EXECUTE";
+    constexpr const char* EMBED         = "EMBED";
     constexpr const char* RESET         = "RESET";
     constexpr const char* REINITIALIZE  = "REINITIALIZE";
     constexpr const char* SAVE_KV       = "SAVE_KV";
@@ -96,6 +97,13 @@ public:
     }
 
     // ── Command factory methods ───────────────────────────────────────────────
+
+    static json createEmbeddingCommand(const std::string& event_id,
+                                       const std::string& model,
+                                       const json& inputs) {
+        return {{"type", CommandType::EMBED}, {"event_id", event_id},
+                {"model", model}, {"inputs", inputs}};
+    }
 
     static json createInitCommand(const std::string& model_id,
                                    const std::string& config_file,

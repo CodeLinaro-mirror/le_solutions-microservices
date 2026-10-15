@@ -91,11 +91,16 @@ struct ModelConfig {
     // Future values: "litert_lm", "onnxrt"
     std::string runtime = "genie";
 
-    // Model kind: generative, predictive, or decision (/v1/systemone).
+    // Model kind: generative, predictive, decision (/v1/systemone), or embedding.
     std::string model_type = "generative";
 
     // Raw GGUF decision type; the worker maps it to llama.cpp enum.
     std::string decision_type;
+    // Embedding model metadata.
+    int embedding_dimensions = 0;
+    std::string pooling_type = "mean";
+    bool normalize_embeddings = true;
+    bool supports_multimodal_embedding = false;
 
     // Tensor specs for Predictive AI models (from metadata.json)
     std::vector<ModelTensorSpec> input_specs;

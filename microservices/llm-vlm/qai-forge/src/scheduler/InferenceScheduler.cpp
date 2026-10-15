@@ -61,12 +61,14 @@ InferenceSchedulerConfig configFromEnvironment() {
         config.generative_pool_config.max_active_models);
     config.generative_pool_config.max_active_models = max_active_models;
     config.predictive_pool_config.max_active_models = max_active_models;
+    config.embedding_pool_config.max_active_models = max_active_models;
 
     const auto idle_timeout = parseSecondsEnv(
         "MODEL_IDLE_TIMEOUT_SECONDS",
         config.generative_pool_config.idle_timeout);
     config.generative_pool_config.idle_timeout = idle_timeout;
     config.predictive_pool_config.idle_timeout = idle_timeout;
+    config.embedding_pool_config.idle_timeout = idle_timeout;
 
     const auto cold_model_fairness_wait = parseSecondsEnv(
         "COLD_MODEL_FAIRNESS_WAIT_SECONDS",
@@ -74,6 +76,8 @@ InferenceSchedulerConfig configFromEnvironment() {
     config.generative_pool_config.cold_model_fairness_wait =
         cold_model_fairness_wait;
     config.predictive_pool_config.cold_model_fairness_wait =
+        cold_model_fairness_wait;
+    config.embedding_pool_config.cold_model_fairness_wait =
         cold_model_fairness_wait;
 
     const auto tool_timeout = parseSecondsEnv(
@@ -83,6 +87,8 @@ InferenceSchedulerConfig configFromEnvironment() {
     config.predictive_pool_config.max_queue_depth_per_model = parseSizeEnv(
         "MAX_QUEUE_DEPTH_PER_MODEL",
         config.predictive_pool_config.max_queue_depth_per_model);
+    config.embedding_pool_config.max_queue_depth_per_model =
+        config.predictive_pool_config.max_queue_depth_per_model;
 
     // Generative-pool-only: maximum time a job may sit queued before being
     // proactively failed (see WarmModelPoolConfig::queue_admission_timeout
@@ -128,6 +134,8 @@ InferenceSchedulerConfig configFromEnvironment() {
         max_priority_driven_replicas_per_model;
     config.predictive_pool_config.max_priority_driven_replicas_per_model =
         max_priority_driven_replicas_per_model;
+    config.embedding_pool_config.max_replicas_per_model =
+        max_replicas_per_model;
 
     return config;
 }
@@ -222,6 +230,77 @@ void GenerativeRuntimeHandle::release() noexcept {
     runtime_ = nullptr;
 }
 
+EmbeddingRuntimeHandle::EmbeddingRuntimeHandle(
+    EmbeddingModelPool* pool,
+    EmbeddingModelRuntime* runtime,
+    EmbeddingScheduleMetadata metadata) noexcept
+    : pool_(pool),
+      runtime_(runtime),
+      metadata_(std::move(metadata)),
+      active_(pool_ && runtime_) {}
+
+EmbeddingRuntimeHandle::~EmbeddingRuntimeHandle() {
+    release();
+}
+
+EmbeddingRuntimeHandle::EmbeddingRuntimeHandle(
+    EmbeddingRuntimeHandle&& other) noexcept
+    : pool_(other.pool_),
+      runtime_(other.runtime_),
+      metadata_(std::move(other.metadata_)),
+      active_(other.active_) {
+    other.pool_ = nullptr;
+    other.runtime_ = nullptr;
+    other.active_ = false;
+}
+
+EmbeddingRuntimeHandle& EmbeddingRuntimeHandle::operator=(
+    EmbeddingRuntimeHandle&& other) noexcept {
+    if (this == &other) return *this;
+    release();
+    pool_ = other.pool_;
+    runtime_ = other.runtime_;
+    metadata_ = std::move(other.metadata_);
+    active_ = other.active_;
+    other.pool_ = nullptr;
+    other.runtime_ = nullptr;
+    other.active_ = false;
+    return *this;
+}
+
+SubmitResult EmbeddingRuntimeHandle::submit(EmbeddingJobPtr job) {
+    if (!valid()) {
+        throw std::logic_error("Embedding runtime reservation is inactive");
+    }
+    if (!job || job->model_id != metadata_.model_id) {
+        release();
+        throw GenAIException(
+            GenAIErrorCode::INVALID_REQUEST,
+            "Embedding job model does not match reserved runtime model '" +
+                metadata_.model_id + "'");
+    }
+    try {
+        SubmitResult result = pool_->submit(runtime_, std::move(job));
+        release();
+        return result;
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+bool EmbeddingRuntimeHandle::valid() const {
+    return active_ && pool_ && runtime_;
+}
+
+void EmbeddingRuntimeHandle::release() noexcept {
+    if (!active_) return;
+    active_ = false;
+    if (pool_) pool_->releaseReservation(runtime_);
+    pool_ = nullptr;
+    runtime_ = nullptr;
+}
+
 PredictiveRuntimeHandle::PredictiveRuntimeHandle(
     PredictiveModelPool* pool,
     PredictiveModelRuntime* runtime,
@@ -304,13 +383,17 @@ void PredictiveRuntimeHandle::release() noexcept {
 InferenceScheduler::InferenceScheduler(
     InferenceSchedulerConfig config,
     ModelRuntimePairFactory generative_factory,
-    PredictiveBackendFactory predictive_factory)
+    PredictiveBackendFactory predictive_factory,
+    EmbeddingBackendFactory embedding_factory)
     : config_(std::move(config)),
       memory_coordinator_(
           std::make_shared<ConversationMemoryCoordinator>()),
       model_load_coordinator_(std::make_shared<ModelLoadCoordinator>(
-          std::max(config_.generative_pool_config.memory_headroom_mb,
-                   config_.predictive_pool_config.memory_headroom_mb))),
+          std::max(
+              config_.generative_pool_config.memory_headroom_mb,
+              std::max(
+                  config_.predictive_pool_config.memory_headroom_mb,
+                  config_.embedding_pool_config.memory_headroom_mb)))),
       placement_context_(PlacementAdmissionGateway::createDefault()),
       generative_pool_(
           config_.generative_pool_config,
@@ -324,9 +407,14 @@ InferenceScheduler::InferenceScheduler(
           std::move(predictive_factory),
           {},
           model_load_coordinator_,
+          placement_context_),
+      embedding_pool_(
+          config_.embedding_pool_config,
+          std::move(embedding_factory),
+          {},
+          model_load_coordinator_,
           placement_context_) {
-    LOG_INFO("[InferenceScheduler] Configured shared model load coordinator "
-             "and placement context");
+    LOG_INFO("[InferenceScheduler] Configured shared model load coordinator and placement context");
 }
 
 InferenceScheduler::~InferenceScheduler() {
@@ -378,6 +466,17 @@ PredictiveRuntimeHandle InferenceScheduler::reserve(
         std::move(stored_metadata));
 }
 
+EmbeddingRuntimeHandle InferenceScheduler::reserve(
+    const EmbeddingScheduleMetadata& metadata) {
+    validateMetadata(metadata.job_id, metadata.model_id);
+    EmbeddingScheduleMetadata stored_metadata = metadata;
+    EmbeddingModelRuntime* runtime = embedding_pool_.reserve(metadata.model_id);
+    return EmbeddingRuntimeHandle(
+        &embedding_pool_,
+        runtime,
+        std::move(stored_metadata));
+}
+
 std::shared_ptr<ConversationMemoryCoordinator>
 InferenceScheduler::memoryCoordinator() const {
     return memory_coordinator_;
@@ -423,6 +522,7 @@ void InferenceScheduler::shutdown(bool force) {
 
     generative_pool_.stop(force);
     predictive_pool_.stop(force);
+    embedding_pool_.stop(force);
     model_load_coordinator_->setCapacityChangedCallback({});
     memory_coordinator_->cancelPending();
 

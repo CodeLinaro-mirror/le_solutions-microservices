@@ -170,5 +170,44 @@ nlohmann::ordered_json BackendFactory::supportedRuntimes() {
     nlohmann::ordered_json result;
     result["generative"] = std::move(generative);
     result["predictive"] = std::move(predictive);
+    result["embedding"] = registry.registeredEmbeddingRuntimes();
     return result;
+}
+
+// Embedding backends
+// ─────────────────────────────────────────────────────────────────────────────
+
+std::unique_ptr<EmbeddingBackendAdapter>
+BackendFactory::createEmbeddingBackend(const std::string& runtime) {
+    auto backend = PluginRegistry::instance().createEmbeddingBackend(runtime);
+    if (backend) return backend;
+    throw GenAIException(
+        GenAIErrorCode::INVALID_REQUEST,
+        "No embedding backend plugin is registered for runtime '" + runtime + "'");
+}
+
+std::unique_ptr<EmbeddingBackendAdapter>
+BackendFactory::createEmbeddingBackendForModel(
+    const std::string& model_id) {
+    const auto config =
+        ModelConfigManager::getInstance().getModelConfig(model_id);
+    if (!config) {
+        throw GenAIException(
+            GenAIErrorCode::MODEL_NOT_FOUND,
+            "Model '" + model_id +
+                "' not found. Check /v1/models for available models.");
+    }
+    if (config->model_type != "embedding") {
+        throw GenAIException(
+            GenAIErrorCode::INVALID_REQUEST,
+            "Model '" + model_id + "' is not an embedding model");
+    }
+    return createEmbeddingBackend(config->runtime);
+}
+
+std::shared_ptr<EmbeddingOrchestrator>
+BackendFactory::createEmbeddingOrchestrator() {
+    static const auto orchestrator =
+        std::make_shared<EmbeddingOrchestrator>();
+    return orchestrator;
 }

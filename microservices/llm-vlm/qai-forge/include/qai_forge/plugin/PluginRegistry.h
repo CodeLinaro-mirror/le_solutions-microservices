@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "qai_forge/backend/IEmbeddingBackend.h"
 #include "qai_forge/backend/IGenerativeBackend.h"
 #include "qai_forge/backend/IInferenceBackend.h"
 #include "qai_forge/orchestration/IGenerativeOrchestrator.h"
@@ -71,7 +72,7 @@
 // time guarantee. Treat any PR touching the headers listed above as
 // incomplete unless it also bumps this string.
 // ─────────────────────────────────────────────────────────────────────────────
-inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "1.6.0";  // 1.6.0: IPCDoneEvent gained n_ctx_used/n_ctx_seq/n_reused
+inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "2.0.0";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PluginRegistry — central registry for qai-forge pluggable capabilities.
@@ -96,6 +97,7 @@ inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "1.6.0";  // 1.6.0: 
 // of this.
 // ─────────────────────────────────────────────────────────────────────────────
 
+class EmbeddingBackendAdapter;
 class BackendAdapter;
 class PredictiveBackendAdapter;
 class OrchestratorAdapter;
@@ -119,6 +121,11 @@ public:
         // continues to see only the private IGenerativeOrchestrator type.
         std::function<std::shared_ptr<qai_forge::IGenerativeOrchestrator>()>
             create_orchestrator;
+    };
+
+    struct EmbeddingEntry {
+        std::function<std::unique_ptr<qai_forge::IEmbeddingBackend>()>
+            create_backend;
     };
 
     struct PredictiveEntry {
@@ -152,6 +159,10 @@ public:
     // ── Backend / orchestrator (internal use) ──────────────────────────────
     void registerGenerative(const std::string& runtime, GenerativeEntry entry);
     void registerPredictive(const std::string& runtime, PredictiveEntry entry);
+    void registerEmbedding(const std::string& runtime, EmbeddingEntry entry);
+    std::unique_ptr<EmbeddingBackendAdapter> createEmbeddingBackend(
+        const std::string& runtime) const;
+    std::vector<std::string> registeredEmbeddingRuntimes() const;
 
     std::unique_ptr<BackendAdapter> createGenerativeBackend(
         const std::string& runtime) const;
@@ -194,6 +205,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<std::string, GenerativeEntry> generative_;
     std::unordered_map<std::string, PredictiveEntry> predictive_;
+    std::unordered_map<std::string, EmbeddingEntry> embedding_;
 
     std::vector<ModelAdapterEntry> model_adapters_;
     std::vector<VisionAdapterEntry> vision_adapters_;

@@ -468,15 +468,18 @@ RUN mkdir -p ${DEPLOY_DIR}/usr/bin && \
         fi; \
     done
 
-# When BUILD_LLAMACPP=OFF, qai-forge's CMakeLists (gated on the same flag) doesn't
-# build it — stage a stub so the unconditional `COPY --from=builder
-# .../llamacpp-inference-worker` below still succeeds.
+# Stage both independent llama.cpp workers. Disabled builds use explicit stubs;
+# enabled builds must contain real executables rather than hide missing targets.
 RUN mkdir -p ${DEPLOY_DIR}/usr/bin && \
-    if [ ! -f ${DEPLOY_DIR}/usr/bin/llamacpp-inference-worker ]; then \
-        printf '#!/bin/sh\necho "llamacpp-inference-worker was not built into this image (BUILD_LLAMACPP=OFF)."\nexit 1\n' \
-            > ${DEPLOY_DIR}/usr/bin/llamacpp-inference-worker && \
-        chmod +x ${DEPLOY_DIR}/usr/bin/llamacpp-inference-worker; \
-    fi
+    for tool in llamacpp-inference-worker llamacpp-embedding-worker; do \
+        if [ "${BUILD_LLAMACPP}" = "ON" ]; then \
+            test -x ${DEPLOY_DIR}/usr/bin/${tool} || exit 1; \
+        elif [ ! -f ${DEPLOY_DIR}/usr/bin/${tool} ]; then \
+            printf '#!/bin/sh\necho "%s was not built into this image (BUILD_LLAMACPP=OFF)."\nexit 1\n' "${tool}" \
+                > ${DEPLOY_DIR}/usr/bin/${tool} && \
+            chmod +x ${DEPLOY_DIR}/usr/bin/${tool}; \
+        fi; \
+    done
 
 # ── Install QAIServe-specific build deps (CURL + libzip) ─────────────────────
 # Placed here (just before COPY QAIServe) so that changes to this step do not
@@ -605,6 +608,7 @@ COPY --from=builder ${DEPLOY_DIR}/usr/bin/litert-lm-inference-worker /export/usr
 COPY --from=builder ${DEPLOY_DIR}/usr/bin/litert-lm /export/usr/bin/
 COPY --from=builder ${DEPLOY_DIR}/usr/bin/litert-lm-advanced /export/usr/bin/
 COPY --from=builder ${DEPLOY_DIR}/usr/bin/llamacpp-inference-worker /export/usr/bin/
+COPY --from=builder ${DEPLOY_DIR}/usr/bin/llamacpp-embedding-worker /export/usr/bin/
 COPY --from=builder ${DEPLOY_DIR}/usr/lib /export/usr/lib
 
 # Cherry-pick only the required system .so files (with symlinks preserved).
@@ -656,6 +660,7 @@ ENV LITERT_HW_ACCELERATORS=5
 ENV LITERT_LM_WORKER_BINARY=/usr/bin/litert-lm-inference-worker
 ENV LITERT_LM_BACKEND=npu
 ENV LLAMACPP_WORKER_BINARY=/usr/bin/llamacpp-inference-worker
+ENV LLAMACPP_EMBEDDING_WORKER_BINARY=/usr/bin/llamacpp-embedding-worker
 # Directory PluginLoader scans at startup for qaiforge_plugin_*.so files
 # (RuntimePluginRegistry). Matches QAI_FORGE_PLUGIN_INSTALL_SUBDIR's install
 # location relative to CMAKE_INSTALL_PREFIX in qai-forge/CMakeLists.txt —

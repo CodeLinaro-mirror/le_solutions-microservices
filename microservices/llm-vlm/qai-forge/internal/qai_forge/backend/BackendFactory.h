@@ -10,6 +10,8 @@
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
 #include "qai_forge/orchestration/PredictiveOrchestrator.h"
 #include <nlohmann/json.hpp>
+#include "qai_forge/backend/EmbeddingBackendAdapter.h"
+#include "qai_forge/orchestration/EmbeddingOrchestrator.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -49,6 +51,9 @@ using ModelRuntimePairFactory =
 // instance — not a singleton.
 using PredictiveBackendFactory =
     std::function<std::unique_ptr<PredictiveBackendAdapter>(const std::string& model_id)>;
+
+using EmbeddingBackendFactory =
+    std::function<std::unique_ptr<EmbeddingBackendAdapter>(const std::string& model_id)>;
 
 class BackendFactory {
 public:
@@ -153,6 +158,23 @@ public:
      *   the one runtime with no optional-SDK dependency).
      */
     static nlohmann::ordered_json supportedRuntimes();
+    // ── Embedding backends ────────────────────────────────────────────────────
+
+    /**
+     * Create a scheduler-owned embedding backend for the given runtime:
+     *   "llamacpp"                      → LlamaCppEmbeddingBackend
+     * @throws GenAIException(INVALID_REQUEST, 400) for unknown runtimes.
+     */
+    static std::unique_ptr<EmbeddingBackendAdapter>
+    createEmbeddingBackend(const std::string& runtime);
+
+    /** Resolve a model id to its runtime and create an embedding backend. */
+    static std::unique_ptr<EmbeddingBackendAdapter>
+    createEmbeddingBackendForModel(const std::string& model_id);
+
+    /** @brief Create the shared embedding request preparation pipeline. */
+    static std::shared_ptr<EmbeddingOrchestrator>
+    createEmbeddingOrchestrator();
 
     // BackendFactory is a pure static utility — no instances.
     BackendFactory() = delete;
