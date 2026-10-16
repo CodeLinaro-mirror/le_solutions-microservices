@@ -78,6 +78,7 @@ std::string normalizeRuntime(const std::string& runtime) {
         {"qairt", "genie"},
         {"llama", "llamacpp"},
         {"llamacpp", "llamacpp"},
+        {"embeddingllamacpp", "embeddingllamacpp"},
         {"litertlm", "litert_lm"},
     };
 
@@ -595,6 +596,7 @@ void ModelConfigManager::scanModelBundles() {
     // ship vision projectors alongside the main model (e.g.
     // "mmproj-model-f16.gguf"). No new manifest format needed.
     std::unordered_map<std::string, std::string> mmproj_by_dir;
+    std::set<std::string> ambiguous_mmproj_dirs;
     for (const auto& entry : fs::recursive_directory_iterator(models_dir_)) {
         if (!entry.is_regular_file()) continue;
         if (entry.path().extension() != ".gguf") continue;
@@ -603,7 +605,11 @@ void ModelConfigManager::scanModelBundles() {
         std::transform(filename_lower.begin(), filename_lower.end(), filename_lower.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         if (filename_lower.find("mmproj") != std::string::npos) {
-            mmproj_by_dir[entry.path().parent_path().string()] = entry.path().string();
+            const auto directory = entry.path().parent_path().string();
+
+            if (!mmproj_by_dir.emplace(directory, entry.path().string()).second) {
+                ambiguous_mmproj_dirs.insert(directory);
+            }
         }
     }
 
@@ -713,13 +719,46 @@ void ModelConfigManager::scanModelBundles() {
             // Pair with a sibling mmproj projector, if one was found in the
             // pre-pass above, and mark the model vision-capable.
             auto mmproj_it = mmproj_by_dir.find(entry.path().parent_path().string());
-            if (mmproj_it != mmproj_by_dir.end()) {
+            const bool unique_projector =
+                mmproj_it != mmproj_by_dir.end() &&
+                ambiguous_mmproj_dirs.count(entry.path().parent_path().string()) == 0;
+
+            if (unique_projector && !is_embedding) {
                 config.mmproj_path     = mmproj_it->second;
                 config.supports_vision = true;
                 config.supports_audio  = mmprojHasAudioEncoder(config.mmproj_path);
             } else {
                 config.supports_vision = false;
                 config.supports_audio  = false;
+            }
+
+            // Chat vision capability and joint embedding capability are separate.
+            // Only EmbeddingGemma 2 supports this embedding path; the original
+            // gemma-embedding/300M remains text-only even beside a projector.
+            // A matching projector is still required; MTMD validates its tensors
+            // when loading. Never infer embedding capability from a filename.
+            if (meta.isValid && architecture == "gemma-embedding2" && unique_projector) {
+                const auto projector_meta =
+                    GgufMetadataReader::readMetadata(mmproj_it->second);
+
+                if (projector_meta.isValid && projector_meta.architecture == "clip") {
+                    config.mmproj_path = mmproj_it->second;
+                    config.supports_vision = true;
+                    config.supports_multimodal_embedding = true;
+                    config.embedding_dimensions = 768;
+                    config.pooling_type = "mean";
+                    config.normalize_embeddings = true;
+                    LOG_INFO("[ModelConfigManager] Enabled joint embeddings for '"
+                             << model_id << "' with projector '" << config.mmproj_path << "'");
+                } else {
+                    LOG_WARN("[ModelConfigManager] Invalid embedding projector for '"
+                             << model_id << "'; joint embeddings remain disabled");
+                }
+            }
+
+            if (ambiguous_mmproj_dirs.count(entry.path().parent_path().string())) {
+                LOG_WARN("[ModelConfigManager] Multiple sibling projectors for '"
+                         << model_id << "'; use metadata.json to select a matching mmproj");
             }
 
             // Store Jinja template from GGUF header
@@ -988,10 +1027,41 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
         patchVlmImageEncoderVisionParam(metadata, pipeline_nodes, bundle_path, processed_config_dir);
     }
 
+    if (config.runtime == "embeddingllamacpp" && config.model_type != "embedding") {
+        throw std::runtime_error("embeddingllamacpp runtime requires model_type embedding");
+    }
+
     if (config.model_type == "embedding") {
+        const bool llama_embedding =
+            config.runtime == "llamacpp" || config.runtime == "embeddingllamacpp";
         const auto model_files =
             metadata.value("model_files", json::object());
         const fs::path bundle_root = fs::weakly_canonical(bundle_path);
+
+        if (config.supports_multimodal_embedding) {
+            const auto projector = embedding.value("mmproj", std::string{});
+
+            if (!llama_embedding || projector.empty() ||
+                config.embedding_dimensions != 768 || !config.normalize_embeddings ||
+                config.pooling_type != "mean") {
+                throw std::runtime_error(
+                    "Multimodal embeddings require llama.cpp, mmproj, "
+                    "768 dimensions, mean pooling and normalization");
+            }
+
+            const auto candidate = fs::weakly_canonical(bundle_root / projector);
+            const auto relative = candidate.lexically_relative(bundle_root);
+
+            if (relative.empty() ||
+                *relative.begin() == fs::path("..") ||
+                candidate.extension() != ".gguf" ||
+                !fs::is_regular_file(candidate)) {
+                throw std::runtime_error("Embedding projector must be a GGUF inside the model bundle");
+            }
+
+            config.mmproj_path = candidate.string();
+        }
+
         for (const auto& [model_file, _] : model_files.items()) {
             const fs::path candidate =
                 fs::weakly_canonical(bundle_root / model_file);
@@ -999,14 +1069,17 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
             const bool inside_bundle =
                 !relative.empty() &&
                 *relative.begin() != fs::path("..");
-            if (config.runtime == "llamacpp" && inside_bundle &&
+
+            if (llama_embedding &&
+                inside_bundle &&
+                candidate.string() != config.mmproj_path &&
                 candidate.extension() == ".gguf" &&
                 fs::is_regular_file(candidate)) {
                 config.config_file = candidate.string();
                 break;
             }
         }
-        if (config.runtime == "llamacpp" && config.config_file.empty()) {
+        if (llama_embedding && config.config_file.empty()) {
             const fs::path manifest_path =
                 fs::path(bundle_path) / "geniex.json";
             if (fs::is_regular_file(manifest_path)) {
@@ -1024,6 +1097,7 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
                         !relative.empty() &&
                         *relative.begin() != fs::path("..");
                     if (inside_bundle &&
+                        candidate.string() != config.mmproj_path &&
                         candidate.extension() == ".gguf" &&
                         fs::is_regular_file(candidate)) {
                         config.config_file = candidate.string();
@@ -1032,7 +1106,7 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
                 }
             }
         }
-        if (config.runtime == "llamacpp" && config.config_file.empty()) {
+        if (llama_embedding && config.config_file.empty()) {
             throw std::runtime_error(
                 "llama.cpp embedding bundle has no GGUF model file");
         }
@@ -1471,6 +1545,10 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
         }
     }
 
+    if (config.runtime == "embeddingllamacpp" && !is_embedding) {
+        throw std::runtime_error("embeddingllamacpp runtime requires ModelType embedding");
+    }
+
     // ── Config / entry file ───────────────────────────────────────────────────
     // qairt bundles carry a Genie-style config. The manifest doesn't name it
     // directly, but ExtraFiles lists it; if genie_config.json exists in the
@@ -1528,7 +1606,8 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
     // llama_cpp bundles: each downloaded quantization in ModelFile becomes a
     // separate ModelConfig with its own id and config_file path.
 #ifdef QAI_FORGE_BUILD_LLAMACPP
-    if (config.config_file.empty() && config.runtime == "llamacpp") {
+    if (config.config_file.empty() &&
+        (config.runtime == "llamacpp" || config.runtime == "embeddingllamacpp")) {
         auto model_file = manifest.value("ModelFile", json::object());
         if (model_file.is_object() && !model_file.empty()) {
             std::vector<ModelConfig> results;

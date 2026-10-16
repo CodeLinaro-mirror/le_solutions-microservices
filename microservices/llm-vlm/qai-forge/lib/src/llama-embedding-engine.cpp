@@ -4,6 +4,21 @@
 #include "llama-embedding-engine.hpp"
 
 #include <llama.h>
+#ifdef QAI_FORGE_EMBEDDING_MTMD
+#include <mtmd.h>
+// Give stb_image functions internal linkage to avoid symbol collisions with
+// other stb_image implementations linked into the worker.
+#define STB_IMAGE_STATIC
+// Compile stb_image's implementation in this translation unit.
+#define STB_IMAGE_IMPLEMENTATION
+// Include the JPEG decoder; together with STBI_ONLY_PNG, exclude other formats.
+#define STBI_ONLY_JPEG
+// Include the PNG decoder, matching the embedding API's accepted image formats.
+#define STBI_ONLY_PNG
+#include <stb_image.h>
+#include <memory>
+#include <cstring>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -81,8 +96,15 @@ void LlamaEmbeddingEngine::initialize(
             "Embedding thread count must be positive");
     }
 
+#ifndef QAI_FORGE_EMBEDDING_MTMD
+    if (!config.mmproj_path.empty()) {
+        throw std::invalid_argument("This worker was built without multimodal embedding support");
+    }
+#endif
+
     llama_model_params model_params =
         llama_model_default_params();
+    model_params.n_gpu_layers = config.gpu_layers;
     model_ = llama_model_load_from_file(
         config.model_path.c_str(), model_params);
     if (!model_) {
@@ -138,6 +160,31 @@ void LlamaEmbeddingEngine::initialize(
                 "Embedding model requires sequence pooling");
         }
 
+#ifdef QAI_FORGE_EMBEDDING_MTMD
+        if (!config.mmproj_path.empty()) {
+            char architecture[128] = {};
+            llama_model_meta_val_str(model_, "general.architecture", architecture, sizeof(architecture));
+
+            if (std::string(architecture) != "gemma-embedding2" ||
+                native_dimension_ != 768 ||
+                llama_pooling_type(context_) != LLAMA_POOLING_TYPE_MEAN ||
+                config.context_size > 8192) {
+                throw std::invalid_argument(
+                    "Joint embeddings require EmbeddingGemma 2, mean pooling and context <=8192");
+            }
+
+            auto vision_params = mtmd_context_params_default();
+            vision_params.use_gpu = config.vision_use_gpu;
+            vision_params.n_threads = config.threads;
+            vision_params.image_max_tokens = 280;
+            vision_ = mtmd_init_from_file(config.mmproj_path.c_str(), model_, vision_params);
+
+            if (!vision_ || !mtmd_support_vision(vision_) || mtmd_decode_use_mrope(vision_)) {
+                throw std::runtime_error("Cannot initialize matching EmbeddingGemma 2 vision projector");
+            }
+        }
+#endif
+
         model_id_ = config.model_id;
         setNormalizeEmbeddings(config.normalize);
     } catch (...) {
@@ -147,6 +194,11 @@ void LlamaEmbeddingEngine::initialize(
 }
 
 void LlamaEmbeddingEngine::unload() noexcept {
+#ifdef QAI_FORGE_EMBEDDING_MTMD
+    if (vision_) mtmd_free(vision_);
+#endif
+
+    vision_ = nullptr;
     if (context_) {
         llama_free(context_);
     }
@@ -179,6 +231,19 @@ LlamaEmbeddingEngine::maxBatchSize() const noexcept {
 
 EmbeddingEngineResult LlamaEmbeddingEngine::embedNative(
     const std::vector<EmbeddingEngineInput>& inputs) {
+    // One engine owns model/context/projector lifetime. Text-only models are
+    // the no-projector subcase; preserve their multi-sequence batching.
+    return vision_ ? embedWithProjector(inputs) : embedText(inputs);
+}
+
+EmbeddingEngineResult LlamaEmbeddingEngine::embedText(
+    const std::vector<EmbeddingEngineInput>& inputs) {
+    for (const auto& input : inputs) {
+        if (!input.image.empty()) {
+            throw std::invalid_argument("Image input requires a configured vision projector");
+        }
+    }
+
     const llama_vocab* vocab =
         llama_model_get_vocab(model_);
     if (!vocab) {
@@ -314,6 +379,163 @@ std::string LlamaEmbeddingEngine::combineText(
             "Embedding text must not be empty");
     }
     return text;
+}
+
+EmbeddingEngineResult LlamaEmbeddingEngine::embedWithProjector(
+    const std::vector<EmbeddingEngineInput>& inputs) {
+#ifndef QAI_FORGE_EMBEDDING_MTMD
+    (void) inputs;
+    throw std::runtime_error("Multimodal embedding support is not compiled");
+#else
+    EmbeddingEngineResult result;
+    // Every logical input is evaluated in a single bidirectional batch.
+    // Decoding text and images separately would produce incorrect embeddings.
+    // Each logical input uses sequence 0 and positions starting at zero, so
+    // discard the preceding input's encoder/KV state before evaluating it.
+    for (const auto& input : inputs) {
+        llama_memory_clear(llama_get_memory(context_), /*data=*/true);
+        const auto text = combineText(input);
+
+        if (text.size() > 32768 || input.image.size() > 8u * 1024u * 1024u) {
+            throw std::invalid_argument("Embedding input exceeds byte limits");
+        }
+
+        mtmd::bitmap_ptr bitmap;
+
+        if (!input.image.empty()) {
+            const auto* data = input.image.data();
+            const auto size = static_cast<int>(input.image.size());
+            const unsigned char png[] = {137, 80, 78, 71, 13, 10, 26, 10};
+            const bool is_png = size >= 8 && std::memcmp(data, png, 8) == 0;
+            const bool is_jpeg = size >= 3 && data[0] == 255 && data[1] == 216 && data[2] == 255;
+            int width = 0, height = 0, channels = 0;
+
+            if ((!is_png && !is_jpeg) ||
+                !stbi_info_from_memory(data, size, &width, &height, &channels) ||
+                width <= 0 || height <= 0 ||
+                static_cast<uint64_t>(width) * height > 20000000) {
+                throw std::invalid_argument("Invalid PNG/JPEG or image exceeds pixel limit");
+            }
+
+            std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(
+                stbi_load_from_memory(data, size, &width, &height, &channels, 3),
+                stbi_image_free
+            );
+
+            if (!rgb) {
+                throw std::invalid_argument("Image decoding failed");
+            }
+
+            bitmap.reset(mtmd_bitmap_init(width, height, rgb.get()));
+
+            if (!bitmap) {
+                throw std::runtime_error("Cannot allocate image bitmap");
+            }
+        }
+
+        mtmd_input_text text_part{text.data(), text.size(), false, false};
+        mtmd_input_part text_input{&text_part, nullptr};
+        mtmd_input_part image_input{nullptr, bitmap.get()};
+        const mtmd_input_part* parts[2] = {&text_input, &image_input};
+
+        if (input.image_before_text && bitmap) {
+            parts[0] = &image_input;
+            parts[1] = &text_input;
+        }
+
+        mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
+
+        if (!chunks || mtmd_tokenize_from_parts(
+                vision_, chunks.get(), parts, bitmap ? 2 : 1, true) != 0) {
+            throw std::invalid_argument("Multimodal tokenization failed");
+        }
+
+        size_t count = 0;
+
+        for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
+            count += mtmd_input_chunk_get_n_tokens(mtmd_input_chunks_get(chunks.get(), i));
+        }
+
+        if (!count || count > 8192 || count > llama_n_batch(context_) ||
+            count > llama_n_ubatch(context_)) {
+            throw std::invalid_argument("Joint input exceeds embedding context capacity");
+        }
+
+        std::unique_ptr<llama_batch_ext, decltype(&llama_batch_ext_free)> batch(
+            llama_batch_ext_init(context_),
+            llama_batch_ext_free
+        );
+
+        if (!batch) {
+            throw std::runtime_error("Cannot allocate mixed embedding batch");
+        }
+
+        // Keep image rows alive until the complete mixed batch has executed.
+        std::vector<std::vector<float>> image_rows;
+        llama_pos position = 0;
+        const size_t width = llama_model_n_embd_inp(model_);
+
+        for (size_t i = 0; i < mtmd_input_chunks_size(chunks.get()); ++i) {
+            const auto* chunk = mtmd_input_chunks_get(chunks.get(), i);
+            const auto type = mtmd_input_chunk_get_type(chunk);
+            size_t rows = mtmd_input_chunk_get_n_tokens(chunk);
+            const llama_token* tokens = nullptr;
+            const float* embeddings = nullptr;
+
+            if (type == MTMD_INPUT_CHUNK_TYPE_TEXT) {
+                tokens = mtmd_input_chunk_get_tokens_text(chunk, &rows);
+            } else if (type == MTMD_INPUT_CHUNK_TYPE_IMAGE) {
+                if (mtmd_encode_chunk(vision_, chunk) != 0) {
+                    throw std::runtime_error("Vision encoding failed");
+                }
+
+                embeddings = mtmd_get_output_embd(vision_);
+
+                if (!embeddings) {
+                    throw std::runtime_error("Vision encoder returned no data");
+                }
+
+                image_rows.emplace_back(embeddings, embeddings + rows * width);
+                embeddings = image_rows.back().data();
+            } else {
+                throw std::invalid_argument("Only text and images are supported");
+            }
+
+            for (size_t row = 0; row < rows; ++row) {
+                const int index = tokens
+                    ? llama_batch_ext_add_token(batch.get(), 0, tokens[row])
+                    : llama_batch_ext_add_embd(batch.get(), 0,
+                        llama_embd{embeddings + row * width, 1, width});
+
+                if (index < 0 ||
+                    !llama_batch_ext_set_pos(batch.get(), index, &position) ||
+                    !llama_batch_ext_set_output_embd(batch.get(), index, true)) {
+                    throw std::runtime_error("Cannot construct joint embedding batch");
+                }
+
+                ++position;
+            }
+        }
+
+        const auto process = llama_model_has_encoder(model_)
+            ? LLAMA_PROCESS_TYPE_ENCODE : LLAMA_PROCESS_TYPE_DECODE;
+
+        if (llama_process(context_, process, batch.get()) != 0) {
+            throw std::runtime_error("Joint embedding evaluation failed");
+        }
+
+        const float* vector = llama_get_embeddings_seq(context_, 0);
+
+        if (!vector) {
+            throw std::runtime_error("No pooled joint embedding returned");
+        }
+
+        result.embeddings.emplace_back(vector, vector + native_dimension_);
+        result.prompt_tokens += static_cast<int>(count);
+    }
+
+    return result;
+#endif
 }
 
 }  // namespace qai_forge

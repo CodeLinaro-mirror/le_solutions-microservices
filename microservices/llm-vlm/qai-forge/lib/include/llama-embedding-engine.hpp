@@ -12,6 +12,7 @@
 struct llama_context;
 struct llama_model;
 struct llama_vocab;
+struct mtmd_context;
 
 namespace qai_forge {
 
@@ -39,6 +40,12 @@ private:
     static std::string combineText(
         const EmbeddingEngineInput& input);
 
+    EmbeddingEngineResult embedText(
+        const std::vector<EmbeddingEngineInput>& inputs);
+    EmbeddingEngineResult embedWithProjector(
+        const std::vector<EmbeddingEngineInput>& inputs);
+
+    mtmd_context* vision_ = nullptr;
     llama_model* model_ = nullptr;
     llama_context* context_ = nullptr;
     std::string model_id_;

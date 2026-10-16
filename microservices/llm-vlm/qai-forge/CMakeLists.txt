@@ -1369,6 +1369,20 @@ if(QAI_FORGE_BUILD_LLAMACPP AND QAI_FORGE_BUILD_WORKERS AND LLAMACPP_LLAMA_LIB A
         lib/src/embedding-engine.cpp
         lib/src/llama-embedding-engine.cpp
     )
+
+    option(QAI_FORGE_EMBEDDING_MTMD
+        "Enable native joint embeddings (requires newer llama.cpp mixed-batch API)" ON)
+
+    if(QAI_FORGE_EMBEDDING_MTMD)
+        if(NOT LLAMACPP_MTMD_LIB)
+            message(FATAL_ERROR "Joint embeddings require libmtmd from the matching llama.cpp build")
+        endif()
+
+        target_compile_definitions(llamacpp-embedding-worker PRIVATE QAI_FORGE_EMBEDDING_MTMD)
+        target_include_directories(llamacpp-embedding-worker PRIVATE ${STB_SOURCE_DIR})
+        target_link_libraries(llamacpp-embedding-worker PRIVATE ${LLAMACPP_MTMD_LIB})
+    endif()
+
     target_include_directories(llamacpp-embedding-worker PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/lib/include
         ${LLAMACPP_INCLUDE_PATH}
@@ -1417,6 +1431,19 @@ if(QAI_FORGE_BUILD_LLAMACPP AND QAI_FORGE_BUILD_WORKERS AND LLAMACPP_LLAMA_LIB A
     target_compile_definitions(llamacpp-inference-worker PRIVATE
         QAI_FORGE_BUILD_LLAMACPP
     )
+
+    # llama.cpp introduced the common_json wrapper together with associated
+    # chat-prompt and mtmd helper API changes. Keep source compatibility with
+    # older explicitly overridden pins while using the newer default pin.
+    if(EXISTS "${LLAMACPP_INCLUDE_PATH}/common/json.h")
+        target_compile_definitions(llamacpp-inference-worker PRIVATE
+            QAI_FORGE_LLAMACPP_COMMON_JSON_API
+        )
+    endif()
+
+    if(QAI_FORGE_EMBEDDING_MTMD)
+        target_compile_definitions(llamacpp-inference-worker PRIVATE QAI_FORGE_EMBEDDING_MTMD)
+    endif()
 
     # Important: llama-common must come before llama/ggml in the link order
     # to resolve GGUF symbols properly (matches qai_forge's own link order above).

@@ -114,8 +114,11 @@ json execute(qai_forge::LlamaEmbeddingEngine& engine, OutputMemory& memory,
 
         qai_forge::EmbeddingEngineRequest request;
         request.model_id = command.at("model").get<std::string>();
-        const auto inputs =
-            command.at("inputs").get<std::vector<std::vector<std::string>>>();
+        const auto& inputs = command.at("inputs");
+
+        if (!inputs.is_array() || inputs.size() > 64) {
+            throw std::invalid_argument("Invalid embedding batch");
+        }
 
         if (inputs.empty()) {
             throw std::invalid_argument("Empty embedding batch");
@@ -126,13 +129,51 @@ json execute(qai_forge::LlamaEmbeddingEngine& engine, OutputMemory& memory,
                 throw std::invalid_argument("Empty embedding input");
             }
 
-            for (const auto& text : parts) {
-                if (text.empty()) {
-                    throw std::invalid_argument("Empty embedding text");
+            if (!parts.is_array()) {
+                throw std::invalid_argument("Invalid input parts");
+            }
+
+            qai_forge::EmbeddingEngineInput input;
+
+            for (const auto& part : parts) {
+                if (part.is_string()) {
+                    auto text = part.get<std::string>();
+
+                    if (text.empty()) {
+                        throw std::invalid_argument("Empty embedding text");
+                    }
+
+                    input.text_parts.push_back(std::move(text));
+                } else if (part.is_object() && input.image.empty()) {
+                    const auto& offset_value = part.at("image_offset");
+                    const auto& size_value = part.at("image_bytes");
+
+                    if (!offset_value.is_number_unsigned() ||
+                        !size_value.is_number_unsigned()) {
+                        throw std::invalid_argument("Invalid image bounds");
+                    }
+
+                    const auto offset = offset_value.get<std::size_t>();
+                    const auto bytes = size_value.get<std::size_t>();
+
+                    if (!bytes || bytes > 8u * 1024u * 1024u ||
+                        offset > memory.capacity ||
+                        bytes > memory.capacity - offset) {
+                        throw std::invalid_argument("Image exceeds shared memory bounds");
+                    }
+
+                    input.image_before_text = input.text_parts.empty();
+                    input.image.assign(memory.data + offset, memory.data + offset + bytes);
+                } else {
+                    throw std::invalid_argument("Invalid or repeated image part");
                 }
             }
 
-            request.inputs.push_back({parts});
+            if (!input.image.empty() && input.text_parts.size() != 1) {
+                throw std::invalid_argument("Joint input requires exactly one text part");
+            }
+
+            request.inputs.push_back(std::move(input));
         }
 
         const auto dimensions = static_cast<std::size_t>(engine.nativeDimension());
@@ -199,6 +240,7 @@ int main() {
             qai_forge::EmbeddingEngineConfig config;
             config.model_id     = init.at("model").get<std::string>();
             config.model_path   = init.at("model_path").get<std::string>();
+            config.mmproj_path  = init.value("mmproj_path", "");
             config.context_size = init.value("context_size", 4096);
             config.threads      = init.value("threads", 1);
             config.pooling_type = init.value("pooling_type", "model");

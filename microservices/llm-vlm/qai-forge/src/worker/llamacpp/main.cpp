@@ -997,16 +997,29 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         inputs.use_jinja = true;
         inputs.add_generation_prompt = true;
         inputs.enable_thinking = cmd.value("enable_thinking", true);
-        inputs.messages =
-            common_chat_msgs_parse_oaicompat(common_json::parse(messages_json.dump()));
+#ifdef QAI_FORGE_LLAMACPP_COMMON_JSON_API
+        inputs.messages = common_chat_msgs_parse_oaicompat(
+            common_json::parse(messages_json.dump()));
+#else
+        inputs.messages = common_chat_msgs_parse_oaicompat(messages_json);
+#endif
 
         json tools = cmd.value("tools", json::array());
         if (tools.is_array() && !tools.empty()) {
-            inputs.tools = common_chat_tools_parse_oaicompat(common_json::parse(tools.dump()));
+#ifdef QAI_FORGE_LLAMACPP_COMMON_JSON_API
+            inputs.tools = common_chat_tools_parse_oaicompat(
+                common_json::parse(tools.dump()));
+#else
+            inputs.tools = common_chat_tools_parse_oaicompat(tools);
+#endif
         }
 
         common_chat_params chat_params = common_chat_templates_apply(sess.chat_templates.get(), inputs);
+#ifdef QAI_FORGE_LLAMACPP_COMMON_JSON_API
         prompt = chat_params.prompt.str();
+#else
+        prompt = chat_params.prompt;
+#endif
     } catch (const std::exception& e) {
         sendError(event_id, std::string("Failed to render chat template: ") + e.what());
         sendReady();
@@ -1057,8 +1070,11 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         mtmd::input_chunks mtmd_chunks(mtmd_input_chunks_init());
         for (const auto& view : marker_plan) {
             auto wrapper = mtmd_helper_bitmap_init_from_buf(
-                sess.mtmd_ctx, view.data, view.len, /*placeholder=*/false,
-                mtmd_helper_init_opt_default());
+                sess.mtmd_ctx, view.data, view.len, /*placeholder=*/false
+#ifdef QAI_FORGE_LLAMACPP_COMMON_JSON_API
+                , mtmd_helper_init_opt_default()
+#endif
+            );
             if (!wrapper.bitmap) {
                 sendError(event_id, "Failed to decode media item", "invalid_media");
                 sendReady();

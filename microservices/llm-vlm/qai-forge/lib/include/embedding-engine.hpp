@@ -22,11 +22,19 @@ struct EmbeddingEngineConfig {
     int threads = 1;
     std::string pooling_type = "mean";
     bool normalize = true;
+    // Optional matching vision projector. Empty preserves text-only inference.
+    std::string mmproj_path;
+    int gpu_layers = 0;
+    bool vision_use_gpu = false;
 };
 
 /** One logical text input. Multiple parts are joined in their given order. */
 struct EmbeddingEngineInput {
     std::vector<std::string> text_parts;
+    // Encoded image bytes, not a caption. Initially one image per input.
+    // image_before_text preserves the ordering of the logical content parts.
+    std::vector<unsigned char> image;
+    bool image_before_text = false;
 };
 
 /** Backend-neutral batched embedding request. */

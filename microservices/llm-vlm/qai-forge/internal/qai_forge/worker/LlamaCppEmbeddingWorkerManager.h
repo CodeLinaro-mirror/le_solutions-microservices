@@ -21,7 +21,8 @@ public:
         const std::string& model_path,
         int context_size,
         const std::string& pooling_type,
-        int threads);
+        int threads,
+        const std::string& mmproj_path = "");
 
     // Sends prepared text and returns native vectors without postprocessing.
     qai_forge::EmbeddingResponse embed(

@@ -97,52 +97,103 @@ void LlamaCppEmbeddingWorkerManager::ensureEmbeddingWorkerRunning(
     const std::string& model_path,
     int context_size,
     const std::string& pooling_type,
-    int threads) {
+    int threads,
+    const std::string& mmproj_path) {
     if (model_id.empty() || model_path.empty() ||
         context_size <= 0 || threads <= 0) {
         throw std::invalid_argument("Invalid embedding worker configuration");
     }
+
     setInitOptions({
         {"embedding_mode", true},
         {"model_path", model_path},
+        {"mmproj_path", mmproj_path},
         {"context_size", context_size},
         {"pooling_type", pooling_type},
         {"threads", threads},
         {"embedding_shm_fd", shared_memory_.fd()},
         {"embedding_shm_dir_bytes", shared_memory_.dirBytes()}
     });
+
     ensureWorkerRunning(model_id, model_path, "",
-        [this](const json& ready) {
+        [this] (const json& ready) {
             if (!ready.value("embedding_mode", false) ||
                 ready.value("native_dimensions", 0) <= 0) {
                 throw std::runtime_error("Worker did not initialize embedding mode");
             }
+
             native_dimensions_ = ready.at("native_dimensions").get<int>();
         });
 }
 
 qai_forge::EmbeddingResponse LlamaCppEmbeddingWorkerManager::embed(
     const qai_forge::EmbeddingRequest& request) {
-    if (request.model.empty() || request.inputs.empty() ||
-        !request.raw_images.empty()) {
+    if (request.model.empty() || request.inputs.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
                              "Embedding transport requires model and text inputs");
     }
+
     json inputs = json::array();
+    std::size_t image_offset = 0;
+
     for (const auto& input : request.inputs) {
         if (input.content.empty()) {
             throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
                                  "Embedding input requires text parts");
         }
+
         json parts = json::array();
+
         for (const auto& part : input.content) {
+            if (part.type == "image_url" && part.image_url && !part.text) {
+                const auto& reference = *part.image_url;
+                const std::string prefix = "raw_image://";
+
+                if (reference.compare(0, prefix.size(), prefix) != 0) {
+                    throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                         "Embedding images must be resolved to raw bytes");
+                }
+
+                const auto index_text = reference.substr(prefix.size());
+
+                if (index_text.empty() ||
+                    index_text.find_first_not_of("0123456789") != std::string::npos ||
+                    index_text.size() > 9) {
+                    throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                         "Invalid image reference");
+                }
+
+                const auto index = std::stoul(index_text);
+
+                if (index >= request.raw_images.size()) {
+                    throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                         "Image reference out of range");
+                }
+
+                const auto& image = request.raw_images[index];
+
+                if (image.empty() || image.size() > 8u * 1024u * 1024u ||
+                    image.size() > shared_memory_.dirBytes() - image_offset) {
+                    throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                         "Embedding image capacity exceeded");
+                }
+
+                std::memcpy(shared_memory_.data() + image_offset, image.data(), image.size());
+                parts.push_back({{"image_offset", image_offset}, {"image_bytes", image.size()}});
+                image_offset += image.size();
+
+                continue;
+            }
+
             if (part.type != "text" || !part.text || part.text->empty() ||
                 part.image_url) {
                 throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
                                      "llama.cpp embeddings support text only");
             }
+
             parts.push_back(*part.text);
         }
+
         inputs.push_back(std::move(parts));
     }
     const auto result = executeEmbeddingRequest(

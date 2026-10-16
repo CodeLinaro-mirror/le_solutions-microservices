@@ -11,6 +11,8 @@
 # Environment Variables:
 #   LLAMACPP_VERSION=8ca5a8008b57aa39f2601546c0d07912045080a5
 #                                                  llama.cpp version/branch/commit to build.
+#                                                  Retains the target branch pin for
+#                                                  session KV reuse and topology support.
 #   HEXAGON_SDK_VERSION=6.6.0.0                   Hexagon SDK version
 #   HEXAGON_TOOLS_VERSION=19.0.02                 Hexagon tools version
 #   HEXAGON_ARCH=v73                              Hexagon architecture (v68, v73, v75)

@@ -80,7 +80,7 @@ std::string providerForModel(const std::string& model_id) {
     if (runtime == "litert_lm") {
         return "litert_lm";
     }
-    if (runtime == "llamacpp") {
+    if (runtime == "llamacpp" || runtime == "embeddingllamacpp") {
         return "llamacpp";
     }
 

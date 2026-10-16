@@ -100,13 +100,104 @@ void EmbeddingsController::createEmbeddings(
 
     // ── input: non-empty string, or non-empty array of non-empty strings ─────
     std::vector<std::string> texts;
+    qai_forge::EmbeddingRequest request;
+    const bool structured = body.contains("input") &&
+        (body["input"].is_object() ||
+         (body["input"].is_array() && !body["input"].empty() &&
+          body["input"].front().is_object()));
+
     if (!body.contains("input")) {
         callback(detailResp("Field 'input' is required",
                             k422UnprocessableEntity));
         return;
     }
     const json& input = body["input"];
-    if (input.is_string()) {
+    if (structured) {
+        try {
+            const json items = input.is_object() ? json::array({input}) : input;
+
+            if (items.size() > 32) {
+                throw std::invalid_argument("Joint batch limit is 32 inputs");
+            }
+
+            std::size_t total_bytes = 0;
+
+            for (const auto& item : items) {
+                const auto& content = item.at("content");
+
+                if (!content.is_array() || content.empty() || content.size() > 2) {
+                    throw std::invalid_argument("Joint content requires one text and at most one image");
+                }
+
+                qai_forge::EmbeddingInput logical;
+                int texts_count = 0, images_count = 0;
+
+                for (const auto& value : content) {
+                    qai_forge::EmbeddingContentPart part;
+                    part.type = value.at("type").get<std::string>();
+
+                    if (part.type == "text") {
+                        part.text = value.at("text").get<std::string>();
+
+                        if (++texts_count > 1 || part.text->empty() || part.text->size() > 32768) {
+                            throw std::invalid_argument("Invalid joint text");
+                        }
+                    } else if (part.type == "image_url") {
+                        if (++images_count > 1) {
+                            throw std::invalid_argument("Only one image per input");
+                        }
+
+                        const auto url = value.at("image_url").at("url").get<std::string>();
+                        const std::string png = "data:image/png;base64,";
+                        const std::string jpeg = "data:image/jpeg;base64,";
+                        const auto prefix = url.compare(0, png.size(), png) == 0 ? png :
+                            url.compare(0, jpeg.size(), jpeg) == 0 ? jpeg : std::string{};
+
+                        if (prefix.empty()) {
+                            throw std::invalid_argument("Images must be PNG/JPEG base64 data URLs");
+                        }
+
+                        const auto encoded = url.substr(prefix.size());
+
+                        if (encoded.empty() || encoded.size() > 11184812 || encoded.size() % 4 ||
+                            encoded.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") != std::string::npos) {
+                            throw std::invalid_argument("Invalid image base64");
+                        }
+
+                        const auto bytes = drogon::utils::base64Decode(encoded);
+
+                        if (bytes.empty() || bytes.size() > 8u * 1024u * 1024u ||
+                            drogon::utils::base64Encode(
+                                reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size()) != encoded) {
+                            throw std::invalid_argument("Invalid or oversized image base64");
+                        }
+
+                        total_bytes += bytes.size();
+
+                        if (total_bytes > 32u * 1024u * 1024u) {
+                            throw std::invalid_argument("Image batch exceeds 32 MiB");
+                        }
+
+                        part.image_url = "raw_image://" + std::to_string(request.raw_images.size());
+                        request.raw_images.emplace_back(bytes.begin(), bytes.end());
+                    } else {
+                        throw std::invalid_argument("Unsupported joint content type");
+                    }
+
+                    logical.content.push_back(std::move(part));
+                }
+
+                if (texts_count != 1) {
+                    throw std::invalid_argument("Each input requires one text part");
+                }
+
+                request.inputs.push_back(std::move(logical));
+            }
+        } catch (const std::exception& e) {
+            callback(detailResp(e.what(), k422UnprocessableEntity));
+            return;
+        }
+    } else if (input.is_string()) {
         texts.push_back(input.get<std::string>());
     } else if (input.is_array() && !input.empty()) {
         for (const auto& item : input) {
@@ -184,7 +275,6 @@ void EmbeddingsController::createEmbeddings(
     }
 
     // ── Forward to qai-forge ─────────────────────────────────────────────────
-    qai_forge::EmbeddingRequest request;
     request.model = model;
     request.dimensions = dimensions;
     request.request_id = drogon::utils::getUuid();

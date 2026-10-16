@@ -46,6 +46,77 @@ void validateAndPrepare(scheduler::EmbeddingJobContext& context) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
                              "Invalid embedding input count");
     }
+
+    if (config->supports_multimodal_embedding) {
+        if ((config->runtime != "llamacpp" && config->runtime != "embeddingllamacpp") ||
+            config->mmproj_path.empty() ||
+            context.request.inputs.size() > 32 || context.request.task) {
+            throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                 "Invalid joint embedding configuration, batch, or task");
+        }
+
+        if (context.request.dimensions) {
+            const int d = *context.request.dimensions;
+
+            if (d != 128 && d != 256 && d != 512 && d != 768) {
+                throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                     "EmbeddingGemma 2 dimensions must be 128, 256, 512 or 768");
+            }
+        }
+
+        std::size_t total_image_bytes = 0;
+
+        for (const auto& input : context.request.inputs) {
+            int texts = 0, images = 0;
+
+            for (const auto& part : input.content) {
+                if (part.type == "text" && part.text && !part.image_url &&
+                    part.text->find_first_not_of(" \t\r\n") != std::string::npos &&
+                    part.text->size() <= 32768) {
+                    ++texts;
+                } else if (part.type == "image_url" && part.image_url && !part.text) {
+                    const std::string prefix = "raw_image://";
+                    const auto& ref = *part.image_url;
+
+                    if (ref.compare(0, prefix.size(), prefix) != 0) {
+                        throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                             "Joint embeddings require raw_image://N image references");
+                    }
+
+                    const auto index_text = ref.substr(prefix.size());
+
+                    if (index_text.empty() || index_text.size() > 9 ||
+                        index_text.find_first_not_of("0123456789") != std::string::npos) {
+                        throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                             "Invalid image reference");
+                    }
+
+                    const auto index = std::stoul(index_text);
+
+                    if (index >= context.request.raw_images.size() ||
+                        context.request.raw_images[index].empty() ||
+                        context.request.raw_images[index].size() > 8u * 1024u * 1024u) {
+                        throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                             "Invalid image byte count or index");
+                    }
+
+                    total_image_bytes += context.request.raw_images[index].size();
+                    ++images;
+                } else {
+                    throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                         "Invalid joint embedding content part");
+                }
+            }
+
+            if (texts != 1 || images > 1 || total_image_bytes > 32u * 1024u * 1024u) {
+                throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
+                                     "Joint inputs require one text and at most one image;image batch limit is 32 MiB");
+            }
+        }
+        // Do not apply the legacy text-only Gemma instruction adapter.
+        return;
+    }
+
     if (!context.request.raw_images.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
                              "Text embeddings do not support images");

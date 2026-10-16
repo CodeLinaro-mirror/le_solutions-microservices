@@ -16,4 +16,10 @@ extern "C" void qai_forge_register_plugin(PluginRegistry& registry) {
         return std::make_unique<LlamaCppEmbeddingBackend>();
     };
     registry.registerEmbedding("llamacpp", std::move(entry));
+
+    PluginRegistry::EmbeddingEntry embedding;
+    embedding.create_backend = []() -> std::unique_ptr<qai_forge::IEmbeddingBackend> {
+        return std::make_unique<LlamaCppEmbeddingBackend>();
+    };
+    registry.registerEmbedding("embeddingllamacpp", std::move(embedding));
 }

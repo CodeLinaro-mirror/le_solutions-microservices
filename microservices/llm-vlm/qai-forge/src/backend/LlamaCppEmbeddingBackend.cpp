@@ -24,7 +24,8 @@ void LlamaCppEmbeddingBackend::loadModel(const std::string& model_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto config =
         ModelConfigManager::getInstance().getModelConfig(model_id);
-    if (!config || config->runtime != "llamacpp" ||
+    if (!config ||
+        (config->runtime != "llamacpp" && config->runtime != "embeddingllamacpp") ||
         config->model_type != "embedding" || config->config_file.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
                              "Model is not a llama.cpp embedding model");
@@ -33,7 +34,8 @@ void LlamaCppEmbeddingBackend::loadModel(const std::string& model_id) {
     worker_->ensureEmbeddingWorkerRunning(
         model_id, config->config_file, std::max(1, config->context_size),
         config->pooling_type,
-        static_cast<int>(std::max(1U, std::thread::hardware_concurrency())));
+        static_cast<int>(std::max(1U, std::thread::hardware_concurrency())),
+        config->supports_multimodal_embedding ? config->mmproj_path : "");
     model_id_ = model_id;
 }
 

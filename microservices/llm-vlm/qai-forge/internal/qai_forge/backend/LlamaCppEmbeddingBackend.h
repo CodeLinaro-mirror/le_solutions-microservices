@@ -13,7 +13,7 @@ class LlamaCppEmbeddingWorkerManager;
 
 // Runtime-specific transport only. Text preparation and vector finalization
 // are owned by EmbeddingOrchestrator.
-class LlamaCppEmbeddingBackend final : public qai_forge::IEmbeddingBackend {
+class LlamaCppEmbeddingBackend : public qai_forge::IEmbeddingBackend {
 public:
     LlamaCppEmbeddingBackend();
     ~LlamaCppEmbeddingBackend() override;
