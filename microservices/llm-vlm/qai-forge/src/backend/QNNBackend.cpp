@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <unordered_set>
 #include <utility>
 
 // Default worker binary path — overridable via QNN_WORKER_BINARY env var.
@@ -259,9 +261,15 @@ TensorInferenceResponse QNNBackend::infer(
     result.model      = request.model;
     result.request_id = request.request_id;
 
+    // output_names is already the union across the batch; the worker returns
+    // every output, so skip the ones nobody asked for instead of copying them.
+    const std::unordered_set<std::string> wanted(
+        request.output_names.begin(), request.output_names.end());
+
     for (const auto& t : exec_result.outputs) {
         OutputTensor out;
         out.name  = t.value("name", "");
+        if (!wanted.empty() && wanted.count(out.name) == 0) continue;
         out.dtype = tensorDataTypeFromString(t.value("dtype", "FP32"));
 
         for (auto d : t.value("shape", json::array()))
@@ -273,8 +281,10 @@ TensorInferenceResponse QNNBackend::infer(
         if (offset + len > 2 * shared_memory_->dirBytes())
             throw std::runtime_error("output data_ref out of bounds");
 
-        out.data.resize(len);
-        std::memcpy(out.data.data(), shared_memory_->data() + offset, len);
+        // Copy out of the shared region (reused by the next batch). assign()
+        // avoids the zero-fill that resize() + memcpy() would do first.
+        const uint8_t* src = shared_memory_->data() + offset;
+        out.data.assign(src, src + len);
 
         result.outputs.push_back(std::move(out));
     }

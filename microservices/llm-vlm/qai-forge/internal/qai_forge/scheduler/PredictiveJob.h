@@ -15,7 +15,9 @@
 namespace scheduler {
 
 struct PredictiveCallbacks {
-    std::function<void(const TensorInferenceResponse&)> on_complete;
+    // Receives the response by rvalue so the consumer can take ownership
+    // without copying the output tensors.
+    std::function<void(TensorInferenceResponse&&)> on_complete;
     std::function<void(const GenAIException&)> on_error;
 };
 

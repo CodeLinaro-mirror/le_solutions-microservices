@@ -396,14 +396,15 @@ struct QaiForge::Impl {
         submitOrThrow(job, options.previous_response_id);
     }
 
-    TensorInferenceResponse infer(const TensorInferenceRequest& request) {
+    TensorInferenceResponse infer(TensorInferenceRequest request) {
         const std::string job_id = request.request_id.empty()
             ? generatedPredictiveJobId()
             : request.request_id;
+        std::string model = request.model;
         scheduler::PredictiveJobContext context{
             job_id,
-            request.model,
-            request,
+            std::move(model),
+            std::move(request),
         };
 
         auto promise =
@@ -415,13 +416,13 @@ struct QaiForge::Impl {
         scheduler::PredictiveCallbacks callbacks;
         callbacks.on_complete =
             [promise, callback_mutex, completed](
-                const TensorInferenceResponse& response) {
+                TensorInferenceResponse&& response) {
                 setPromiseOnce(
                     promise,
                     callback_mutex,
                     completed,
                     [&response](std::promise<TensorInferenceResponse>& value) {
-                        value.set_value(response);
+                        value.set_value(std::move(response));
                     });
             };
         callbacks.on_error =
@@ -916,8 +917,8 @@ void QaiForge::generateStream(
     impl_->generateStream(request, std::move(callbacks), options);
 }
 
-TensorInferenceResponse QaiForge::infer(const TensorInferenceRequest& request) {
-    return impl_->infer(request);
+TensorInferenceResponse QaiForge::infer(TensorInferenceRequest&& request) {
+    return impl_->infer(std::move(request));
 }
 
 void QaiForge::start() {

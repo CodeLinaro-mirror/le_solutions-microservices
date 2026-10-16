@@ -163,10 +163,16 @@ public:
      * "runtime" field in metadata.json. Stateless — no session, no queuing.
      *
      * @param request  Input tensors (raw bytes) + model ID + output names.
+     *                 Input tensors may borrow transport buffers (see
+     *                 InputTensor::setView); infer() blocks until the backend
+     *                 has finished reading them.
      * @return         Output tensors (raw bytes) + inference stats.
      * @throws GenAIException on model-not-found or inference failure.
+     *
+     * The request is consumed (moved into the job), so pass it with
+     * std::move; to keep using a request afterwards, copy it explicitly.
      */
-    TensorInferenceResponse infer(const TensorInferenceRequest& request);
+    TensorInferenceResponse infer(TensorInferenceRequest&& request);
 
     // ── Future modalities (not yet implemented) ───────────────────────────────
     //

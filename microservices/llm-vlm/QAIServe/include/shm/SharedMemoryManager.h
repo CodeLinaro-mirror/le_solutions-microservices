@@ -12,8 +12,10 @@
 // registers the region with QAIServe by name. Subsequent /infer or
 // /generate requests reference the region by name instead of embedding the
 // bytes in the HTTP body — QAIServe resolves the reference to a mapped
-// pointer and does a single local memcpy into the existing owning
-// InputTensor::data / image buffer (see OipBinaryParser / InferController).
+// pointer and lends it to the backend as a zero-copy InputTensor view (the
+// region's shared_ptr keeps the mapping alive); the first copy is the
+// backend's own memcpy into its worker transport (see OipBinaryParser /
+// InferController).
 // The same region can also be referenced as a *requested output* on
 // /infer — QAIServe memcpy's the OutputTensor bytes into the region after
 // inference instead of returning them as a JSON "data" array.

@@ -50,8 +50,8 @@ postproc_abi::OutputTensor toAbi(const OutputTensor& t) {
     out.name     = t.name;
     out.shape    = t.shape;
     out.dtype    = toAbi(t.dtype);
-    out.data     = t.data.data();
-    out.data_len = t.data.size();
+    out.data     = t.bytes();
+    out.data_len = t.size();
     return out;
 }
 

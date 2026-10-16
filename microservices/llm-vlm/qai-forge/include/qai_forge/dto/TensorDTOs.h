@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <cctype>
 #include <cstddef>
@@ -18,9 +20,10 @@
 // multipart. The transport layer (Layer 1) handles encoding/decoding.
 //
 // Design invariants:
-//   - Transport layer decodes base64/multipart → InputTensor.data (raw bytes)
+//   - Transport layer decodes base64/multipart → InputTensor.data (raw bytes),
+//     or lends its receive buffer via InputTensor::setView() (zero-copy)
 //   - Orchestration layer receives raw bytes, runs inference, returns raw bytes
-//   - Transport layer encodes OutputTensor.data → base64/JSON arrays
+//   - Transport layer encodes OutputTensor payload → base64/JSON arrays
 //   - The orchestration layer NEVER sees base64 or HTTP multipart
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -86,27 +89,68 @@ inline TensorDataType tensorDataTypeFromString(const std::string& s) {
 }
 
 /**
- * A single input tensor.
- * data contains raw bytes — the transport layer decoded base64/JSON arrays
- * before constructing this struct.
+ * Raw tensor bytes, either owned or borrowed. Shared by InputTensor and
+ * OutputTensor.
+ *
+ * The payload lives in one of two places:
+ *   - owned:    `data`, or
+ *   - borrowed: a non-owning view set with setView(), so bytes can be handed
+ *     over without a copy (a transport's receive buffer on the input side; a
+ *     slice of the batch's shared output buffer on the output side).
+ *
+ * Always read the payload through bytes()/size(), never `data` directly.
+ *
+ * Borrowed-view lifetime: the viewed memory must stay valid for as long as the
+ * tensor is used. Pass an `owner` to tie that lifetime to the tensor (e.g. the
+ * HttpRequestPtr, a shm region, the shared output buffer). Without an owner,
+ * the caller guarantees validity itself (see InputTensor).
  */
-struct InputTensor {
+struct TensorPayload {
+    std::vector<uint8_t>  data;   // owned raw bytes (unused when is_view)
+
+    bool                  is_view   = false;
+    const uint8_t*        view_ptr  = nullptr;
+    size_t                view_size = 0;
+    std::shared_ptr<const void> view_owner;  // optional keep-alive for the view
+
+    void setView(const uint8_t* ptr, size_t size,
+                 std::shared_ptr<const void> owner = {}) {
+        data.clear();
+        is_view    = true;
+        view_ptr   = ptr;
+        view_size  = size;
+        view_owner = std::move(owner);
+    }
+
+    const uint8_t* bytes() const { return is_view ? view_ptr : data.data(); }
+    size_t         size()  const { return is_view ? view_size : data.size(); }
+};
+
+/**
+ * A single input tensor.
+ *
+ * Input views: infer() blocks until the backend is done reading the bytes, so
+ * a transport whose buffer outlives that call (e.g. a gRPC request message, a
+ * caller-owned C buffer) needs no owner. A transport whose buffer could
+ * otherwise be released earlier passes an owner.
+ */
+struct InputTensor : TensorPayload {
     std::string           name;   // tensor name (e.g. "input_0")
     std::vector<int64_t>  shape;  // tensor shape (e.g. [1, 224, 224, 3])
     TensorDataType        dtype;  // element data type
-    std::vector<uint8_t>  data;   // raw bytes (transport-decoded, never base64)
 };
 
 /**
  * A single output tensor.
- * data contains raw bytes — the transport layer encodes to base64/JSON arrays
- * before sending to the client.
+ * The payload is raw bytes — the transport layer encodes it to base64/JSON
+ * arrays before sending to the client. When a physical batch served several
+ * requests, each request's tensors are views into one shared buffer (the
+ * owner keeps it alive).
  */
-struct OutputTensor {
+struct OutputTensor : TensorPayload {
     std::string           name;   // tensor name (e.g. "output_0")
     std::vector<int64_t>  shape;  // tensor shape (e.g. [1, 1000])
     TensorDataType        dtype;  // element data type
-    std::vector<uint8_t>  data;   // raw bytes (transport encodes to base64/JSON)
 };
 
 /**

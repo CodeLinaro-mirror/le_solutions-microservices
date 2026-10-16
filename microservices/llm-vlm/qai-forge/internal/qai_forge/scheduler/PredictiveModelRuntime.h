@@ -69,7 +69,7 @@ private:
                   const GenAIException& error);
 
     static void notifyComplete(const PredictiveJobPtr& job,
-                               const TensorInferenceResponse& response);
+                               TensorInferenceResponse&& response);
     static void notifyError(const PredictiveJobPtr& job,
                             const GenAIException& error);
 

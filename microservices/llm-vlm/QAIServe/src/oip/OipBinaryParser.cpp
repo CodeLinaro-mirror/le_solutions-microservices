@@ -58,6 +58,8 @@ OipTensorInput OipBinaryParser::parseTensorJson(const json& j) {
     // JSON data array (non-binary, non-shm mode)
     if (has_data_array) {
         size_t elem_bytes = datatypeBytes(t.datatype);
+        t.data.reserve(j["data"].size() *
+                       ((t.datatype == "INT8" || t.datatype == "UINT8") ? 1 : 4));
         for (const auto& val : j["data"]) {
             // Store as raw bytes (little-endian)
             if (t.datatype == "FP32") {
@@ -96,10 +98,10 @@ bool OipBinaryParser::isBinaryRequest(const std::string& header_value) {
 // ─────────────────────────────────────────────────────────────────────────────
 // parseJson — standard JSON /infer request
 // ─────────────────────────────────────────────────────────────────────────────
-OipInferRequest OipBinaryParser::parseJson(const std::string& body) {
+OipInferRequest OipBinaryParser::parseJson(std::string_view body) {
     OipInferRequest req;
     try {
-        json j = json::parse(body);
+        json j = json::parse(body.begin(), body.end());
         req.id = j.value("id", "");
 
         if (j.contains("inputs") && j["inputs"].is_array()) {
@@ -138,24 +140,23 @@ OipInferRequest OipBinaryParser::parseJson(const std::string& body) {
 //   [0 .. header_len-1]  JSON header
 //   [header_len .. end]  Binary tensor data (concatenated in input order)
 // ─────────────────────────────────────────────────────────────────────────────
-OipInferRequest OipBinaryParser::parse(const std::string& body, size_t header_len) {
+OipInferRequest OipBinaryParser::parse(std::string_view body, size_t header_len) {
     if (body.size() < header_len) {
         throw OipBinaryParseError(
             "Body too short: expected at least " + std::to_string(header_len)
             + " bytes for JSON header, got " + std::to_string(body.size()));
     }
 
-    // Parse JSON header
-    std::string json_str(body.data(), header_len);
-    OipInferRequest req = parseJson(json_str);
+    // Parse JSON header (view into the body — no copy)
+    OipInferRequest req = parseJson(body.substr(0, header_len));
 
-    // Attach binary data to tensors that have binary_data_size set
+    // Point binary tensors at their slice of the body (zero-copy)
     size_t binary_offset = header_len;
     for (auto& tensor : req.inputs) {
         if (tensor.binary_data_size <= 0) continue;
 
         size_t n = static_cast<size_t>(tensor.binary_data_size);
-        if (binary_offset + n > body.size()) {
+        if (n > body.size() - binary_offset) {
             throw OipBinaryParseError(
                 "Binary data for tensor '" + tensor.name + "' extends beyond body: "
                 "need " + std::to_string(n) + " bytes at offset "
@@ -163,9 +164,8 @@ OipInferRequest OipBinaryParser::parse(const std::string& body, size_t header_le
                 + std::to_string(body.size()));
         }
 
-        tensor.data.assign(
-            reinterpret_cast<const uint8_t*>(body.data() + binary_offset),
-            reinterpret_cast<const uint8_t*>(body.data() + binary_offset + n));
+        tensor.binary_ptr = reinterpret_cast<const uint8_t*>(body.data() + binary_offset);
+        tensor.binary_len = n;
         binary_offset += n;
     }
 

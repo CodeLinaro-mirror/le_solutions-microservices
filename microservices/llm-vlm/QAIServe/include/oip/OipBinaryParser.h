@@ -34,6 +34,7 @@
 
 #include "oip/OipDTOs.h"
 #include <string>
+#include <string_view>
 #include <stdexcept>
 
 struct OipBinaryParseError : std::runtime_error {
@@ -45,12 +46,14 @@ public:
     /**
      * Parse an OIP binary extension request body.
      *
-     * @param body        Raw HTTP request body bytes
+     * @param body        Raw HTTP request body bytes. NOT copied: binary
+     *                    tensors in the result hold views (binary_ptr/len)
+     *                    into this buffer, which must outlive the result.
      * @param header_len  Value of Inference-Header-Content-Length header
      * @return            Parsed OipInferRequest with tensor data populated
      * @throws            OipBinaryParseError on malformed input
      */
-    static OipInferRequest parse(const std::string& body, size_t header_len);
+    static OipInferRequest parse(std::string_view body, size_t header_len);
 
     /**
      * Parse a standard JSON /infer request (no binary extension).
@@ -59,7 +62,7 @@ public:
      * @return      Parsed OipInferRequest
      * @throws      OipBinaryParseError on malformed JSON
      */
-    static OipInferRequest parseJson(const std::string& body);
+    static OipInferRequest parseJson(std::string_view body);
 
     /**
      * Detect whether a request uses the binary extension.

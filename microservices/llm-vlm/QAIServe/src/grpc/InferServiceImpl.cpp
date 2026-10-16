@@ -32,7 +32,11 @@ TensorInferenceRequest BuildRequest(const qai::forge::v1::InferRequest* proto_re
         tensor.name = t.name();
         tensor.shape.assign(t.shape().begin(), t.shape().end());
         tensor.dtype = tensorDataTypeFromString(t.datatype());
-        tensor.data.assign(t.contents().begin(), t.contents().end());
+        // Zero-copy: borrow the protobuf message's bytes. The sync handler
+        // keeps `request` alive and infer() blocks until the backend is done
+        // reading, so no owner token is needed.
+        tensor.setView(reinterpret_cast<const uint8_t*>(t.contents().data()),
+                       t.contents().size());
         dto.inputs.push_back(std::move(tensor));
     }
 
@@ -67,9 +71,10 @@ grpc::Status InferServiceImpl::Infer(
     TensorInferenceRequest dto = BuildRequest(request);
 
     try {
-        TensorInferenceResponse result = qai_forge::QaiForge::getInstance().infer(dto);
+        TensorInferenceResponse result =
+            qai_forge::QaiForge::getInstance().infer(std::move(dto));
 
-        response->set_model(!result.model.empty() ? result.model : dto.model);
+        response->set_model(!result.model.empty() ? result.model : model_name);
         response->set_request_id(result.request_id);
         response->set_latency_ms(result.stats.latency_ms);
         response->set_backend_name(result.stats.backend_name);
@@ -79,7 +84,7 @@ grpc::Status InferServiceImpl::Infer(
             t->set_name(out.name);
             for (auto d : out.shape) t->add_shape(d);
             t->set_datatype(tensorDataTypeToString(out.dtype));
-            t->set_contents(reinterpret_cast<const char*>(out.data.data()), out.data.size());
+            t->set_contents(reinterpret_cast<const char*>(out.bytes()), out.size());
         }
 
         return grpc::Status::OK;

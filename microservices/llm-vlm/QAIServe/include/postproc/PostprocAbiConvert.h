@@ -21,8 +21,8 @@ namespace postproc_convert {
 postproc_abi::DataType toAbi(TensorDataType dtype);
 TensorDataType fromAbi(postproc_abi::DataType dtype);
 
-// View only — the returned OutputTensor::data points into `t.data`, so it is
-// valid only as long as `t` outlives it.
+// View only — the returned OutputTensor::data points at `t`'s payload (owned
+// or itself a view), so it is valid only as long as `t` outlives it.
 postproc_abi::OutputTensor toAbi(const OutputTensor& t);
 
 postproc_abi::TensorSpec toAbi(const ModelTensorSpec& spec);

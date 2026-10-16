@@ -120,7 +120,8 @@ static std::string serialize_tensor_response(const TensorInferenceResponse& resp
         o["shape"] = shape;
         // Encode raw bytes as base64 or array — use array for simplicity
         json data = json::array();
-        for (uint8_t b : out.data) data.push_back(b);
+        const uint8_t* bytes = out.bytes();
+        for (size_t i = 0; i < out.size(); ++i) data.push_back(bytes[i]);
         o["data"] = data;
         outputs.push_back(o);
     }
@@ -278,6 +279,7 @@ int qai_forge_infer(const char*  request_json,
                     for (auto d : inp["shape"]) tensor.shape.push_back(d.get<int64_t>());
                 }
                 if (inp.contains("data") && inp["data"].is_array()) {
+                    tensor.data.reserve(inp["data"].size());
                     for (auto b : inp["data"]) tensor.data.push_back(b.get<uint8_t>());
                 }
                 req.inputs.push_back(std::move(tensor));
@@ -290,7 +292,7 @@ int qai_forge_infer(const char*  request_json,
         }
 
         TensorInferenceResponse resp =
-            qai_forge::QaiForge::getInstance().infer(req);
+            qai_forge::QaiForge::getInstance().infer(std::move(req));
 
         if (response_json_out)
             *response_json_out = alloc_str(serialize_tensor_response(resp));

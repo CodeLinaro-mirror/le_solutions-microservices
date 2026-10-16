@@ -136,30 +136,30 @@ std::vector<uint8_t> decodeDataArray(const json& data_arr, const std::string& da
     return bytes;
 }
 
-json encodeDataArray(const std::vector<uint8_t>& bytes, const std::string& datatype) {
+json encodeDataArray(const uint8_t* bytes, size_t size, const std::string& datatype) {
     json arr = json::array();
     if (datatype == "FP32") {
-        for (size_t i = 0; i + 3 < bytes.size(); i += 4) {
-            float v; std::memcpy(&v, bytes.data() + i, 4); arr.push_back(v);
+        for (size_t i = 0; i + 3 < size; i += 4) {
+            float v; std::memcpy(&v, bytes + i, 4); arr.push_back(v);
         }
     } else if (datatype == "INT32") {
-        for (size_t i = 0; i + 3 < bytes.size(); i += 4) {
-            int32_t v; std::memcpy(&v, bytes.data() + i, 4); arr.push_back(v);
+        for (size_t i = 0; i + 3 < size; i += 4) {
+            int32_t v; std::memcpy(&v, bytes + i, 4); arr.push_back(v);
         }
     } else if (datatype == "INT8") {
-        for (uint8_t b : bytes) arr.push_back(static_cast<int8_t>(b));
+        for (size_t i = 0; i < size; ++i) arr.push_back(static_cast<int8_t>(bytes[i]));
     } else if (datatype == "UINT8") {
-        for (uint8_t b : bytes) arr.push_back(b);
+        for (size_t i = 0; i < size; ++i) arr.push_back(bytes[i]);
     } else if (datatype == "INT16") {
-        for (size_t i = 0; i + 1 < bytes.size(); i += 2) {
-            int16_t v; std::memcpy(&v, bytes.data() + i, 2); arr.push_back(v);
+        for (size_t i = 0; i + 1 < size; i += 2) {
+            int16_t v; std::memcpy(&v, bytes + i, 2); arr.push_back(v);
         }
     } else if (datatype == "UINT16") {
-        for (size_t i = 0; i + 1 < bytes.size(); i += 2) {
-            uint16_t v; std::memcpy(&v, bytes.data() + i, 2); arr.push_back(v);
+        for (size_t i = 0; i + 1 < size; i += 2) {
+            uint16_t v; std::memcpy(&v, bytes + i, 2); arr.push_back(v);
         }
     } else {
-        for (uint8_t b : bytes) arr.push_back(b);
+        for (size_t i = 0; i < size; ++i) arr.push_back(bytes[i]);
     }
     return arr;
 }
@@ -229,6 +229,12 @@ void resolveShmImageRefs(OipGenerateRequest& oip_req) {
 }
 
 // Parse request body (JSON or binary extension) into a TensorInferenceRequest.
+//
+// Zero-copy where the wire format allows it: binary-extension tensors and
+// client-shm tensors are NOT copied — the returned InputTensors borrow the
+// HTTP request body / the mapped shm region (kept alive via view_owner).
+// Only JSON `data` arrays are decoded into owned storage.
+//
 // If `requested_outputs` is non-null, the parsed request's requested outputs
 // (including any shared_memory_region directives) are copied out through it
 // — callers that care about output-side shm (InferController::infer) pass a
@@ -237,23 +243,28 @@ void resolveShmImageRefs(OipGenerateRequest& oip_req) {
 TensorInferenceRequest buildInferRequest(const HttpRequestPtr& req, const std::string& model_name,
                                           std::vector<OipRequestedOutput>* requested_outputs = nullptr) {
     OipInferRequest oip_req;
+    const std::string_view body = req->getBody();
     std::string infer_header = req->getHeader("Inference-Header-Content-Length");
     if (OipBinaryParser::isBinaryRequest(infer_header)) {
         size_t header_len = static_cast<size_t>(std::stoul(infer_header));
-        oip_req = OipBinaryParser::parse(std::string(req->getBody()), header_len);
+        oip_req = OipBinaryParser::parse(body, header_len);
     } else {
-        oip_req = OipBinaryParser::parseJson(std::string(req->getBody()));
+        oip_req = OipBinaryParser::parseJson(body);
     }
 
     if (oip_req.inputs.empty()) {
         throw OipBinaryParseError("Missing required field: 'inputs'");
     }
 
+    // Keeps the request (and thus its body) alive for as long as any
+    // body-backed tensor view is in use.
+    const std::shared_ptr<const void> body_owner = req;
+
     TensorInferenceRequest request;
     request.model      = model_name;
     request.request_id = oip_req.id.empty() ? generateRequestId() : oip_req.id;
 
-    for (const auto& inp : oip_req.inputs) {
+    for (auto& inp : oip_req.inputs) {
         InputTensor tensor;
         tensor.name  = inp.name;
         tensor.dtype = tensorDataTypeFromString(inp.datatype);
@@ -272,13 +283,17 @@ TensorInferenceRequest buildInferRequest(const HttpRequestPtr& req, const std::s
                     inp.shared_memory_region, inp.shared_memory_offset, byte_size);
                 const uint8_t* ptr = static_cast<const uint8_t*>(region->mapped_addr)
                                       + inp.shared_memory_offset;
-                tensor.data.assign(ptr, ptr + byte_size);
+                // Borrow the mapping; `region` (shared_ptr) keeps it mapped
+                // even if the region is unregistered mid-request.
+                tensor.setView(ptr, byte_size, std::move(region));
             } catch (const std::exception& e) {
                 throw OipBinaryParseError(
                     "Tensor '" + inp.name + "' shared memory error: " + e.what());
             }
+        } else if (inp.binary_ptr) {
+            tensor.setView(inp.binary_ptr, inp.binary_len, body_owner);
         } else {
-            tensor.data = inp.data;
+            tensor.data = std::move(inp.data);
         }
         request.inputs.push_back(std::move(tensor));
     }
@@ -318,10 +333,10 @@ json buildRawOutputsJson(const TensorInferenceResponse& result,
             }
             try {
                 auto region = SharedMemoryManager::getInstance().getRegion(
-                    shm_out->shared_memory_region, shm_out->shared_memory_offset, out.data.size());
+                    shm_out->shared_memory_region, shm_out->shared_memory_offset, out.size());
                 uint8_t* ptr = static_cast<uint8_t*>(const_cast<void*>(region->mapped_addr))
                                 + shm_out->shared_memory_offset;
-                std::memcpy(ptr, out.data.data(), out.data.size());
+                std::memcpy(ptr, out.bytes(), out.size());
             } catch (const std::exception& e) {
                 throw OipBinaryParseError(
                     "Output '" + out.name + "' shared memory error: " + e.what());
@@ -331,7 +346,7 @@ json buildRawOutputsJson(const TensorInferenceResponse& result,
                 {"shared_memory_offset", shm_out->shared_memory_offset},
             };
         } else {
-            entry["data"] = encodeDataArray(out.data, dt);
+            entry["data"] = encodeDataArray(out.bytes(), out.size(), dt);
         }
         outputs_json.push_back(std::move(entry));
     }
@@ -404,7 +419,7 @@ void InferController::infer(
         HttpResponsePtr response;
         try {
             TensorInferenceResponse result =
-                qai_forge::QaiForge::getInstance().infer(request);
+                qai_forge::QaiForge::getInstance().infer(std::move(request));
 
             response = makeJson({
                 {"id",         result.request_id},
@@ -454,6 +469,11 @@ void InferController::inferPostprocess(
         return;
     }
 
+    // The postprocess is matched against the model's full output layout
+    // (matchLayout below) and expects every output tensor, so a client-supplied
+    // "outputs" subset must not narrow what inference returns. Empty = all.
+    infer_req.output_names.clear();
+
     // Look up postprocess by name (done before the inference thread so
     // an unknown postprocess fails fast without paying for inference first)
     const std::string postprocess_name = req->getParameter("postprocess");
@@ -496,7 +516,7 @@ void InferController::inferPostprocess(
         HttpResponsePtr response;
         try {
             TensorInferenceResponse raw =
-                qai_forge::QaiForge::getInstance().infer(infer_req);
+                qai_forge::QaiForge::getInstance().infer(std::move(infer_req));
 
             // Decode — stateless instance, no allocation. Wrapped in
             // try/catch like every other handler (/infer, /generate) —

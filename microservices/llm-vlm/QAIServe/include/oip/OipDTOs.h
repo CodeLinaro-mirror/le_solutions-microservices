@@ -45,9 +45,13 @@ struct OipTensorInput {
     std::string              name;
     std::vector<int64_t>     shape;
     std::string              datatype;   // "FP32", "INT32", "UINT8", etc.
-    std::vector<uint8_t>     data;       // raw bytes (little-endian)
+    std::vector<uint8_t>     data;       // raw bytes (little-endian), JSON `data` mode
     // Set when binary extension is used (data is in the binary body section)
     int64_t                  binary_data_size = 0;
+    // Binary extension: non-owning view into the caller's request body (no
+    // copy). Valid only while that body buffer is alive; `data` stays empty.
+    const uint8_t*           binary_ptr = nullptr;
+    size_t                   binary_len = 0;
     // Set when the client-facing system shared memory extension is used
     // (see shm/SharedMemoryManager.h) — data lives in a pre-registered POSIX
     // shm region instead of the HTTP body. Mutually exclusive with `data` /

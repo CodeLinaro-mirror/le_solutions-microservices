@@ -427,6 +427,17 @@ void PredictiveModelRuntime::executorLoop() {
                      << " latency_ms="
                      << physical_latency_ms
                      << " outputs=" << combined.outputs.size());
+            // Take ownership of each combined output once (a move, no copy).
+            // Every request's response then views its slice of that shared
+            // buffer, so demux costs no per-request copy; the buffer lives
+            // until the last response referencing it is released.
+            std::vector<std::shared_ptr<const std::vector<uint8_t>>> buffers;
+            buffers.reserve(combined.outputs.size());
+            for (auto& output : combined.outputs) {
+                buffers.push_back(std::make_shared<std::vector<uint8_t>>(
+                    std::move(output.data)));
+            }
+
             std::vector<TensorInferenceResponse> responses;
             responses.reserve(batch.size());
             for (const auto& entry : batch) {
@@ -441,26 +452,28 @@ void PredictiveModelRuntime::executorLoop() {
                     std::chrono::duration<double, std::milli>(
                         finished_at - started_at).count();
                 response.stats.backend_name = combined.stats.backend_name;
-                for (const auto& output : combined.outputs) {
+                for (size_t index = 0; index < combined.outputs.size(); ++index) {
+                    const auto& output = combined.outputs[index];
                     if (!wanted.empty() && wanted.count(output.name) == 0) continue;
+                    const auto& buffer = buffers[index];
                     if (output.shape.empty() ||
                         output.shape.front() != static_cast<int64_t>(capacity) ||
-                        output.data.size() % capacity != 0 ||
+                        buffer->size() % capacity != 0 ||
                         entry.batch_offset > capacity ||
                         entry.batch_count > capacity - entry.batch_offset) {
                         throw std::runtime_error(
                             "Backend returned an output that cannot be demultiplexed");
                     }
                     returned.insert(output.name);
-                    const size_t bytes_per_sample = output.data.size() / capacity;
+                    const size_t bytes_per_sample = buffer->size() / capacity;
                     const size_t begin_offset = entry.batch_offset * bytes_per_sample;
                     const size_t output_length = entry.batch_count * bytes_per_sample;
-                    OutputTensor split = output;
+                    OutputTensor split;
+                    split.name = output.name;
+                    split.dtype = output.dtype;
+                    split.shape = output.shape;
                     split.shape.front() = static_cast<int64_t>(entry.batch_count);
-                    split.data.assign(
-                        output.data.begin() + static_cast<std::ptrdiff_t>(begin_offset),
-                        output.data.begin() + static_cast<std::ptrdiff_t>(
-                            begin_offset + output_length));
+                    split.setView(buffer->data() + begin_offset, output_length, buffer);
                     response.outputs.push_back(std::move(split));
                 }
                 for (const auto& name : requested) {
@@ -483,7 +496,8 @@ void PredictiveModelRuntime::executorLoop() {
             for (size_t index = 0; index < batch.size(); ++index) {
                 if (batch[index].job->callbacks.on_complete) {
                     try {
-                        batch[index].job->callbacks.on_complete(responses[index]);
+                        batch[index].job->callbacks.on_complete(
+                            std::move(responses[index]));
                     } catch (...) {
                     }
                 }
@@ -736,12 +750,12 @@ void PredictiveModelRuntime::failJobs(
 
 void PredictiveModelRuntime::notifyComplete(
     const PredictiveJobPtr& job,
-    const TensorInferenceResponse& response) {
+    TensorInferenceResponse&& response) {
     if (!job || !job->callbacks.on_complete) {
         return;
     }
     try {
-        job->callbacks.on_complete(response);
+        job->callbacks.on_complete(std::move(response));
     } catch (...) {
     }
 }

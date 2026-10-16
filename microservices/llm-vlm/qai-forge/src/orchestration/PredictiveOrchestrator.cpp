@@ -79,7 +79,7 @@ bool shapeMatches(const std::vector<int64_t>& expected,
 size_t expectedByteCount(const InputTensor& input) {
     const size_t width = elementWidth(input.dtype);
     if (width == 0) {
-        return input.data.size();
+        return input.size();
     }
 
     size_t elements = 1;
@@ -184,11 +184,11 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
                 400);
         }
         const size_t expected_bytes = expectedByteCount(*input);
-        if (input->data.size() != expected_bytes) {
+        if (input->size() != expected_bytes) {
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
                 "Input tensor '" + input->name + "' has " +
-                    std::to_string(input->data.size()) +
+                    std::to_string(input->size()) +
                     " bytes but its shape requires " +
                     std::to_string(expected_bytes),
                 400);
@@ -299,10 +299,10 @@ TensorInferenceResponse PredictiveOrchestrator::executeBatch(
             throw std::runtime_error("Predictive batch input has an invalid batch dimension");
         }
         const size_t first_batch = static_cast<size_t>(first.shape.front());
-        if (first.data.size() % first_batch != 0) {
+        if (first.size() % first_batch != 0) {
             throw std::runtime_error("Predictive batch input byte count is not divisible by its batch size");
         }
-        const size_t bytes_per_sample = first.data.size() / first_batch;
+        const size_t bytes_per_sample = first.size() / first_batch;
         if (bytes_per_sample == 0 ||
             batch.capacity > std::numeric_limits<size_t>::max() / bytes_per_sample) {
             throw std::runtime_error("Predictive batch input byte count overflows");
@@ -326,8 +326,8 @@ TensorInferenceResponse PredictiveOrchestrator::executeBatch(
                 source.shape.size() != first.shape.size() || source.shape.empty() ||
                 source.shape.front() <= 0 ||
                 static_cast<size_t>(source.shape.front()) != entry.batch_count ||
-                source.data.size() % static_cast<size_t>(source.shape.front()) != 0 ||
-                source.data.size() != entry.batch_count * bytes_per_sample) {
+                source.size() % static_cast<size_t>(source.shape.front()) != 0 ||
+                source.size() != entry.batch_count * bytes_per_sample) {
                 throw std::runtime_error("Predictive batch inputs are incompatible");
             }
             for (size_t dimension = 1; dimension < first.shape.size(); ++dimension) {
@@ -335,7 +335,7 @@ TensorInferenceResponse PredictiveOrchestrator::executeBatch(
                     throw std::runtime_error("Predictive batch input shapes are incompatible");
                 }
             }
-            input.segments.push_back({source.data.data(), source.data.size()});
+            input.segments.push_back({source.bytes(), source.size()});
         }
 
         const auto config =
