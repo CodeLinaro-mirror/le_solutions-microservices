@@ -80,17 +80,22 @@ void LiteRTBackend::initialize(const std::string& model_id,
 
 void LiteRTBackend::initialize(
     const qai_forge::execution::RuntimeLaunchRequest& request) {
-    initialize(request.model_id, "", request.execution_plan);
+    initialize(request.model_id, "", request.execution_plan,
+               request.runtime_id);
 }
 
 void LiteRTBackend::initialize(
     const std::string& model_id,
     const std::string& requested_model_file,
-    const qai_forge::execution::ExecutionPlan& plan) {
+    const qai_forge::execution::ExecutionPlan& plan,
+    qai_forge::execution::RuntimeId runtime_id) {
     // Resolve model config from ModelConfigManager
     const auto mc = ModelConfigManager::getInstance().getModelConfig(model_id);
     if (!mc)
         throw std::runtime_error("LiteRTBackend: model not found: " + model_id);
+
+    if (runtime_id.model_id.empty()) runtime_id.model_id = model_id;
+    const std::string worker_model_id = runtime_id.key();
 
     std::string model_file = requested_model_file.empty()
         ? mc->config_file
@@ -144,7 +149,7 @@ void LiteRTBackend::initialize(
     // litert.hw_accelerators matches the mask sent in LOAD_MODEL. Throwing
     // here fails startup.
     channel_->loadModel(
-        model_id,
+        worker_model_id,
         init_params,
         shared_memory_->fd(),
         shared_memory_->data(),
@@ -170,7 +175,9 @@ void LiteRTBackend::initialize(
         });
     current_plan_ = plan;
     has_current_plan_ = true;
+    current_runtime_id_ = runtime_id;
     current_model_id_ = model_id;
+    current_worker_model_id_ = worker_model_id;
 
     LOG_INFO("[LiteRTBackend] Loaded model into shared worker process: " << model_id
              << " dispatch=" << dispatch_lib_dir
@@ -184,7 +191,7 @@ PredictiveExecuteRequest LiteRTBackend::prepareWorkerRequest(
         throw std::runtime_error("LiteRTBackend: shared memory is not initialized");
     }
     PredictiveExecuteRequest worker_request{
-        request.model, request.request_id,
+        current_worker_model_id_, request.request_id,
         nlohmann::ordered_json::array(), nlohmann::ordered_json::array()};
     size_t write_offset = 0;
     for (const auto& tensor : request.inputs) {
@@ -221,7 +228,7 @@ TensorInferenceResponse LiteRTBackend::infer(
     if (!channel_->isAlive() || !has_current_plan_ ||
         current_model_id_ != request.model) {
         if (has_current_plan_ && current_model_id_ == request.model) {
-            initialize(request.model, "", current_plan_);
+            initialize(request.model, "", current_plan_, current_runtime_id_);
         } else {
             initialize(request.model, "");
         }
@@ -241,7 +248,7 @@ TensorInferenceResponse LiteRTBackend::infer(
     };
 
     const auto exec_result =
-        channel_->executeInfer(request.model, event_id, execute_message);
+        channel_->executeInfer(current_worker_model_id_, event_id, execute_message);
 
     if (!exec_result.ok)
         throw std::runtime_error("LiteRTBackend::infer failed: " + exec_result.error_message);
@@ -281,10 +288,12 @@ void LiteRTBackend::shutdown() {
     // Only unload THIS model from the shared process — other LiteRT-backed
     // models resident in the same worker process are unaffected.
     if (has_current_plan_ && !current_model_id_.empty()) {
-        channel_->unloadModel(current_model_id_);
+        channel_->unloadModel(current_worker_model_id_);
     }
     shared_memory_.reset();
     current_plan_ = {};
+    current_runtime_id_ = {};
     has_current_plan_ = false;
     current_model_id_.clear();
+    current_worker_model_id_.clear();
 }

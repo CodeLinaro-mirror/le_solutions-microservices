@@ -80,4 +80,5 @@ private:
     qai_forge::execution::RuntimeId current_runtime_id_;
     bool has_current_plan_ = false;
     std::string current_model_id_;
+    std::string current_worker_model_id_;
 };

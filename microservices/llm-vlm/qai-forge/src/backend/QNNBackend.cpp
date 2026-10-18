@@ -84,6 +84,9 @@ void QNNBackend::initialize(
     if (!mc)
         throw std::runtime_error("QNNBackend: model not found: " + model_id);
 
+    if (runtime_id.model_id.empty()) runtime_id.model_id = model_id;
+    const std::string worker_model_id = runtime_id.key();
+
     // Resolve absolute model file path — prefer a caller-supplied path
     std::string model_file = requested_model_file.empty()
         ? mc->config_file  // config_file holds the processed path
@@ -136,7 +139,7 @@ void QNNBackend::initialize(
     // otherwise) — plus, for the exact case, that qnn.effective_device_id
     // matches the requested device_id. Throwing here fails startup.
     channel_->loadModel(
-        model_id,
+        worker_model_id,
         init_params,
         shared_memory_->fd(),
         shared_memory_->data(),
@@ -181,6 +184,7 @@ void QNNBackend::initialize(
     current_runtime_id_ = runtime_id;
     has_current_plan_ = true;
     current_model_id_ = model_id;
+    current_worker_model_id_ = worker_model_id;
 
     LOG_INFO("[QNNBackend] Loaded model into shared worker process: " << model_id
              << " backend=" << backend_lib);
@@ -189,7 +193,7 @@ void QNNBackend::initialize(
 PredictiveExecuteRequest QNNBackend::prepareWorkerRequest(
     const SegmentedTensorInferenceRequest& request) {
     if (!shared_memory_) throw std::runtime_error("QNNBackend: shared memory is not initialized");
-    PredictiveExecuteRequest result{request.model, request.request_id,
+    PredictiveExecuteRequest result{current_worker_model_id_, request.request_id,
         nlohmann::ordered_json::array(), nlohmann::ordered_json::array()};
     size_t write_offset = 0;
     for (const auto& tensor : request.inputs) {
@@ -246,7 +250,7 @@ TensorInferenceResponse QNNBackend::infer(
     };
 
     const auto exec_result =
-        channel_->executeInfer(request.model, event_id, execute_message);
+        channel_->executeInfer(current_worker_model_id_, event_id, execute_message);
 
     if (!exec_result.ok)
         throw std::runtime_error("QNNBackend::infer failed: " + exec_result.error_message);
@@ -286,11 +290,12 @@ void QNNBackend::shutdown() {
     // Only unload THIS model from the shared process — other QNN-backed
     // models resident in the same worker process are unaffected.
     if (has_current_plan_ && !current_model_id_.empty()) {
-        channel_->unloadModel(current_model_id_);
+        channel_->unloadModel(current_worker_model_id_);
     }
     shared_memory_.reset();
     current_plan_ = {};
     current_runtime_id_ = {};
     has_current_plan_ = false;
     current_model_id_.clear();
+    current_worker_model_id_.clear();
 }

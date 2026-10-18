@@ -122,7 +122,7 @@ PredictiveModelRuntime* PredictiveModelPool::reserve(
 }
 
 SubmitResult PredictiveModelPool::submit(
-    PredictiveModelRuntime* runtime,
+    PredictiveModelRuntime*& runtime,
     PredictiveJobPtr job) {
     if (!runtime || !job) {
         return SubmitResult{
@@ -153,11 +153,30 @@ SubmitResult PredictiveModelPool::submit(
             };
         }
         if (!runtime->enqueue(job, config_.max_queue_depth_per_model)) {
-            return SubmitResult{
-                SubmitStatus::REJECTED_QUEUE_FULL,
-                job->job_id,
-                "Predictive queue is full for model '" + job->model_id + "'",
-            };
+            // The runtime may have filled between reserve() and submit().
+            // Re-route once under the pool lock so concurrent submissions can
+            // use a newly-created replica when the cap permits it.
+            const auto original_runtime_id = runtime->runtimeId();
+            RuntimeRecord& retry_record =
+                routeOrCreateRuntimeLocked(job->model_id);
+            PredictiveModelRuntime* retry_runtime = retry_record.runtime.get();
+            if (retry_runtime != runtime &&
+                retry_runtime->enqueue(job, config_.max_queue_depth_per_model)) {
+                // Transfer the reservation to the runtime that accepted the job.
+                auto original_it = runtimes_.find(original_runtime_id);
+                if (original_it != runtimes_.end() &&
+                    original_it->second.reservation_count > 0) {
+                    --original_it->second.reservation_count;
+                }
+                ++retry_record.reservation_count;
+                runtime = retry_runtime;
+            } else {
+                return SubmitResult{
+                    SubmitStatus::REJECTED_QUEUE_FULL,
+                    job->job_id,
+                    "Predictive queue is full for model " + job->model_id,
+                };
+            }
         }
     }
 
@@ -413,6 +432,11 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
         }
         const RuntimeRecord& record = it->second;
         const ModelRuntimeSnapshot detailed = record.runtime->snapshot();
+
+        if (config_.max_queue_depth_per_model > 0 &&
+            detailed.queue.total() >= config_.max_queue_depth_per_model) {
+            continue;
+        }
         candidates.push_back(RuntimeCandidate{
             runtime_id,
             toRoutingState(detailed.state),

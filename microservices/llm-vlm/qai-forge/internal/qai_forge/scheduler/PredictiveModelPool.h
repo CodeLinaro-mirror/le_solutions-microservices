@@ -78,7 +78,7 @@ public:
     PredictiveModelRuntime* reserve(const std::string& model_id);
 
     /** @brief Submit a job to the reserved runtime's bounded FIFO. */
-    SubmitResult submit(PredictiveModelRuntime* runtime,
+    SubmitResult submit(PredictiveModelRuntime*& runtime,
                         PredictiveJobPtr job);
 
     /** @brief Release one pending runtime reservation. */

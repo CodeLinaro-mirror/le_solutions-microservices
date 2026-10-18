@@ -160,7 +160,8 @@ void PredictiveModelRuntime::start() {
         }
     }
     notifyStateChanged(ModelRuntimeState::NotResident);
-    LOG_INFO("[PredictiveModelRuntime] Started executor: model=" << model_id_);
+    LOG_INFO("[PredictiveModelRuntime] Started executor: model=" << model_id_
+             << " replica=" << runtime_id_.replica_id);
 }
 
 bool PredictiveModelRuntime::enqueue(PredictiveJobPtr job,
@@ -182,7 +183,8 @@ bool PredictiveModelRuntime::enqueue(PredictiveJobPtr job,
             {std::move(job), std::chrono::steady_clock::now()});
         const auto& queued = queue_.back().job;
         LOG_INFO("[PredictiveModelRuntime] Enqueued inference: model="
-                 << model_id_ << " request=" << queued->job_id
+                 << model_id_ << " replica=" << runtime_id_.replica_id
+                 << " request=" << queued->job_id
                  << " batch=" << requestBatchSize(queued->prepared)
                  << " queue_depth=" << queue_.size());
     }
@@ -227,7 +229,8 @@ void PredictiveModelRuntime::stop(bool force) {
         running_job_.reset();
     }
     setState(ModelRuntimeState::Stopped);
-    LOG_INFO("[PredictiveModelRuntime] Stopped executor: model=" << model_id_);
+    LOG_INFO("[PredictiveModelRuntime] Stopped executor: model=" << model_id_
+             << " replica=" << runtime_id_.replica_id);
 }
 
 ModelRuntimeSnapshot PredictiveModelRuntime::snapshot() const {
@@ -386,10 +389,12 @@ void PredictiveModelRuntime::executorLoop() {
         }
 
         LOG_INFO("[PredictiveModelRuntime] Selected physical batch: model="
-                 << model_id_ << " capacity=" << capacity
+                 << model_id_ << " replica=" << runtime_id_.replica_id
+                 << " capacity=" << capacity
                  << " samples=" << used << " requests=" << batch.size());
         for (const auto& entry : batch) {
             LOG_INFO("[PredictiveModelRuntime] Batch entry: model=" << model_id_
+                     << " replica=" << runtime_id_.replica_id
                      << " request=" << entry.job->job_id
                      << " offset=" << entry.batch_offset
                      << " count=" << entry.batch_count);
@@ -407,7 +412,8 @@ void PredictiveModelRuntime::executorLoop() {
             setState(ModelRuntimeState::Running);
             const auto started_at = std::chrono::steady_clock::now();
             LOG_INFO("[PredictiveModelRuntime] Physical inference started: model="
-                     << model_id_ << " capacity=" << capacity
+                     << model_id_ << " replica=" << runtime_id_.replica_id
+                     << " capacity=" << capacity
                      << " samples=" << used << " requests=" << batch.size());
             TensorInferenceResponse combined =
                 orchestrator_->executeBatch(batch_context, *backend_);
@@ -417,7 +423,8 @@ void PredictiveModelRuntime::executorLoop() {
                     finished_at - started_at)
                     .count();
             LOG_INFO("[PredictiveModelRuntime] Physical inference completed: model="
-                     << model_id_ << " latency_ms="
+                     << model_id_ << " replica=" << runtime_id_.replica_id
+                     << " latency_ms="
                      << physical_latency_ms
                      << " outputs=" << combined.outputs.size());
             std::vector<TensorInferenceResponse> responses;
@@ -465,7 +472,8 @@ void PredictiveModelRuntime::executorLoop() {
                     }
                 }
                 LOG_INFO("[PredictiveModelRuntime] Demultiplexed response: model="
-                         << model_id_ << " request=" << entry.job->job_id
+                         << model_id_ << " replica=" << runtime_id_.replica_id
+                         << " request=" << entry.job->job_id
                          << " batch=" << entry.batch_count
                          << " outputs=" << response.outputs.size());
                 responses.push_back(std::move(response));
@@ -480,12 +488,14 @@ void PredictiveModelRuntime::executorLoop() {
                     }
                 }
                 LOG_INFO("[PredictiveModelRuntime] Inference succeeded: model="
-                         << model_id_ << " request=" << batch[index].job->job_id
+                         << model_id_ << " replica=" << runtime_id_.replica_id
+                         << " request=" << batch[index].job->job_id
                          << " batch=" << batch[index].batch_count);
             }
         } catch (const GenAIException& error) {
             LOG_ERROR("[PredictiveModelRuntime] Inference failed: model="
-                      << model_id_ << " requests=" << batch.size()
+                      << model_id_ << " replica=" << runtime_id_.replica_id
+                      << " requests=" << batch.size()
                       << " status=" << error.http_status
                       << " error=" << error.message);
             if (state() != ModelRuntimeState::Failed) {
@@ -496,7 +506,8 @@ void PredictiveModelRuntime::executorLoop() {
             for (const auto& entry : batch) notifyError(entry.job, error);
         } catch (const std::exception& error) {
             LOG_ERROR("[PredictiveModelRuntime] Inference exception: model="
-                      << model_id_ << " requests=" << batch.size()
+                      << model_id_ << " replica=" << runtime_id_.replica_id
+                      << " requests=" << batch.size()
                       << " error=" << error.what());
             recoverBackend();
             clear_running();
@@ -504,7 +515,8 @@ void PredictiveModelRuntime::executorLoop() {
             for (const auto& entry : batch) notifyError(entry.job, converted);
         } catch (...) {
             LOG_ERROR("[PredictiveModelRuntime] Inference failed with unknown exception: model="
-                      << model_id_ << " requests=" << batch.size());
+                      << model_id_ << " replica=" << runtime_id_.replica_id
+                      << " requests=" << batch.size());
             recoverBackend();
             clear_running();
             const GenAIException converted(
@@ -588,7 +600,8 @@ void PredictiveModelRuntime::ensureModelLoaded() {
                 backend_started_ = true;
             }
             LOG_INFO("[PredictiveModelRuntime] Loading backend: model="
-                     << model_id_ << " attempt=" << attempt
+                     << model_id_ << " replica=" << runtime_id_.replica_id
+                     << " attempt=" << attempt
                      << "/" << kMaxLoadAttempts);
             auto placement_admission =
                 placement_->tryAcquireAutomatic(runtime_id_, model_id_);
@@ -620,7 +633,8 @@ void PredictiveModelRuntime::ensureModelLoaded() {
             }
             setState(ModelRuntimeState::Idle);
             LOG_INFO("[PredictiveModelRuntime] Backend loaded: model="
-                     << model_id_ << " backend=" << backend_->name());
+                     << model_id_ << " replica=" << runtime_id_.replica_id
+                     << " backend=" << backend_->name());
             return;
         } catch (const GenAIException&) {
             cleanup_failed_attempt();
@@ -664,7 +678,8 @@ bool PredictiveModelRuntime::unloadBackend() {
         backend_->shutdown();
     } catch (const std::exception& error) {
         LOG_ERROR("[PredictiveModelRuntime] Backend shutdown failed: model="
-                  << model_id_ << " message=\"" << error.what() << "\"");
+                  << model_id_ << " replica=" << runtime_id_.replica_id
+                  << " message=\"" << error.what() << "\"");
     }
     if (remove_use_lock) {
         qai_forge::removeUseLock(model_id_);

@@ -56,7 +56,8 @@ public:
      */
     void initialize(const std::string& model_id,
                     const std::string& model_file,
-                    const qai_forge::execution::ExecutionPlan& plan);
+                    const qai_forge::execution::ExecutionPlan& plan,
+                    qai_forge::execution::RuntimeId runtime_id = {});
 
     TensorInferenceResponse infer(
         const SegmentedTensorInferenceRequest& request) override;
@@ -77,5 +78,7 @@ private:
     PredictiveWorkerChannel* channel_ = nullptr;
     qai_forge::execution::ExecutionPlan current_plan_;
     bool has_current_plan_ = false;
+    qai_forge::execution::RuntimeId current_runtime_id_;
     std::string current_model_id_;
+    std::string current_worker_model_id_;
 };
