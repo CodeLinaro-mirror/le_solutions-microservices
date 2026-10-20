@@ -260,6 +260,7 @@ RUN apt-get update && \
         wget \
         unzip \
         ca-certificates \
+        python3 \
         crossbuild-essential-arm64 \
         libssl-dev:arm64 \
         libjsoncpp-dev:arm64 \

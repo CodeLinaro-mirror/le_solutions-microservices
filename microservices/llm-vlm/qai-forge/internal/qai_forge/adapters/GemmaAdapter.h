@@ -25,11 +25,7 @@ class GemmaAdapter : public ModelAdapter {
 public:
     json preprocessVision(const json& messages,
                           const json& chat_template = json::object(),
-                          int extra_images = 0) const override {
-        (void)chat_template;
-        (void)extra_images;
-        return messages;
-    }
+                          int extra_images = 0) const override;
 
     std::string formatToolInstructions(const json& tools) const override {
         (void)tools;
@@ -58,7 +54,7 @@ public:
     }
 
     std::string adapterName() const override { return "GemmaAdapter"; }
-    bool supportsVision() const override { return false; }
+    bool supportsVision() const override { return true; }
     bool supportsToolCalling() const override { return true; }
     std::string toolCallStartMarker() const override { return "<|tool_call>"; }
 };

@@ -69,6 +69,7 @@
 #include "common/sampling.h"
 #include "common/chat.h"
 #include "common/log.h"
+#include "common/json.h"
 
 // libmtmd: vision/--mmproj support. Only linked in when the build found
 // libmtmd (see qai-forge/CMakeLists.txt) — absent, this worker is text-only.
@@ -272,11 +273,6 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     // the same GGUF can be used with or without an image in a given request.
     if (!sess.mmproj_path.empty()) {
         mtmd_context_params mtmd_params = mtmd_context_params_default();
-        // ggml-hexagon doesn't correctly support/gate flash-attention in the
-        // CLIP graph (llama.cpp PR #16837 made CLIP default to FA) — it gets
-        // dispatched to the DSP instead of falling back to CPU and faults
-        // ("dspqueue_read failed"). Keep the vision encoder on CPU; the main
-        // LLM decode still runs on NPU via n_gpu_layers.
         mtmd_params.use_gpu = false;
         mtmd_params.n_threads = n_threads;
         sess.mtmd_ctx = mtmd_init_from_file(sess.mmproj_path.c_str(), sess.model, mtmd_params);
@@ -385,15 +381,15 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         common_chat_templates_inputs inputs;
         inputs.use_jinja = true;
         inputs.add_generation_prompt = true;
-        inputs.messages = common_chat_msgs_parse_oaicompat(messages_json);
+        inputs.messages = common_chat_msgs_parse_oaicompat(common_json::parse(messages_json.dump()));
 
         json tools = cmd.value("tools", json::array());
         if (tools.is_array() && !tools.empty()) {
-            inputs.tools = common_chat_tools_parse_oaicompat(tools);
+            inputs.tools = common_chat_tools_parse_oaicompat(common_json::parse(tools.dump()));
         }
 
         common_chat_params chat_params = common_chat_templates_apply(sess.chat_templates.get(), inputs);
-        prompt = chat_params.prompt;
+        prompt = chat_params.prompt.str();
     } catch (const std::exception& e) {
         sendError(event_id, std::string("Failed to render chat template: ") + e.what());
         sendReady();
@@ -416,7 +412,8 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         mtmd::input_chunks mtmd_chunks(mtmd_input_chunks_init());
         for (const auto& view : image_views) {
             auto wrapper = mtmd_helper_bitmap_init_from_buf(
-                sess.mtmd_ctx, view.first, view.second, /*placeholder=*/false);
+                sess.mtmd_ctx, view.first, view.second, /*placeholder=*/false,
+                mtmd_helper_init_opt_default());
             if (!wrapper.bitmap) {
                 sendError(event_id, "Failed to decode image bitmap");
                 sendReady();
@@ -675,6 +672,20 @@ int main() {
     std::string config_file = init_cmd.value("config_file", "");
 
     LOG_INFO("[LlamaCppWorker] INIT model=" << model_id << " config_file=" << config_file);
+
+    std::string hexagon_devices;
+    if (init_cmd.contains("llamacpp") && init_cmd["llamacpp"].contains("hexagon_devices")) {
+        hexagon_devices = init_cmd["llamacpp"].value("hexagon_devices", "");
+    }
+    if (!hexagon_devices.empty()) {
+        LOG_INFO("[LlamaCppWorker] Hexagon device selector: plan GGML_HEXAGON_DEVICES="
+                 << hexagon_devices);
+        setenv("GGML_HEXAGON_DEVICES", hexagon_devices.c_str(), 1);
+    } else {
+        LOG_INFO("[LlamaCppWorker] Hexagon device selector: none from plan — ggml-hexagon default applies");
+    }
+
+
 
     // Step 3: Load model
     LlamaCppSession sess;

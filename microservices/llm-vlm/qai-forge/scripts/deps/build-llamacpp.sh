@@ -12,7 +12,7 @@ set -eu
 # ============================================================================
 
 DEPLOY_DIR="${DEPLOY_DIR:-/build/deploy}"
-LLAMACPP_VERSION="${LLAMACPP_VERSION:-b10182}"
+LLAMACPP_VERSION="${LLAMACPP_VERSION:-e486a4b559617dc88bf79978996f6c670b6bbc9d}"
 LLAMACPP_SRC_DIR="${LLAMACPP_SRC_DIR:-/build/llama.cpp}"
 LLAMACPP_INSTALL_DIR="${LLAMACPP_INSTALL_DIR:-/build/llamacpp-install}"
 
@@ -31,8 +31,17 @@ else
 fi
 
 # Clone llama.cpp
-git clone --depth 1 --branch "${LLAMACPP_VERSION}" \
-    https://github.com/ggml-org/llama.cpp "${LLAMACPP_SRC_DIR}"
+# `git clone --branch` only resolves branch/tag refs, not raw commit SHAs —
+# LLAMACPP_VERSION is pinned to a commit (see comment above) to avoid
+# floating on master and re-hitting upstream API breaks, so clone+fetch by
+# ref instead. Works for branch/tag names too.
+mkdir -p "${LLAMACPP_SRC_DIR}"
+cd "${LLAMACPP_SRC_DIR}"
+git init -q
+git remote add origin https://github.com/ggml-org/llama.cpp.git
+git fetch --depth 1 origin "${LLAMACPP_VERSION}"
+git checkout -q FETCH_HEAD
+cd -
 
 # Configure with shared libraries
 cmake -S "${LLAMACPP_SRC_DIR}" -B "${LLAMACPP_SRC_DIR}/build" \

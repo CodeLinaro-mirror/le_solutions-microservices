@@ -919,6 +919,56 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
         }
     }
 
+    // sampler_config_file drives per-request sampler overrides (temperature/
+    // top_p/top_k/penalties); without it they silently no-op. Prefer a
+    // bundle-shipped sampler.json; otherwise synthesize one from the node's
+    // own "sampler" baseline (dialog.sampler for LLM, text-generator.sampler
+    // for VLM) so untouched fields match what the dialog was created with.
+    if (config.model_type != "predictive" && config.runtime == "genie") {
+        std::string sampler_fallback = processed_config_dir + "/sampler.json";
+        if (fs::exists(sampler_fallback)) {
+            config.sampler_config_file = sampler_fallback;
+        } else {
+            std::string sampler_source_file;
+            if (config.supports_vision) {
+                std::string text_gen = pipeline_nodes.value("textGenerator", "");
+                if (!text_gen.empty()) {
+                    const fs::path relative = fs::path(text_gen).lexically_normal();
+                    if (isSafeRelativePath(relative)) {
+                        sampler_source_file = (fs::path(processed_config_dir) / relative).string();
+                    }
+                }
+            } else {
+                sampler_source_file = config.config_file;
+            }
+
+            if (!sampler_source_file.empty() && fs::exists(sampler_source_file)) {
+                try {
+                    std::ifstream node_stream(sampler_source_file);
+                    json node_json = json::parse(node_stream);
+                    json sampler_section;
+                    for (auto it = node_json.begin(); it != node_json.end(); ++it) {
+                        if (it.value().is_object() && it.value().contains("sampler")) {
+                            sampler_section = it.value()["sampler"];
+                            break;
+                        }
+                    }
+                    if (sampler_section.is_object() && !sampler_section.empty()) {
+                        json generated_sampler = {{"sampler", sampler_section}};
+                        std::string generated_path = processed_config_dir + "/generated_sampler.json";
+                        std::ofstream out(generated_path);
+                        out << generated_sampler.dump(2);
+                        config.sampler_config_file = generated_path;
+                        LOG_DEBUG("[ModelConfigManager] Generated sampler config from "
+                                  << sampler_source_file << ": " << generated_path);
+                    }
+                } catch (...) {
+                    // Leave sampler_config_file empty — same no-op fallback as today.
+                }
+            }
+        }
+    }
+
     // Continuous batching capacity: dialog.engine.batching.max-slots in the
     // processed genie_config.json, if present. Absent/unparseable → 1 (today's
     // single-slot behavior, unchanged).

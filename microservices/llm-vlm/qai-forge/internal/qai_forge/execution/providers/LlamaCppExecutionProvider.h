@@ -2,9 +2,13 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
 // LlamaCppExecutionProvider - IExecutionProvider for llama.cpp Hexagon.
-// No physical-target enumeration in the current placement path (endpoint
-// selection is configured via GGML_HEXAGON_DEVICES at the worker level) -
-// uses the default single-candidate candidatePlans().
+// defaultPlan() enumerates every HTP in the topology (static per-platform
+// tables or the real QnnTopologyProbe hardware probe) into one combined
+// LogicalEndpoint target, since llama.cpp's ggml-hexagon backend addresses
+// multiple HTPs in a single process via a comma-joined GGML_HEXAGON_DEVICES
+// selector (unlike qnn's one-model-per-physical-HTP model). Falls back to
+// BackendAutomatic when the topology has no known HTPs, in which case
+// InferenceWorkerManager's raw /dev/fastrpc-cdsp* probe is the last resort.
 
 #pragma once
 

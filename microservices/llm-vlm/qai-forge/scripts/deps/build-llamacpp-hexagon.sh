@@ -9,17 +9,8 @@
 # This variant includes Hexagon SDK, DSP toolchain, and cross-compilation setup.
 #
 # Environment Variables:
-#   LLAMACPP_VERSION=2fb989b9e79bf4da8159855e24892c8f4c20300f
+#   LLAMACPP_VERSION=e486a4b559617dc88bf79978996f6c670b6bbc9d
 #                                                  llama.cpp version/branch/commit to build.
-#                                                  Pinned (not "master") — commit d9f918d2d
-#                                                  ("common: add json.h abstraction", 2026-08-22)
-#                                                  changed common_chat_msgs_parse_oaicompat/
-#                                                  common_chat_tools_parse_oaicompat to route
-#                                                  through a new common_json wrapper that no
-#                                                  longer accepts a raw nlohmann::ordered_json,
-#                                                  breaking qai-forge/src/worker/llamacpp/main.cpp.
-#                                                  This pin is 2fb989b9e — its parent commit,
-#                                                  last known-good before that break.
 #   HEXAGON_SDK_VERSION=6.6.0.0                   Hexagon SDK version
 #   HEXAGON_TOOLS_VERSION=19.0.02                 Hexagon tools version
 #   HEXAGON_ARCH=v73                              Hexagon architecture (v68, v73, v75)
@@ -40,7 +31,7 @@ fi
 # ─────────────────────────────────────────────────────────────────────────────
 # Defaults
 # ─────────────────────────────────────────────────────────────────────────────
-LLAMACPP_VERSION="${LLAMACPP_VERSION:-2fb989b9e79bf4da8159855e24892c8f4c20300f}"
+LLAMACPP_VERSION="${LLAMACPP_VERSION:-e486a4b559617dc88bf79978996f6c670b6bbc9d}"
 HEXAGON_SDK_VERSION="${HEXAGON_SDK_VERSION:-6.6.0.0}"
 HEXAGON_TOOLS_VERSION="${HEXAGON_TOOLS_VERSION:-19.0.02}"
 HEXAGON_ARCH="${HEXAGON_ARCH:-v73}"
@@ -217,13 +208,16 @@ cd /build
 mkdir llama.cpp
 cd llama.cpp
 git init -q
-git remote add origin https://github.com/ggerganov/llama.cpp.git
+git remote add origin https://github.com/ggml-org/llama.cpp.git
 git fetch --depth 1 origin "${LLAMACPP_VERSION}"
 git checkout -q FETCH_HEAD
 
 # Patch GGML_SCHED_MAX_SPLIT_INPUTS for better performance
 echo "Patching GGML_SCHED_MAX_SPLIT_INPUTS..."
 sed -i 's/GGML_SCHED_MAX_SPLIT_INPUTS [0-9]*/GGML_SCHED_MAX_SPLIT_INPUTS 256/' ggml/src/ggml-backend.cpp
+
+# Drop htp-v85 skel (#30854) — our pinned SDK (6.6.0.0) can't build it; we only target v73 anyway.
+sed -i '/^build_htp_skel(v85)$/d' ggml/src/ggml-hexagon/CMakeLists.txt
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Build llama.cpp with Hexagon backend

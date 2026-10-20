@@ -8,6 +8,30 @@
 
 using json = nlohmann::json;
 
+namespace {
+
+// IEEE 754 single- -> half-precision bit conversion (round toward zero on
+// the mantissa, clamped to inf on overflow) -- mirrors the fp16ToFloat
+// decode already used by postprocess-utils.cpp, just the other direction.
+uint16_t floatToFp16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exponent = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mantissa = bits & 0x7FFFFFu;
+
+    if (exponent <= 0) {
+        return static_cast<uint16_t>(sign);  // underflow to signed zero
+    }
+    if (exponent >= 0x1F) {
+        return static_cast<uint16_t>(sign | 0x7C00u);  // overflow to inf
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exponent) << 10) |
+                                  (mantissa >> 13));
+}
+
+} // namespace
+
 // ─────────────────────────────────────────────────────────────────────────────
 // datatypeBytes — bytes per element for a given OIP datatype string
 // ─────────────────────────────────────────────────────────────────────────────
@@ -58,8 +82,7 @@ OipTensorInput OipBinaryParser::parseTensorJson(const json& j) {
     // JSON data array (non-binary, non-shm mode)
     if (has_data_array) {
         size_t elem_bytes = datatypeBytes(t.datatype);
-        t.data.reserve(j["data"].size() *
-                       ((t.datatype == "INT8" || t.datatype == "UINT8") ? 1 : 4));
+        t.data.reserve(j["data"].size() * elem_bytes);
         for (const auto& val : j["data"]) {
             // Store as raw bytes (little-endian)
             if (t.datatype == "FP32") {
@@ -67,11 +90,30 @@ OipTensorInput OipBinaryParser::parseTensorJson(const json& j) {
                 uint8_t bytes[4];
                 memcpy(bytes, &f, 4);
                 t.data.insert(t.data.end(), bytes, bytes + 4);
-            } else if (t.datatype == "INT32") {
+            } else if (t.datatype == "FP16") {
+                uint16_t v = floatToFp16(val.get<float>());
+                uint8_t bytes[2];
+                memcpy(bytes, &v, 2);
+                t.data.insert(t.data.end(), bytes, bytes + 2);
+            } else if (t.datatype == "INT32" || t.datatype == "UINT32") {
                 int32_t v = val.get<int32_t>();
                 uint8_t bytes[4];
                 memcpy(bytes, &v, 4);
                 t.data.insert(t.data.end(), bytes, bytes + 4);
+            } else if (t.datatype == "INT16") {
+                int16_t v = val.get<int16_t>();
+                uint8_t bytes[2];
+                memcpy(bytes, &v, 2);
+                t.data.insert(t.data.end(), bytes, bytes + 2);
+            } else if (t.datatype == "UINT16") {
+                uint16_t v = val.get<uint16_t>();
+                uint8_t bytes[2];
+                memcpy(bytes, &v, 2);
+                t.data.insert(t.data.end(), bytes, bytes + 2);
+            } else if (t.datatype == "BOOL") {
+                t.data.push_back(val.is_boolean()
+                                      ? (val.get<bool>() ? uint8_t{1} : uint8_t{0})
+                                      : static_cast<uint8_t>(val.get<int>()));
             } else if (t.datatype == "INT8" || t.datatype == "UINT8") {
                 t.data.push_back(static_cast<uint8_t>(val.get<int>()));
             } else {
@@ -81,7 +123,6 @@ OipTensorInput OipBinaryParser::parseTensorJson(const json& j) {
                 memcpy(bytes, &f, 4);
                 t.data.insert(t.data.end(), bytes, bytes + 4);
             }
-            (void)elem_bytes;
         }
     }
 

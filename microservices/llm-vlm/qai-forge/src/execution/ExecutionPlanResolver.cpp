@@ -7,6 +7,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace qai_forge {
 namespace execution {
@@ -62,27 +63,52 @@ std::string normalizedNativeTarget(
     return target_id;
 }
 
-const resources::ResourceNode* findNativeTargetResource(
+std::vector<const resources::ResourceNode*> findNativeTargetResources(
     const resources::TopologyRegistry& topology,
     const std::string& provider,
     TargetSemantics semantics,
     const std::string& target_id) {
+    std::vector<const resources::ResourceNode*> result;
     if (semantics != TargetSemantics::PhysicalInstance &&
         semantics != TargetSemantics::LogicalEndpoint) {
-        return nullptr;
+        return result;
     }
 
-    const std::string native_target =
-        normalizedNativeTarget(provider, target_id);
-    for (const auto* node :
-         topology.byKind(resources::ResourceKind::Htp)) {
-        auto it = node->native_ids.find(provider);
-        if (it != node->native_ids.end() &&
-            it->second == native_target) {
-            return node;
+    std::vector<std::string> items;
+    if (semantics == TargetSemantics::LogicalEndpoint) {
+        size_t start = 0;
+        while (start <= target_id.size()) {
+            size_t comma = target_id.find(',', start);
+            items.push_back(target_id.substr(
+                start,
+                comma == std::string::npos ? std::string::npos
+                                            : comma - start));
+            if (comma == std::string::npos) break;
+            start = comma + 1;
         }
+    } else {
+        items.push_back(target_id);
     }
-    return nullptr;
+
+    for (const auto& item : items) {
+        const std::string native_target =
+            normalizedNativeTarget(provider, item);
+        const resources::ResourceNode* match = nullptr;
+        for (const auto* node :
+             topology.byKind(resources::ResourceKind::Htp)) {
+            auto it = node->native_ids.find(provider);
+            if (it != node->native_ids.end() &&
+                it->second == native_target) {
+                match = node;
+                break;
+            }
+        }
+        if (match == nullptr) {
+            return {};
+        }
+        result.push_back(match);
+    }
+    return result;
 }
 
 bool componentLess(
@@ -171,10 +197,10 @@ PlanValidationResult ExecutionPlanResolver::validateTarget(
 
     if (component.target.semantics == TargetSemantics::PhysicalInstance ||
         component.target.semantics == TargetSemantics::LogicalEndpoint) {
-        const auto* target_resource = findNativeTargetResource(
+        const auto target_resources = findNativeTargetResources(
             *topology_, plan.provider, component.target.semantics,
             component.target.target_id);
-        if (target_resource == nullptr) {
+        if (target_resources.empty()) {
             return PlanValidationResult::failure(
                 "ExecutionPlanResolver: target '" +
                 component.target.target_id +
@@ -186,12 +212,15 @@ PlanValidationResult ExecutionPlanResolver::validateTarget(
             const auto* claimed_resource = topology_->find(claim.resource);
             if (claimed_resource != nullptr &&
                 claimed_resource->kind == resources::ResourceKind::Htp &&
-                claimed_resource->id != target_resource->id) {
+                !std::any_of(
+                    target_resources.begin(), target_resources.end(),
+                    [&](const resources::ResourceNode* target_resource) {
+                        return claimed_resource->id == target_resource->id;
+                    })) {
                 return PlanValidationResult::failure(
                     "ExecutionPlanResolver: target '" +
-                    component.target.target_id + "' maps to '" +
-                    target_resource->id.value +
-                    "' but component claims '" +
+                    component.target.target_id +
+                    "' does not include claimed HTP '" +
                     claimed_resource->id.value + "'");
             }
         }

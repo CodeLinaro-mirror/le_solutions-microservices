@@ -32,8 +32,8 @@ services:
       args:
         - QAIRT_SDK_VERSION=${QAIRT_SDK_VERSION:-2.48.0.260626}
         - BUILD_LITERT_LM_CLI_TOOLS=${BUILD_LITERT_LM_CLI_TOOLS:-false}
-        - BUILD_LITERT_LM=ON
-        - BUILD_LLAMACPP=ON
+        - BUILD_LITERT_LM=${BUILD_LITERT_LM:-ON}
+        - BUILD_LLAMACPP=${BUILD_LLAMACPP:-ON}
         - BUILD_GENIE=true
         # Predictive-AI backends (QNN context-binary, SNPE DLC, LiteRT
         # .tflite-with-NPU-dispatch). Default ON to preserve this image's

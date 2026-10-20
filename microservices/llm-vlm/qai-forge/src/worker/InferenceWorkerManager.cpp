@@ -264,17 +264,6 @@ void InferenceWorkerManager::startWorker(
     std::string image_shm_fd_var     = "IMAGE_SHM_FD=" + std::to_string(image_shm_fd);
     std::string image_shm_bytes_var  = "IMAGE_SHM_BYTES=" + std::to_string(image_shm_bytes_);
 
-    // llama.cpp's ggml-hexagon backend reads GGML_HEXAGON_NDEV (a device
-    // count, not GGML_HEXAGON_DEVICES) at ggml_backend_hexagon_reg() time to
-    // decide how many HTP sessions to reserve on the CDSP domain. It defaults
-    // to 1 if unset, capped at GGML_HEXAGON_MAX_SESSIONS (16).
-    std::string hexagon_ndev_var;
-    if (process_type_ == "llamacpp") {
-        const char* existing_hexagon_ndev = std::getenv("GGML_HEXAGON_NDEV");
-        hexagon_ndev_var = "GGML_HEXAGON_NDEV=" +
-            std::string(existing_hexagon_ndev ? existing_hexagon_ndev : "2");
-    }
-
     pid_t pid = ::fork();
     if (pid < 0) {
         if (needs_image_shm) { munmap(image_shm_ptr, image_shm_bytes_); ::close(image_shm_fd); }
@@ -297,10 +286,6 @@ void InferenceWorkerManager::startWorker(
             ::putenv(const_cast<char*>(image_shm_fd_var.c_str()));
             ::putenv(const_cast<char*>(image_shm_bytes_var.c_str()));
         }
-        if (process_type_ == "llamacpp") {
-            ::putenv(const_cast<char*>(hexagon_ndev_var.c_str()));
-        }
-
         // Exec the worker binary
         ::execl(worker_bin, worker_bin, nullptr);
 

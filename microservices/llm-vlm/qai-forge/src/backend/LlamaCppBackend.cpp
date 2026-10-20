@@ -68,11 +68,13 @@ void LlamaCppBackend::loadModel(
 void LlamaCppBackend::loadModel(
     const std::string& model_id,
     const qai_forge::execution::ExecutionPlan& plan) {
-    // Resolves and validates the Hexagon endpoint selector encoded in the
-    // plan (e.g. "HTP1:0"). Threading it into LlamaCppWorkerManager::startWorker()
-    // is a Phase E worker-protocol change; for now this call validates the
-    // plan and the legacy loadModel(model_id) path continues unchanged.
-    (void)qai_forge::execution::LlamaCppLaunchOptions::toInitOptions(plan);
+    // Resolves the Hexagon endpoint selector encoded in the plan (e.g.
+    // "HTP1:0") into {"llamacpp":{"hexagon_devices": ...}} and stashes it on
+    // the worker manager; startWorker() merges it into the outgoing INIT
+    // command, and the worker sets GGML_HEXAGON_DEVICES from it before
+    // loading the model.
+    worker().setInitOptions(
+        qai_forge::execution::LlamaCppLaunchOptions::toInitOptions(plan));
     loadModel(model_id);
 }
 

@@ -18,6 +18,20 @@ std::string generateToolCallId() {
     return oss.str();
 }
 
+// nlohmann::json's .value(key, default) only falls back to `default` when
+// the key is absent — if the key is present but explicitly null,
+// .value<std::string>() throws json::type_error.302. This helper treats an
+// explicit null the same as an absent key.
+std::string getStringOrDefault(const json& obj,
+                                const std::string& key,
+                                const std::string& def = "") {
+    if (!obj.is_object() || !obj.contains(key) || obj[key].is_null()) {
+        return def;
+    }
+    const json& val = obj[key];
+    return val.is_string() ? val.get<std::string>() : def;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // FcParser — recursive-descent parser for LiteRT-LM's "FC" tool-call grammar:
 //
@@ -292,6 +306,97 @@ json toOpenAiToolCall(const json& fc_call) {
 }
 
 } // namespace
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GemmaAdapter — Vision Preprocessing
+//
+// Emits vision_start/vision_end markers adjacently in the message text when
+// the model's chat_template defines them, matching Qwen3Adapter's approach.
+// Falls back to Gemma's own official chat-template tokens ("<start_of_image>"/
+// "<end_of_image>") for bundles whose chat_template omits these fields.
+//
+// This is called regardless of which runtime actually serves the model (see
+// the header comment) — most importantly it runs for Gemma-via-llama.cpp,
+// which never exercises this adapter's tool-call methods. Without a real
+// implementation here, TokenBudgetUtils::contentText() silently drops
+// image_url content parts (it only recognizes "text"/"input_text"/
+// "output_text" parts), so a Gemma VLM request's images contributed zero to
+// the token-budget estimate used for context trimming.
+// ─────────────────────────────────────────────────────────────────────────────
+json GemmaAdapter::preprocessVision(const json& messages,
+                                     const json& chat_template,
+                                     int extra_images) const {
+    json processed = json::array();
+
+    const bool has_vision_markers = chat_template.is_object()
+        && chat_template.contains("vision_start")
+        && chat_template.contains("vision_end");
+    std::string vision_start = has_vision_markers
+        ? chat_template.value("vision_start", "") : "<start_of_image>";
+    std::string vision_end = has_vision_markers
+        ? chat_template.value("vision_end", "") : "<end_of_image>";
+
+    // OIP raw_images/images_shm carry image bytes outside of `messages`, so
+    // there is no image_url content part to trigger marker insertion below.
+    // Inject one marker pair into the current turn's text instead.
+    bool needs_extra_marker = extra_images > 0;
+
+    for (const auto& msg : messages) {
+        if (!msg.is_object()) { processed.push_back(msg); continue; }
+
+        std::string role = getStringOrDefault(msg, "role", "");
+        const auto& content = msg["content"];
+
+        if (content.is_string()) {
+            if (role == "user" && needs_extra_marker) {
+                json new_msg = msg;
+                new_msg["content"] = vision_start + vision_end + content.get<std::string>();
+                processed.push_back(new_msg);
+                needs_extra_marker = false;
+            } else {
+                processed.push_back(msg);
+            }
+            continue;
+        }
+
+        if (content.is_array()) {
+            std::string text_content;
+            std::vector<std::string> image_urls;
+
+            for (const auto& part : content) {
+                std::string type = part.value("type", "");
+                if (type == "text" || type == "input_text") {
+                    text_content += part.value("text", "");
+                } else if (type == "image_url" || type == "input_image") {
+                    auto image_url = part.value("image_url", json::object());
+                    std::string url;
+                    if (image_url.is_string()) {
+                        url = image_url.get<std::string>();
+                    } else if (image_url.is_object()) {
+                        url = image_url.value("url", "");
+                    }
+                    if (!url.empty()) {
+                        image_urls.push_back(url);
+                        text_content += vision_start + vision_end;
+                    }
+                }
+            }
+
+            json new_msg = {
+                {"role", role},
+                {"content", text_content}
+            };
+            if (!image_urls.empty()) {
+                new_msg["_image_urls"] = image_urls;
+            }
+            processed.push_back(new_msg);
+        } else {
+            processed.push_back(msg);
+        }
+    }
+
+    return processed;
+}
 
 json GemmaAdapter::parseToolCalls(const std::string& response_text) const {
     return parseToolCalls(response_text, json::array());

@@ -134,7 +134,22 @@ std::optional<std::string> selectedEndpoint(const ExecutionPlan& plan) {
 
 std::optional<std::string> LlamaCppLaunchOptions::hexagonDevices(
     const ExecutionPlan& plan) {
-    return selectedEndpoint(plan);
+    auto selected = selectedEndpoint(plan);
+    if (selected.has_value()) {
+        return selected;
+    }
+
+    // No topology-confirmed LogicalEndpoint target (defaultPlan() fell back
+    // to BackendAutomatic) — fall through to the raw-probe-derived selector
+    // LlamaCppExecutionProvider::defaultPlan() stashes on native_options
+    // when the topology has no known HTPs at all.
+    const auto fallback = plan.native_options.find("hexagon_devices_fallback");
+    if (fallback != plan.native_options.end() && !fallback->second.empty()) {
+        validateEndpointSelector(fallback->second);
+        return fallback->second;
+    }
+
+    return std::nullopt;
 }
 
 nlohmann::ordered_json LlamaCppLaunchOptions::toInitOptions(
