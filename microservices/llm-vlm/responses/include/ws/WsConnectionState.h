@@ -45,6 +45,8 @@ struct WsConnectionState {
     // ── Connection-owned response lineage ────────────────────────────────────
     std::unordered_map<std::string, WsStoredResponse> responses;
     std::string active_response_id;
+    std::string last_session_id;
+    std::string last_model;
 
     // ── Sequential execution enforcement ─────────────────────────────────────
     // Only one response.create can be in flight at a time per connection.

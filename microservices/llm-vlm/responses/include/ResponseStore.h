@@ -161,21 +161,6 @@ public:
         int ttl_seconds = 900);
 
     /**
-     * @brief Create an InProgress response using a prevalidated context walk.
-     * @details The store still validates response identity and parent state
-     * under lock before committing the new response.
-     */
-    BeginResponseResult beginResponseFromCandidate(
-        const std::string& response_id,
-        const std::string& model,
-        const std::string& previous_response_id,
-        const ResponseStoreJson& input_items,
-        const ResponseStoreJson& request_messages,
-        const ResponseStoreJson& metadata,
-        BuildCandidateResult candidate,
-        int ttl_seconds = 900);
-
-    /**
      * @brief Commit an InProgress response as Completed.
      */
     bool completeResponse(
@@ -269,16 +254,6 @@ private:
     BuildCandidateResult buildCandidateMessagesLocked(
         const std::string& previous_response_id,
         const ResponseStoreJson& request_messages) const;
-
-    BeginResponseResult beginResponseFromCandidateLocked(
-        const std::string& response_id,
-        const std::string& model,
-        const std::string& previous_response_id,
-        const ResponseStoreJson& input_items,
-        const ResponseStoreJson& request_messages,
-        const ResponseStoreJson& metadata,
-        BuildCandidateResult candidate,
-        int ttl_seconds);
 
     std::unordered_map<std::string, StoredResponse> responses_by_id_;
     std::unordered_map<std::string, StoredSession> sessions_by_id_;

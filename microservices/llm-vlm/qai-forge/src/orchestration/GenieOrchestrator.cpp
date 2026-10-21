@@ -442,10 +442,16 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
                                                     int answer_budget,
                                                     bool has_tool_response) const {
     if (!initJinjaIfNeeded(request.model)) {
+        json legacy_chat_template = ModelConfigManager::getInstance().getChatTemplate(request.model);
+        if (!legacy_chat_template.empty()) {
+            return buildLegacyPrompt(session, request, legacy_chat_template,
+                                      thinking_budget, answer_budget, has_tool_response);
+        }
         throw GenAIException(
             GenAIErrorCode::INFERENCE_FAILED,
             "Model " + request.model + " has no usable Jinja chat template "
-            "(missing tokenizer_config.json chat_template, or it failed to compile)",
+            "(missing tokenizer_config.json chat_template, or it failed to "
+            "compile) and no legacy chat_template config either",
             500);
     }
 
@@ -454,7 +460,7 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
     (void)answer_budget;
     json tools = request.tools.value_or(json::array());
 
-    // ── Leading system message (folds Slot 1 / 1.25 / 1.5 / 2 / 3) ─────────────
+    // ── Slot 1: System block (caller's system prompt) ──────────────────────────
     std::string user_system;
     for (const auto& msg : request.messages) {
         if (getStringOrDefault(msg, "role", "") == "system") {
@@ -472,14 +478,6 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
         sys_has_content = true;
     };
     append_sys(user_system);
-    if (!tools.empty() && tools.is_array() && has_tool_response) {
-        append_sys(
-            "[Tool Result Received]: You already have the result of your "
-            "tool call above. Use it to answer the user's question in "
-            "plain natural language now. Do NOT output another JSON tool "
-            "call unless you genuinely need to call a different tool to "
-            "fully answer the question.");
-    }
     // ── Slot 1.5: Budget info (reasoning budget notification) ─────────────────
     if (thinking_budget > 0 && answer_budget > 0) {
         std::ostringstream budget_msg;
@@ -490,6 +488,16 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
                    << "the final answer.";
         append_sys(budget_msg.str());
     }
+    // ── Slot 2: Tool instructions (tool-result continuation steering) ─────────
+    if (!tools.empty() && tools.is_array() && has_tool_response) {
+        append_sys(
+            "[Tool Result Received]: You already have the result of your "
+            "tool call above. Use it to answer the user's question in "
+            "plain natural language now. Do NOT output another JSON tool "
+            "call unless you genuinely need to call a different tool to "
+            "fully answer the question.");
+    }
+    // ── Slot 3: Episodic summary (facts + rolling summary of prior history) ───
     std::string facts_text = session.formatFacts();
     if (!facts_text.empty()) {
         append_sys("[Key facts from prior conversation]:\n" + facts_text);
@@ -555,6 +563,130 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
                 ": " + e.what(),
             500);
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// buildLegacyPrompt — reduced-capability fallback for bundles that ship only
+// the legacy prefix/suffix chat_template (metadata.json/geniex.json's
+// "genie"."chat_template"), with no Jinja template available in either the
+// embedded tokenizer_config.json or standalone chat_template.jinja form.
+//
+// Flattens system/history/current-turn messages through the matching
+// prefix/suffix strings. For request.raw_images (OIP images/images_shm,
+// which carry bytes outside of `messages`), prepends a single
+// vision_start/vision_end marker pair to the first non-system,
+// non-assistant message — mirroring the now-unused
+// Qwen3Adapter::preprocessVision()'s heuristic that the VLM pipeline only
+// needs one occurrence to know where to interleave image tokens, not one
+// per image.
+//
+// Still follows the same slot design as buildContextPrompt() for Slot
+// 1 / 1.5 / 2 / 3 (system prompt, reasoning budget notice, tool-result
+// continuation steering, facts/summary), folded into the leading system
+// block with identical wording/conditions — see buildContextPrompt() above.
+//
+// Deliberately does NOT attempt tool-call rendering or per-message
+// image_url splicing — this exists so bundles with only this legacy format
+// aren't completely unusable through /v1/chat/completions and
+// /v2/models/{model}/generate, not to match Jinja-path fidelity.
+// ─────────────────────────────────────────────────────────────────────────────
+std::string GenieOrchestrator::buildLegacyPrompt(const ConversationSession& session,
+                                                   const CreateChatCompletionRequest& request,
+                                                   const json& chat_template,
+                                                   int thinking_budget,
+                                                   int answer_budget,
+                                                   bool has_tool_response) const {
+    std::string system_prefix    = chat_template.value("system_prefix",    "<|system|>\n");
+    std::string system_suffix    = chat_template.value("system_suffix",    "\n");
+    std::string user_prefix      = chat_template.value("user_prefix",      "<|user|>\n");
+    std::string user_suffix      = chat_template.value("user_suffix",      "\n");
+    std::string assistant_prefix = chat_template.value("assistant_prefix", "<|assistant|>\n");
+    std::string assistant_suffix = chat_template.value("assistant_suffix", "\n");
+    std::string vision_start     = chat_template.value("vision_start", "");
+    std::string vision_end       = chat_template.value("vision_end", "");
+    json tools = request.tools.value_or(json::array());
+
+    // ── Slot 1: System block (caller's system prompt) ──────────────────────────
+    std::string user_system;
+    for (const auto& msg : request.messages) {
+        if (getStringOrDefault(msg, "role", "") == "system") {
+            user_system = messageText(msg);
+            break;
+        }
+    }
+    std::ostringstream sys;
+    bool sys_has_content = false;
+    auto append_sys = [&](const std::string& text) {
+        if (text.empty()) return;
+        if (sys_has_content) sys << "\n\n";
+        sys << text;
+        sys_has_content = true;
+    };
+    append_sys(user_system);
+    // ── Slot 1.5: Budget info (reasoning budget notification) ─────────────────
+    if (thinking_budget > 0 && answer_budget > 0) {
+        std::ostringstream budget_msg;
+        budget_msg << "[Reasoning Budget]: Use at most " << thinking_budget
+                   << " tokens for internal thinking and reserve " << answer_budget
+                   << " tokens for the final answer. Stop thinking when the "
+                   << "thinking budget is used. Do not mention this budget in "
+                   << "the final answer.";
+        append_sys(budget_msg.str());
+    }
+    // ── Slot 2: Tool instructions (tool-result continuation steering) ─────────
+    if (!tools.empty() && tools.is_array() && has_tool_response) {
+        append_sys(
+            "[Tool Result Received]: You already have the result of your "
+            "tool call above. Use it to answer the user's question in "
+            "plain natural language now. Do NOT output another JSON tool "
+            "call unless you genuinely need to call a different tool to "
+            "fully answer the question.");
+    }
+    // ── Slot 3: Episodic summary (facts + rolling summary of prior history) ───
+    std::string facts_text = session.formatFacts();
+    if (!facts_text.empty()) {
+        append_sys("[Key facts from prior conversation]:\n" + facts_text);
+    }
+    if (!session.summary_content.empty()) {
+        append_sys("[Summary of previous conversation]: " + session.summary_content);
+    }
+
+    std::ostringstream oss;
+    if (sys_has_content) {
+        oss << system_prefix << sys.str() << system_suffix;
+    }
+
+    auto append_turn = [&](const std::string& role, const std::string& text) {
+        if (role == "assistant") {
+            oss << assistant_prefix << text << assistant_suffix;
+        } else {
+            // No dedicated slot for role=="tool" in this reduced format —
+            // folded into a user turn like everything else that isn't the
+            // assistant's own output.
+            oss << user_prefix << text << user_suffix;
+        }
+    };
+
+    // ── Slot 4: history queue ────────────────────────────────────────────────
+    for (const auto& msg : session.getHistoryMessages()) {
+        append_turn(getStringOrDefault(msg, "role", "user"), messageText(msg));
+    }
+
+    // ── Slot 5: current turn ────────────────────────────────────────────────
+    bool needs_vision_marker = !request.raw_images.empty();
+    for (const auto& msg : request.messages) {
+        std::string role = getStringOrDefault(msg, "role", "");
+        if (role == "system") continue;
+        std::string text = messageText(msg);
+        if (needs_vision_marker && role != "assistant") {
+            text = vision_start + vision_end + text;
+            needs_vision_marker = false;
+        }
+        append_turn(role, text);
+    }
+
+    oss << assistant_prefix;
+    return oss.str();
 }
 
 bool GenieOrchestrator::initJinjaIfNeeded(const std::string& model_id) const {
@@ -1416,8 +1548,22 @@ void GenieOrchestrator::postTurnProcessing(
     int max_summary_tok = static_cast<int>(input_budget * kSummarySizeRatio);
     max_summary_tok     = std::min(max_summary_tok, 400);
 
+    // Fixed per-turn overhead that eviction of the raw message tail cannot
+    // shrink: Slot 3's summary (session.summary_token_count) and Slot 2's
+    // facts block (formatFacts(), uncapped per-entry length even though
+    // enforceFactsCeiling() caps the *count* at 20). Both are injected into
+    // every prompt via buildContextPrompt() but were previously excluded
+    // from this budget check entirely, letting the real prompt silently
+    // drift far past what this function believed it was keeping under
+    // eviction_thresh — confirmed in practice via the GenIE engine's own
+    // "Context limit exceeded (0 + 2110 > 1024)" with this function
+    // reporting current_tokens never above ~260 for the same turn.
+    const int facts_tokens =
+        static_cast<int>(session.formatFacts().size() / kCharsPerToken);
+    const int overhead_tokens = session.summary_token_count + facts_tokens;
+
     // Estimate current history tokens (messages after evicted_message_count).
-    int current_tokens = 0;
+    int current_tokens = overhead_tokens;
     for (size_t message_index = session.evicted_message_count;
          message_index < session.messages.size();
          ++message_index) {
@@ -1434,7 +1580,8 @@ void GenieOrchestrator::postTurnProcessing(
 
     if (current_tokens <= eviction_thresh) {
         LOG_DEBUG("[GenieOrchestrator] postTurnProcessing: no eviction needed ("
-                  << current_tokens << "/" << eviction_thresh << " tokens)");
+                  << current_tokens << "/" << eviction_thresh
+                  << " tokens, overhead=" << overhead_tokens << ")");
         return;
     }
 
@@ -1482,8 +1629,8 @@ void GenieOrchestrator::postTurnProcessing(
 
     LOG_INFO("[GenieOrchestrator] postTurnProcessing: evicting "
              << evict_count << " messages (history="
-             << current_tokens << " tokens, target="
-             << eviction_target << ")");
+             << current_tokens << " tokens, overhead="
+             << overhead_tokens << ", target=" << eviction_target << ")");
 
     // ── Step 1: Summarize eviction batch ─────────────────────────────────────
     // The KV cache was reset by resetKvAsync() before this call.

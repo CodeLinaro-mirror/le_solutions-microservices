@@ -88,15 +88,42 @@ private:
      * assembled OpenAI-style `messages` array. See the .cpp for the
      * message-assembly and polyfill-override rationale.
      *
-     * Requires the resolved model to have a usable Jinja chat template
-     * (ModelConfig::jinja_chat_template, sourced from the bundle's
-     * tokenizer_config.json) — throws GenAIException if initJinjaIfNeeded()
-     * can't compile one, or if rendering itself throws.
+     * Falls back to buildLegacyPrompt() when the bundle has no usable Jinja
+     * chat_template but does have the legacy prefix/suffix
+     * metadata.json/geniex.json "genie"."chat_template" config — throws
+     * GenAIException only if neither is available, or if rendering itself
+     * throws.
      *
      * @param has_tool_response Whether the submitted round contains tool output.
      */
     std::string buildContextPrompt(const ConversationSession& session,
                                    const CreateChatCompletionRequest& request,
+                                   int thinking_budget = 0,
+                                   int answer_budget = 0,
+                                   bool has_tool_response = false) const;
+
+    /**
+     * Reduced-capability fallback prompt builder for bundles that ship only
+     * the legacy prefix/suffix chat_template config (no Jinja template at
+     * all, in either the embedded tokenizer_config.json or standalone
+     * chat_template.jinja form). Flattens system/history/current-turn
+     * messages through the config's prefix/suffix strings.
+     *
+     * Still follows the same slot design as buildContextPrompt() for Slot
+     * 1 / 1.5 / 2 / 3 (system prompt, reasoning budget notice, tool-result
+     * continuation steering, facts/summary) folded into the leading system
+     * block — see buildContextPrompt() for the exact wording/conditions,
+     * mirrored here verbatim.
+     *
+     * Deliberately does NOT replicate Jinja-path semantics beyond that: no
+     * tool-call rendering, no per-message image placement beyond prepending
+     * vision_start/vision_end markers for request.raw_images on the first
+     * current-turn user message. This exists so bundles with only the
+     * legacy format aren't unusable, not to match full Jinja fidelity.
+     */
+    std::string buildLegacyPrompt(const ConversationSession& session,
+                                   const CreateChatCompletionRequest& request,
+                                   const json& chat_template,
                                    int thinking_budget = 0,
                                    int answer_budget = 0,
                                    bool has_tool_response = false) const;
@@ -108,8 +135,8 @@ private:
      * BackendFactory::createRuntimePair()).
      *
      * @return true if a template is available and compiled successfully —
-     *         false means buildContextPrompt() will throw rather than
-     *         render (no legacy fallback).
+     *         false means buildContextPrompt() falls back to
+     *         buildLegacyPrompt() if available, else throws.
      */
     bool initJinjaIfNeeded(const std::string& model_id) const;
 

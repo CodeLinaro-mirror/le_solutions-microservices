@@ -234,12 +234,16 @@ void WsResponsesController::handleConnectionClosed(
 
     std::shared_ptr<WsConnectionState> state;
     std::string active_response_id;
+    std::string last_session_id;
+    std::string last_model;
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);
         auto found = states_.find(conn_id);
         if (found != states_.end()) {
             state = found->second;
             active_response_id = state->active_response_id;
+            last_session_id = state->last_session_id;
+            last_model = state->last_model;
             states_.erase(found);
         }
     }
@@ -250,6 +254,15 @@ void WsResponsesController::handleConnectionClosed(
         }
         qai_forge::QaiForge::getInstance().releaseConversation(
             "responses.websocket", state->connection_id);
+    }
+
+    // Best-effort cleanup of any per-session backend state (e.g. LiteRT-LM
+    // KV cache session) opened on this connection. There is no explicit
+    // "session.delete" event in the WS protocol, so connection close is the
+    // only signal available — release it here if a response was ever
+    // created on this connection (last_session_id/last_model both set).
+    if (!last_session_id.empty() && !last_model.empty()) {
+        qai_forge::QaiForge::getInstance().clearSession(last_model, last_session_id);
     }
 
     std::cout << "[WsResponsesController] Connection closed: " << conn_id << "\n";
@@ -505,6 +518,8 @@ void WsResponsesController::runWarmup(
         std::unique_lock<std::shared_mutex> lock(mutex_);
         auto it = states_.find(state->connection_id);
         if (it != states_.end() && it->second == state) {
+            state->last_session_id = state->connection_id;
+            state->last_model = model;
             state->recordResponse(
                 response_id,
                 std::move(messages),
@@ -780,6 +795,8 @@ void WsResponsesController::runResponse(
         std::unique_lock<std::shared_mutex> lock(mutex_);
         auto it = states_.find(state->connection_id);
         if (it != states_.end() && it->second == state) {
+            state->last_session_id = state->connection_id;
+            state->last_model = model;
             state->recordResponse(
                 response_id,
                 std::move(sdk_request.messages),

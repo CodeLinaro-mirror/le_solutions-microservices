@@ -277,19 +277,33 @@ StandardResponse OrchestratorAdapter::execute(
 std::unique_ptr<PostTurnWork> OrchestratorAdapter::createPostTurnTask(
     scheduler::GenerativeJob& job,
     const StandardResponse& response) const {
+    // A tool-calling MCP round isn't actually a *completed* turn — it's
+    // paused awaiting the tool result (and will be resumed with the same
+    // memory_turn token) — so this check must run before, and independently
+    // of, the "skip full post-turn processing" conditions below. Those
+    // conditions (skip_post_turn_summarization/no prepared_state/backend
+    // doesn't support post-turn) have nothing to do with whether this round
+    // produced tool_calls; when none of them hold, execution used to fall
+    // straight into the full eviction/summarization path, which calls
+    // coordinator_->publish() and leaves the node in `Ready` instead of
+    // `AwaitingTool` — so the loop's later Resume attempt for this same turn
+    // was rejected with "Only an awaiting-tool turn can be resumed".
+    if (job.memory_turn.has_value() && coordinator_) {
+        const bool has_tool_calls = response.finish_reason == "tool_calls" &&
+            response.tool_calls.has_value() &&
+            !response.tool_calls.value().empty();
+        if (has_tool_calls && job.kind == scheduler::JobKind::MCP_ROUND) {
+            coordinator_->markAwaitingTool(job.memory_turn.value());
+            return nullptr;
+        }
+    }
+
     if (!job.memory_turn.has_value() ||
         job.skip_post_turn_summarization ||
         !job.prepared_state ||
         !impl_->capabilities().supports_post_turn) {
         if (job.memory_turn.has_value() && coordinator_) {
-            const bool has_tool_calls = response.finish_reason == "tool_calls" &&
-                response.tool_calls.has_value() &&
-                !response.tool_calls.value().empty();
-            if (has_tool_calls && job.kind == scheduler::JobKind::MCP_ROUND) {
-                coordinator_->markAwaitingTool(job.memory_turn.value());
-            } else {
-                coordinator_->completeStructural(job.memory_turn.value());
-            }
+            coordinator_->completeStructural(job.memory_turn.value());
         }
         return nullptr;
     }

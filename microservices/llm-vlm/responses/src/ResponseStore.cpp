@@ -7,9 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
-#include <unordered_map>
 #include <unordered_set>
-#include <utility>
 
 namespace {
 
@@ -52,63 +50,6 @@ BeginResponseResult ResponseStore::beginResponse(
             "Response " + response_id + " already exists");
     }
 
-    BuildCandidateResult candidate =
-        buildCandidateMessagesLocked(previous_response_id, request_messages);
-    return beginResponseFromCandidateLocked(
-        response_id,
-        model,
-        previous_response_id,
-        input_items,
-        request_messages,
-        metadata,
-        std::move(candidate),
-        ttl_seconds);
-}
-
-BeginResponseResult ResponseStore::beginResponseFromCandidate(
-    const std::string& response_id,
-    const std::string& model,
-    const std::string& previous_response_id,
-    const ResponseStoreJson& input_items,
-    const ResponseStoreJson& request_messages,
-    const ResponseStoreJson& metadata,
-    BuildCandidateResult candidate,
-    int ttl_seconds) {
-    std::lock_guard<std::mutex> lock(mu_);
-    return beginResponseFromCandidateLocked(
-        response_id,
-        model,
-        previous_response_id,
-        input_items,
-        request_messages,
-        metadata,
-        std::move(candidate),
-        ttl_seconds);
-}
-
-BeginResponseResult ResponseStore::beginResponseFromCandidateLocked(
-    const std::string& response_id,
-    const std::string& model,
-    const std::string& previous_response_id,
-    const ResponseStoreJson& input_items,
-    const ResponseStoreJson& request_messages,
-    const ResponseStoreJson& metadata,
-    BuildCandidateResult candidate,
-    int ttl_seconds) {
-    if (responses_by_id_.find(response_id) != responses_by_id_.end()) {
-        return makeBeginError(
-            409,
-            "Response " + response_id + " already exists");
-    }
-    if (!candidate.ok) {
-        return makeBeginError(candidate.http_status, candidate.error_message);
-    }
-    if (candidate.current_request_messages != request_messages) {
-        return makeBeginError(
-            409,
-            "Candidate request messages do not match response request messages");
-    }
-
     std::string session_id;
     if (!previous_response_id.empty()) {
         auto parent_it = responses_by_id_.find(previous_response_id);
@@ -132,18 +73,7 @@ BeginResponseResult ResponseStore::beginResponseFromCandidateLocked(
                     + " is not continuable");
         }
         session_id = parent.session_id;
-        if (candidate.session_id != session_id) {
-            return makeBeginError(
-                409,
-                "Candidate session does not match previous response");
-        }
     } else {
-        if (!candidate.session_id.empty()
-            || !candidate.ancestor_messages.empty()) {
-            return makeBeginError(
-                409,
-                "Candidate does not match response lineage");
-        }
         session_id = "rsess_" + response_id;
     }
 
@@ -177,14 +107,36 @@ BeginResponseResult ResponseStore::beginResponseFromCandidateLocked(
         children_by_response_id_[previous_response_id].push_back(response_id);
     }
 
+    BuildCandidateResult walk =
+        buildCandidateMessagesLocked(previous_response_id, request_messages);
+    if (!walk.ok) {
+        responses_by_id_.erase(response_id);
+        session.response_ids.erase(response_id);
+        if (session.response_ids.empty()) {
+            sessions_by_id_.erase(session_id);
+        }
+        if (!previous_response_id.empty()) {
+            auto children_it = children_by_response_id_.find(previous_response_id);
+            if (children_it != children_by_response_id_.end()) {
+                auto& children = children_it->second;
+                children.erase(
+                    std::remove(children.begin(), children.end(), response_id),
+                    children.end());
+                if (children.empty()) {
+                    children_by_response_id_.erase(children_it);
+                }
+            }
+        }
+        return makeBeginError(walk.http_status, walk.error_message);
+    }
+
     BeginResponseResult result;
     result.ok = true;
     result.response_id = response_id;
     result.session_id = session_id;
     result.created_at = now;
-    result.ancestor_messages = std::move(candidate.ancestor_messages);
-    result.current_request_messages =
-        std::move(candidate.current_request_messages);
+    result.ancestor_messages = walk.ancestor_messages;
+    result.current_request_messages = walk.current_request_messages;
     return result;
 }
 
@@ -523,10 +475,10 @@ BuildCandidateResult ResponseStore::buildCandidateMessagesLocked(
 
     for (std::size_t i = path.size(); i > 0; --i) {
         std::size_t path_index = i - 1;
-        appendMessages(
-            result.ancestor_messages, path[path_index]->request_messages);
-        appendMessages(
-            result.ancestor_messages, path[path_index]->assistant_messages);
+        appendMessages(result.ancestor_messages,
+                       path[path_index]->request_messages);
+        appendMessages(result.ancestor_messages,
+                       path[path_index]->assistant_messages);
     }
 
     return result;

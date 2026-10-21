@@ -125,28 +125,38 @@ FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS llamacpp_builder
 # Re-declare ARG after FROM
 ARG BUILD_LLAMACPP=false
 
-ENV LLAMACPP_DEPLOY_DIR=/mnt/work/deploy/usr
-RUN mkdir -p ${LLAMACPP_DEPLOY_DIR}/bin ${LLAMACPP_DEPLOY_DIR}/lib ${LLAMACPP_DEPLOY_DIR}/lib/rfsa/adsp ${LLAMACPP_DEPLOY_DIR}/include
+# Pre-create the script's own default output dirs (not overridden below —
+# see the comment further down) so the builder stage's COPY --from= steps
+# always have a source to read, even when BUILD_LLAMACPP=false and the
+# script's RUN step below is a no-op.
+ENV LLAMACPP_INSTALL_DIR=/build/llamacpp-install
+ENV DEPLOY_DIR=/build/deploy
+RUN mkdir -p ${DEPLOY_DIR}/usr/bin ${DEPLOY_DIR}/usr/lib/rfsa/adsp ${LLAMACPP_INSTALL_DIR}/include
 
 # dpkg --add-architecture arm64 + :arm64 -dev packages: cross-compiles to
 # aarch64 rather than QEMU; libatomic1:arm64/zlib1g:arm64 are runtime deps
 # of hexagon-clang (fails to start without them). Ubuntu doesn't mirror
 # arm64 on archive.ubuntu.com — restrict existing sources to amd64 and add
-# a ports.ubuntu.com arm64 source.
+# a ports.ubuntu.com arm64 source. BUILD_ARCH-gated: unneeded (and wrong) on
+# a native arm64 build host, which already uses the ports.ubuntu.com mirror
+# (same gate as the builder/stager stages below).
 RUN if [ "$BUILD_LLAMACPP" = "true" ]; then \
         echo "=== Building llama.cpp (BUILD_LLAMACPP=true) ===" && \
-        dpkg --add-architecture arm64 && \
-        UBUNTU_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")" && \
-        if [ -s /etc/apt/sources.list.d/ubuntu.sources ]; then \
-            sed -i '/^Types:/i Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources; \
+        BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
+        if [ "${BUILD_ARCH}" != "arm64" ]; then \
+            dpkg --add-architecture arm64 && \
+            UBUNTU_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")" && \
+            if [ -s /etc/apt/sources.list.d/ubuntu.sources ]; then \
+                sed -i '/^Types:/i Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources; \
+            fi && \
+            if [ -s /etc/apt/sources.list ]; then \
+                sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list; \
+            fi && \
+            { echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME} main restricted universe multiverse"; \
+              echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-updates main restricted universe multiverse"; \
+              echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-security main restricted universe multiverse"; \
+            } > /etc/apt/sources.list.d/arm64.list; \
         fi && \
-        if [ -s /etc/apt/sources.list ]; then \
-            sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list; \
-        fi && \
-        { echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME} main restricted universe multiverse"; \
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-updates main restricted universe multiverse"; \
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-security main restricted universe multiverse"; \
-        } > /etc/apt/sources.list.d/arm64.list && \
         apt-get update && \
         apt-get install -y --no-install-recommends \
             build-essential \
@@ -178,8 +188,11 @@ RUN if [ "$BUILD_LLAMACPP" = "true" ]; then \
         echo "=== Skipping llama.cpp build (BUILD_LLAMACPP=false) ==="; \
     fi
 
-# Build llama.cpp using modular script (only if BUILD_LLAMACPP=true)
-ENV LLAMACPP_VERSION=master
+# Build llama.cpp using modular script (only if BUILD_LLAMACPP=true).
+# LLAMACPP_VERSION intentionally left unset here — the script pins its own
+# known-good commit (see build-llamacpp-hexagon.sh's header comment); do not
+# override it to "master", which can drift to a commit incompatible with
+# qai-forge's llama.cpp worker (src/worker/llamacpp/main.cpp).
 ENV HEXAGON_SDK_VERSION=6.6.0.0
 ENV HEXAGON_TOOLS_VERSION=19.0.02
 ENV HEXAGON_ARCH=v73
@@ -310,24 +323,40 @@ COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/lib /usr/lib
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/lib ${DEPLOY_DIR}/usr/lib
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/include /usr/include
 
-# Copy llama.cpp artifacts
-ENV LLAMACPP_DEPLOY_DIR=/mnt/work/deploy/usr
-COPY --from=llamacpp_builder ${LLAMACPP_DEPLOY_DIR}/bin ${DEPLOY_DIR}/usr/bin
-COPY --from=llamacpp_builder ${LLAMACPP_DEPLOY_DIR}/lib /usr/lib
-COPY --from=llamacpp_builder ${LLAMACPP_DEPLOY_DIR}/lib ${DEPLOY_DIR}/usr/lib
-COPY --from=llamacpp_builder ${LLAMACPP_DEPLOY_DIR}/lib/rfsa/adsp ${DEPLOY_DIR}/usr/lib/rfsa/adsp
-COPY --from=llamacpp_builder ${LLAMACPP_DEPLOY_DIR}/include /usr/include
-
-# Diagnostic: locate gguf.h to verify include path structure
-RUN echo "=== [DIAGNOSTIC] Searching for gguf.h under /usr/include ===" \
-    && find /usr/include -name "gguf.h" 2>/dev/null \
-    && echo "=== [DIAGNOSTIC] ggml-related files under /usr/include ===" \
-    && find /usr/include -name "ggml*" -o -name "gguf*" -o -name "llama*" 2>/dev/null | head -20 \
-    && echo "=== [DIAGNOSTIC] /usr/include/ggml directory (if exists) ===" \
-    && (ls -laR /usr/include/ggml/ 2>/dev/null || echo "(no /usr/include/ggml/ directory)") \
-    && echo "=== [DIAGNOSTIC] Top-level /usr/include contents ===" \
-    && ls /usr/include/ | grep -E "(ggml|gguf|llama)" 2>/dev/null || echo "(no llama.cpp headers at top level)" \
-    && echo "=== [DIAGNOSTIC] done ==="
+# Copy llama.cpp artifacts. Sources are the llamacpp_builder stage's own
+# default output paths (LLAMACPP_INSTALL_DIR=/build/llamacpp-install for
+# headers, DEPLOY_DIR=/build/deploy for runtime bin/lib — see that stage's
+# ENV declarations) rather than the LLAMACPP_DEPLOY_DIR scaffold dir, which
+# the build script never writes to.
+#
+# Headers are copied to a dedicated LLAMACPP_HEADERS_DIR, NOT /usr/include:
+# 1. ggml's CMakeLists.txt installs ggml*.h/gguf.h a second time, flatly,
+#    via its PUBLIC_HEADER target property, alongside the build script's
+#    own nested ggml/include/ copy that qai-forge's CMakeLists.txt expects.
+#    Both would land in /usr/include at once, and qai-forge adds both
+#    LLAMACPP_INCLUDE_PATH and LLAMACPP_INCLUDE_PATH/ggml/include to its
+#    include path — so "llama.h" -> "ggml.h" resolves to one physical file
+#    while a direct #include "ggml.h" resolves to the other, defeating
+#    #pragma once and causing "multiple definition" errors.
+# 2. The build script stages its own vendored nlohmann/json.hpp here
+#    specifically so code built against libllama-common.so agrees with it
+#    on nlohmann's ABI-tagged namespace. /usr/include is one of GCC's
+#    builtin system include dirs, and GCC silently demotes explicit -I
+#    flags that match a builtin system dir to last in search order
+#    regardless of command-line position — so qai-forge's own (differently
+#    versioned) nlohmann/json, pulled in via its nlohmann_json::nlohmann_json
+#    link target, would win over the vendored copy meant to take priority,
+#    producing undefined-reference link errors from an ABI-namespace
+#    mismatch (e.g. common_chat_msgs_parse_oaicompat). A dedicated
+#    non-system directory keeps GCC's normal, as-specified -I ordering.
+ENV LLAMACPP_INSTALL_DIR=/build/llamacpp-install
+ENV LLAMACPP_BUILDER_DEPLOY_DIR=/build/deploy
+ENV LLAMACPP_HEADERS_DIR=/opt/llamacpp/include
+COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/bin ${DEPLOY_DIR}/usr/bin
+COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/lib /usr/lib
+COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/lib ${DEPLOY_DIR}/usr/lib
+COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/lib/rfsa/adsp ${DEPLOY_DIR}/usr/lib/rfsa/adsp
+COPY --from=llamacpp_builder ${LLAMACPP_INSTALL_DIR}/include ${LLAMACPP_HEADERS_DIR}
 
 # ── Pre-fetch nlohmann/json / stb / minja (NOT via CMake FetchContent) ───────
 # qai-forge/CMakeLists.txt requires NLOHMANN_JSON_SOURCE_DIR and
@@ -384,7 +413,7 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
         -DQAI_FORGE_BUILD_LITERT_LM=${BUILD_LITERT_LM} \
         -DLITERT_LM_INCLUDE_PATH=/usr/include \
         -DQAI_FORGE_BUILD_LLAMACPP=${BUILD_LLAMACPP} \
-        -DLLAMACPP_INCLUDE_PATH=/usr/include \
+        -DLLAMACPP_INCLUDE_PATH=${LLAMACPP_HEADERS_DIR} \
         -DCMAKE_INSTALL_PREFIX=${DEPLOY_DIR}/usr \
         -DCMAKE_PREFIX_PATH=${DEPLOY_DIR}/usr && \
     cmake --build /build/qai-forge/build -j$(nproc) && \

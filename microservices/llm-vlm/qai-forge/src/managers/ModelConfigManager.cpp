@@ -42,6 +42,7 @@
 #include <cmath>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -85,42 +86,73 @@ std::string normalizeRuntime(const std::string& runtime) {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // loadJinjaChatTemplate — populate ModelConfig::jinja_chat_template /
-// jinja_bos_token from bundle_path/tokenizer_config.json, if present.
+// jinja_bos_token from the bundle's tokenizer_config.json and/or standalone
+// chat_template.jinja, if present.
 //
-// This is the standard HuggingFace chat template schema (a raw Jinja2 string
-// under the "chat_template" key), shipped by GenieX_qairt/AI-Hub bundles
-// alongside the bundle's other manifest files. It is unrelated to — and
-// deliberately kept separate from — the legacy prefix/suffix ModelConfig::
-// chat_template object populated from metadata.json/geniex.json's "genie."
-// "chat_template" field just above each call site: both can be present in
-// the same bundle at once, since they live in different files with different
-// schemas, not different versions of the same thing.
+// This is the standard HuggingFace chat template schema (a raw Jinja2
+// string), shipped by GenieX_qairt/AI-Hub bundles alongside the bundle's
+// other manifest files. It is unrelated to — and deliberately kept separate
+// from — the legacy prefix/suffix ModelConfig::chat_template object
+// populated from metadata.json/geniex.json's "genie."."chat_template" field
+// just above each call site: both can be present in the same bundle at once,
+// since they live in different files with different schemas, not different
+// versions of the same thing.
 //
-// Missing file / missing or empty "chat_template" field / malformed JSON are
-// all treated as "no Jinja template available" — GenieOrchestrator has no
-// other way to build a prompt for this model, so every generation request
-// against it will fail with a clear error once that happens (see
+// HuggingFace ships this template two ways depending on the bundle's export
+// tooling/version: embedded as tokenizer_config.json's "chat_template" key
+// (older convention), or split out into a standalone chat_template.jinja
+// file alongside it (newer convention). Both are "the" template, not
+// different versions of it, so we read tokenizer_config.json first and fall
+// back to chat_template.jinja only when the former has no usable template —
+// bos_token still only ever comes from tokenizer_config.json, since the
+// standalone file carries no metadata of its own.
+//
+// Missing files / missing or empty "chat_template" field / malformed JSON
+// are all treated as "no Jinja template available" — GenieOrchestrator has
+// no other way to build a prompt for this model, so every generation
+// request against it will fail with a clear error once that happens (see
 // GenieOrchestrator::buildContextPrompt()). Failures here are only logged,
 // not propagated, so bundle scanning itself still succeeds and other models
 // are unaffected.
 // ─────────────────────────────────────────────────────────────────────────────
 void loadJinjaChatTemplate(ModelConfig& config, const std::string& bundle_path) {
-    const std::string path = bundle_path + "/tokenizer_config.json";
-    if (!fs::exists(path)) return;
-    try {
-        std::ifstream f(path);
-        json tok_cfg = json::parse(f);
-        std::string tmpl = tok_cfg.value("chat_template", "");
-        if (!tmpl.empty()) {
-            config.jinja_chat_template = std::move(tmpl);
-            config.jinja_bos_token = tok_cfg.value("bos_token", "");
+    const std::string tok_cfg_path = bundle_path + "/tokenizer_config.json";
+    const std::string standalone_path = bundle_path + "/chat_template.jinja";
+
+    std::string tmpl;
+    std::string bos_token;
+
+    if (fs::exists(tok_cfg_path)) {
+        try {
+            std::ifstream f(tok_cfg_path);
+            json tok_cfg = json::parse(f);
+            tmpl = tok_cfg.value("chat_template", "");
+            bos_token = tok_cfg.value("bos_token", "");
+        } catch (const std::exception& e) {
+            LOG_WARN("[ModelConfigManager] Failed to parse tokenizer_config.json in "
+                     << bundle_path << ": " << e.what());
         }
-    } catch (const std::exception& e) {
-        LOG_WARN("[ModelConfigManager] Failed to parse tokenizer_config.json in "
-                 << bundle_path << ": " << e.what());
-        // Leave jinja_chat_template empty — caller will fail requests for
-        // this model with a clear error (no legacy path to fall back to).
     }
+
+    if (tmpl.empty() && fs::exists(standalone_path)) {
+        try {
+            std::ifstream f(standalone_path);
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            tmpl = ss.str();
+        } catch (const std::exception& e) {
+            LOG_WARN("[ModelConfigManager] Failed to read chat_template.jinja in "
+                     << bundle_path << ": " << e.what());
+            tmpl.clear();
+        }
+    }
+
+    if (!tmpl.empty()) {
+        config.jinja_chat_template = std::move(tmpl);
+        config.jinja_bos_token = std::move(bos_token);
+    }
+    // Leave jinja_chat_template empty — caller will fail requests for this
+    // model with a clear error (no legacy path to fall back to).
 }
 
 bool isSafeRelativePath(const fs::path& path) {
