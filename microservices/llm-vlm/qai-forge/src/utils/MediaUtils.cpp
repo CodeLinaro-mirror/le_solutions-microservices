@@ -57,18 +57,18 @@ MediaItem parseAudioPart(const json& part,
     }
 
     const std::string format = audio["format"].get<std::string>();
-    if (format != "wav") {
+    if (format != "wav" && format != "mp3") {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "Only input_audio format 'wav' is supported.", 400);
+            "input_audio.format must be either wav or mp3.", 400);
     }
 
     MediaItem item;
     item.kind = MediaKind::Audio;
-    item.mime_type = "audio/wav";
+    item.mime_type = format == "wav" ? "audio/wav" : "audio/mpeg";
     qai_forge::audio::ParsedAudio parsed =
-        qai_forge::audio::AudioUtils::parseWavBase64(
-            audio["data"].get<std::string>(), max_audio_duration_ms);
+        qai_forge::audio::AudioUtils::parseAudioBase64(
+            audio["data"].get<std::string>(), format, max_audio_duration_ms);
     item.bytes = std::move(parsed.bytes);
     item.fingerprint = std::move(parsed.metadata.fingerprint);
     item.duration_ms = parsed.metadata.duration_ms;

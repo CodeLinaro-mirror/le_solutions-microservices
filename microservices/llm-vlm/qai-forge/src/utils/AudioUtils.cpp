@@ -20,6 +20,10 @@ namespace {
     throw GenAIException(GenAIErrorCode::INVALID_MEDIA, message, 400);
 }
 
+[[noreturn]] void invalidMp3(const std::string& message) {
+    throw GenAIException(GenAIErrorCode::INVALID_MEDIA, message, 400);
+}
+
 std::uint16_t readLe16(const std::vector<std::uint8_t>& bytes,
                        std::size_t offset) {
     if (offset > bytes.size() || bytes.size() - offset < 2) {
@@ -57,6 +61,143 @@ int base64Value(unsigned char c) {
     if (c == '+') return 62;
     if (c == '/') return 63;
     return -1;
+}
+
+struct Mp3FrameHeader {
+    int version = 0;
+    int layer = 0;
+    std::uint32_t sample_rate = 0;
+    std::uint16_t channels = 0;
+    std::uint32_t frame_size = 0;
+    std::uint16_t samples_per_frame = 0;
+};
+
+std::size_t skipId3v2Tag(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() < 3 || bytes[0] != 'I' || bytes[1] != 'D' ||
+        bytes[2] != '3') {
+        return 0;
+    }
+    if (bytes.size() < 10) {
+        invalidMp3("MP3 ID3 metadata is truncated.");
+    }
+
+    const std::uint8_t flags = bytes[5];
+    std::uint32_t tag_size = 0;
+    for (std::size_t index = 6; index < 10; ++index) {
+        if ((bytes[index] & 0x80u) != 0) {
+            invalidMp3("MP3 ID3 metadata has an invalid size.");
+        }
+        tag_size = (tag_size << 7) | bytes[index];
+    }
+
+    std::uint64_t end = 10u + tag_size;
+    if ((flags & 0x10u) != 0) {
+        end += 10u;
+    }
+    if (end > bytes.size()) {
+        invalidMp3("MP3 ID3 metadata exceeds the input size.");
+    }
+    return static_cast<std::size_t>(end);
+}
+
+std::size_t withoutId3v1Trailer(const std::vector<std::uint8_t>& bytes) {
+    if (bytes.size() >= 128 &&
+        bytes[bytes.size() - 128] == 'T' &&
+        bytes[bytes.size() - 127] == 'A' &&
+        bytes[bytes.size() - 126] == 'G') {
+        return bytes.size() - 128;
+    }
+    return bytes.size();
+}
+
+Mp3FrameHeader parseMp3FrameHeader(const std::vector<std::uint8_t>& bytes,
+                                   std::size_t offset) {
+    if (offset > bytes.size() || bytes.size() - offset < 4) {
+        invalidMp3("MP3 frame header is truncated.");
+    }
+
+    const std::uint8_t first = bytes[offset];
+    const std::uint8_t second = bytes[offset + 1];
+    const std::uint8_t third = bytes[offset + 2];
+    const std::uint8_t fourth = bytes[offset + 3];
+    if (first != 0xffu || (second & 0xe0u) != 0xe0u) {
+        invalidMp3("MP3 frame sync is invalid.");
+    }
+
+    const int version_bits = (second >> 3) & 0x03;
+    const int layer_bits = (second >> 1) & 0x03;
+    const int bitrate_index = (third >> 4) & 0x0f;
+    const int sample_rate_index = (third >> 2) & 0x03;
+    const int padding = (third >> 1) & 0x01;
+    const int channel_mode = (fourth >> 6) & 0x03;
+
+    if (version_bits == 1 || layer_bits == 0 || bitrate_index == 0 ||
+        bitrate_index == 15 || sample_rate_index == 3) {
+        invalidMp3("MP3 frame metadata is invalid or unsupported.");
+    }
+
+    const int version = version_bits == 3 ? 1 : (version_bits == 2 ? 2 : 25);
+    const int layer = 4 - layer_bits;
+    static constexpr std::array<int, 16> kMpeg1Layer1 = {
+        0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0
+    };
+    static constexpr std::array<int, 16> kMpeg1Layer2 = {
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0
+    };
+    static constexpr std::array<int, 16> kMpeg1Layer3 = {
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
+    };
+    static constexpr std::array<int, 16> kMpeg2Layer1 = {
+        0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0
+    };
+    static constexpr std::array<int, 16> kMpeg2Layer2Or3 = {
+        0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0
+    };
+    static constexpr std::array<int, 3> kMpeg1SampleRates = {
+        44100, 48000, 32000
+    };
+
+    const std::uint32_t base_sample_rate =
+        static_cast<std::uint32_t>(kMpeg1SampleRates[sample_rate_index]);
+    const std::uint32_t sample_rate = version == 1
+        ? base_sample_rate
+        : (version == 2 ? base_sample_rate / 2u : base_sample_rate / 4u);
+    const int bitrate_kbps = version == 1
+        ? (layer == 1 ? kMpeg1Layer1[bitrate_index]
+                      : (layer == 2 ? kMpeg1Layer2[bitrate_index]
+                                    : kMpeg1Layer3[bitrate_index]))
+        : (layer == 1 ? kMpeg2Layer1[bitrate_index]
+                      : kMpeg2Layer2Or3[bitrate_index]);
+    if (bitrate_kbps == 0 || sample_rate == 0) {
+        invalidMp3("MP3 frame bitrate or sample rate is invalid.");
+    }
+
+    const std::uint64_t bitrate_bps =
+        static_cast<std::uint64_t>(bitrate_kbps) * 1000u;
+    std::uint64_t frame_size = 0;
+    std::uint16_t samples_per_frame = 0;
+    if (layer == 1) {
+        frame_size = ((12u * bitrate_bps) / sample_rate + padding) * 4u;
+        samples_per_frame = 384;
+    } else if (layer == 2 || version == 1) {
+        frame_size = (144u * bitrate_bps) / sample_rate + padding;
+        samples_per_frame = 1152;
+    } else {
+        frame_size = (72u * bitrate_bps) / sample_rate + padding;
+        samples_per_frame = 576;
+    }
+    if (frame_size < 4 || frame_size > std::numeric_limits<std::uint32_t>::max()) {
+        invalidMp3("MP3 frame size is invalid.");
+    }
+
+    return {
+        version,
+        layer,
+        sample_rate,
+        static_cast<std::uint16_t>(channel_mode == 3 ? 1 : 2),
+        static_cast<std::uint32_t>(frame_size),
+        samples_per_frame
+    };
 }
 
 } // namespace
@@ -244,6 +385,86 @@ ParsedAudio AudioUtils::parseWavBase64(
     ParsedAudio parsed;
     parsed.bytes = strictBase64Decode(encoded);
     parsed.metadata = inspectWav(parsed.bytes, max_duration_ms);
+    return parsed;
+}
+
+AudioMetadata AudioUtils::inspectMp3(
+    const std::vector<std::uint8_t>& bytes,
+    std::uint64_t max_duration_ms) {
+    const std::size_t end = withoutId3v1Trailer(bytes);
+    std::size_t offset = skipId3v2Tag(bytes);
+    if (offset >= end) {
+        invalidMp3("input_audio must contain an MP3 audio stream.");
+    }
+
+    bool first_frame = true;
+    Mp3FrameHeader first_header;
+    std::uint64_t sample_count = 0;
+    while (offset < end) {
+        const Mp3FrameHeader header = parseMp3FrameHeader(bytes, offset);
+        if (header.frame_size > end - offset) {
+            invalidMp3("MP3 frame exceeds the input size.");
+        }
+        if (first_frame) {
+            first_header = header;
+            first_frame = false;
+        } else if (header.version != first_header.version ||
+                   header.layer != first_header.layer ||
+                   header.sample_rate != first_header.sample_rate ||
+                   header.channels != first_header.channels) {
+            invalidMp3("MP3 stream changes its audio format between frames.");
+        }
+        if (sample_count > std::numeric_limits<std::uint64_t>::max() -
+                header.samples_per_frame) {
+            invalidMp3("MP3 duration calculation overflow.");
+        }
+        sample_count += header.samples_per_frame;
+
+        const std::uint64_t rounding = first_header.sample_rate - 1u;
+        if (sample_count >
+            (std::numeric_limits<std::uint64_t>::max() - rounding) / 1000u) {
+            invalidMp3("MP3 duration calculation overflow.");
+        }
+        const std::uint64_t duration_ms =
+            (sample_count * 1000u + rounding) / first_header.sample_rate;
+        if (max_duration_ms > 0 && duration_ms > max_duration_ms) {
+            throw GenAIException(
+                GenAIErrorCode::AUDIO_DURATION_EXCEEDED,
+                "Each input_audio clip must be 30 seconds or less.", 400);
+        }
+        offset += header.frame_size;
+    }
+    if (first_frame || sample_count == 0) {
+        invalidMp3("input_audio must contain an MP3 audio stream.");
+    }
+
+    const std::uint64_t rounding = first_header.sample_rate - 1u;
+    const std::uint64_t duration_ms =
+        (sample_count * 1000u + rounding) / first_header.sample_rate;
+    AudioMetadata metadata;
+    metadata.duration_ms = duration_ms;
+    metadata.sample_rate = first_header.sample_rate;
+    metadata.channels = first_header.channels;
+    metadata.decoded_byte_count = bytes.size();
+    metadata.fingerprint = sha256Hex(bytes);
+    return metadata;
+}
+
+ParsedAudio AudioUtils::parseAudioBase64(
+    const std::string& encoded,
+    const std::string& format,
+    std::uint64_t max_duration_ms) {
+    ParsedAudio parsed;
+    parsed.bytes = strictBase64Decode(encoded);
+    if (format == "wav") {
+        parsed.metadata = inspectWav(parsed.bytes, max_duration_ms);
+    } else if (format == "mp3") {
+        parsed.metadata = inspectMp3(parsed.bytes, max_duration_ms);
+    } else {
+        throw GenAIException(
+            GenAIErrorCode::INVALID_MEDIA,
+            "input_audio.format must be either wav or mp3.", 400);
+    }
     return parsed;
 }
 

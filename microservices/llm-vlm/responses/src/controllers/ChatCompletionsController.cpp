@@ -256,10 +256,11 @@ void ChatCompletionsController::createChatCompletion(
         std::string body_str(req->body().data(), req->body().length());
         json body = json::parse(body_str);
 
-        // Validate required fields
-        if (!body.contains("model") || !body.contains("messages")) {
+        const ChatCompletionUtils::RequestValidationResult validation =
+            ChatCompletionUtils::validateChatCompletionRequest(body);
+        if (!validation.ok) {
             callback(formatErrorResponse(
-                "Missing required fields: model and messages",
+                validation.error_message,
                 "invalid_request_error",
                 k400BadRequest
             ));
@@ -267,15 +268,6 @@ void ChatCompletionsController::createChatCompletion(
         }
 
         const json& messages = body["messages"];
-        if (!messages.is_array() || messages.empty()) {
-            callback(formatErrorResponse(
-                "messages must be a non-empty array",
-                "invalid_request_error",
-                k400BadRequest
-            ));
-            return;
-        }
-
         std::string model = body["model"].get<std::string>();
         bool stream = body.value("stream", false);
 

@@ -19,6 +19,27 @@ struct MessagePair {
 };
 
 /**
+ * @brief Result of validating a public Chat Completions request.
+ *
+ * The controller validates the client-facing request before session identity,
+ * media preprocessing, or a runtime-specific chat template sees it.
+ */
+struct RequestValidationResult {
+    bool ok = false;
+    std::string error_message;
+};
+
+/**
+ * @brief Validate the OpenAI Chat Completions request fields used by this API.
+ *
+ * In particular, message validation is role-aware: user, system, and
+ * developer messages accept either plain string content or their permitted
+ * content-part arrays. This prevents malformed client JSON from being passed
+ * to downstream model templates as an internal server error.
+ */
+RequestValidationResult validateChatCompletionRequest(const json& body);
+
+/**
  * @brief Calculate SHA-256 hash for specific messages without filtering
  *
  * Direct port of Python's calculate_hash_for_specific_messages().

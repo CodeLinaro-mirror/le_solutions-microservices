@@ -33,8 +33,15 @@ public:
     static AudioMetadata inspectWav(
         const std::vector<std::uint8_t>& bytes,
         std::uint64_t max_duration_ms = kProductMaxDurationMs);
+    static AudioMetadata inspectMp3(
+        const std::vector<std::uint8_t>& bytes,
+        std::uint64_t max_duration_ms = kProductMaxDurationMs);
     static ParsedAudio parseWavBase64(
         const std::string& encoded,
+        std::uint64_t max_duration_ms = kProductMaxDurationMs);
+    static ParsedAudio parseAudioBase64(
+        const std::string& encoded,
+        const std::string& format,
         std::uint64_t max_duration_ms = kProductMaxDurationMs);
     static std::string sha256Hex(const std::vector<std::uint8_t>& bytes);
 };
