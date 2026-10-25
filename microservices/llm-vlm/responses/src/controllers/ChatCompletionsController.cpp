@@ -117,73 +117,61 @@ HttpResponsePtr buildReplayResponse(const BeginChatTurnResult& turn,
     return response;
 }
 
-// A retry-matched turn with replay_result skips real generation entirely
-// (see beginTurn()'s early return), so the stream/non-stream branch below
-// never runs for it — but the retried request can still ask for stream:true.
-// Without this, buildReplayResponse() above (a single application/json
-// object) was always returned regardless of the current request's `stream`
-// flag, breaking any client expecting an SSE text/event-stream reply.
-// Synthesizes the same two-chunk-plus-[DONE] shape handleStreamingRequest's
-// real streaming path produces, just emitted instantly from the cached
-// content instead of token-by-token.
+json makeReplayChunk(const BeginChatTurnResult& turn,
+                     const json& delta,
+                     const json& finish_reason) {
+    return {
+        {"id", turn.completion_id},
+        {"object", "chat.completion.chunk"},
+        {"created", std::time(nullptr)},
+        {"model", turn.model},
+        {"choices", json::array({{
+            {"index", 0},
+            {"delta", delta},
+            {"finish_reason", finish_reason}
+        }})}
+    };
+}
+
+std::string toSseData(const json& event) {
+    return "data: " + event.dump() + "\n\n";
+}
+
 HttpResponsePtr buildReplayStreamResponse(const BeginChatTurnResult& turn,
-                                           const json& replay_result) {
-    auto stream_resp = HttpResponse::newAsyncStreamResponse(
-        [turn, replay_result](drogon::ResponseStreamPtr stream_ptr) {
-            auto stream = std::shared_ptr<drogon::ResponseStream>(
-                std::move(stream_ptr));
+                                          const json& replay_result) {
+    std::string body;
+    body += toSseData(makeReplayChunk(
+        turn, json{{"role", "assistant"}}, json(nullptr)));
 
-            const bool has_tool_calls = replay_result.contains("tool_calls")
-                && replay_result["tool_calls"].is_array()
-                && !replay_result["tool_calls"].empty();
+    const std::string content = getStringOrDefault(replay_result, "content");
+    if (!content.empty()) {
+        body += toSseData(makeReplayChunk(
+            turn, json{{"content", content}}, json(nullptr)));
+    }
 
-            json content_delta = {
-                {"role", "assistant"},
-                {"content", getStringOrDefault(replay_result, "content")}
-            };
-            json content_chunk = {
-                {"id", turn.completion_id},
-                {"object", "chat.completion.chunk"},
-                {"created", std::time(nullptr)},
-                {"model", turn.model},
-                {"choices", json::array({
-                    {
-                        {"index", 0},
-                        {"delta", content_delta},
-                        {"finish_reason", nullptr}
-                    }
-                })}
-            };
-            stream->send("data: " + content_chunk.dump() + "\n\n");
+    if (replay_result.contains("tool_calls")
+        && replay_result["tool_calls"].is_array()
+        && !replay_result["tool_calls"].empty()) {
+        body += toSseData(makeReplayChunk(
+            turn,
+            json{{"tool_calls", replay_result["tool_calls"]}},
+            json(nullptr)));
+    }
 
-            json final_delta = json::object();
-            if (has_tool_calls) {
-                final_delta["tool_calls"] = replay_result["tool_calls"];
-            }
-            json final_chunk = {
-                {"id", turn.completion_id},
-                {"object", "chat.completion.chunk"},
-                {"created", std::time(nullptr)},
-                {"model", turn.model},
-                {"choices", json::array({
-                    {
-                        {"index", 0},
-                        {"delta", final_delta},
-                        {"finish_reason", replay_result.value(
-                            "finish_reason", has_tool_calls ? "tool_calls" : "stop")}
-                    }
-                })}
-            };
-            stream->send("data: " + final_chunk.dump() + "\n\n");
-            stream->send("data: [DONE]\n\n");
-            stream->close();
-        });
-    stream_resp->setStatusCode(k200OK);
-    stream_resp->setContentTypeString("text/event-stream");
-    stream_resp->addHeader("Cache-Control", "no-cache");
-    stream_resp->addHeader("Connection", "keep-alive");
-    stream_resp->addHeader("Access-Control-Allow-Origin", "*");
-    return stream_resp;
+    const std::string finish_reason =
+        replay_result.value("finish_reason", std::string("stop"));
+    body += toSseData(makeReplayChunk(
+        turn, json::object(), json(finish_reason)));
+    body += "data: [DONE]\n\n";
+
+    auto response = HttpResponse::newHttpResponse();
+    response->setStatusCode(k200OK);
+    response->setBody(body);
+    response->addHeader("Content-Type", "text/event-stream");
+    response->addHeader("Cache-Control", "no-cache");
+    response->addHeader("Connection", "keep-alive");
+    response->addHeader("Access-Control-Allow-Origin", "*");
+    return response;
 }
 
 } // namespace
@@ -312,9 +300,12 @@ void ChatCompletionsController::createChatCompletion(
             return;
         }
         if (turn.replay_result.has_value()) {
-            callback(stream
-                ? buildReplayStreamResponse(turn, turn.replay_result.value())
-                : buildReplayResponse(turn, turn.replay_result.value()));
+            if (stream) {
+                callback(buildReplayStreamResponse(
+                    turn, turn.replay_result.value()));
+            } else {
+                callback(buildReplayResponse(turn, turn.replay_result.value()));
+            }
             return;
         }
         active_turn = turn;

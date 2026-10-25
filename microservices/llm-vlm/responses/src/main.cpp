@@ -14,6 +14,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -72,6 +73,28 @@ int main() {
         .setLogLevel(trantor::Logger::kInfo)
         .addListener("0.0.0.0", port)
         .setClientMaxBodySize(max_request_body_bytes)
+        .setCustomErrorHandler([](drogon::HttpStatusCode status,
+                                  const drogon::HttpRequestPtr&) {
+            if (status == drogon::k413RequestEntityTooLarge) {
+                Json::Value error;
+                error["error"]["message"] =
+                    "Request body exceeds the configured size limit.";
+                error["error"]["type"] = "invalid_request_error";
+                error["error"]["code"] = "request_too_large";
+
+                auto response = drogon::HttpResponse::newHttpJsonResponse(
+                    std::move(error));
+                response->setStatusCode(status);
+                response->addHeader("Access-Control-Allow-Origin", "*");
+                return response;
+            }
+
+            // Preserve Drogon's default response semantics for unrelated
+            // framework errors.
+            auto response = drogon::HttpResponse::newHttpResponse();
+            response->setStatusCode(status);
+            return response;
+        })
         .setThreadNum(4)
         .setMaxConnectionNum(1000)
         .setClientMaxBodySize(max_body_size)
