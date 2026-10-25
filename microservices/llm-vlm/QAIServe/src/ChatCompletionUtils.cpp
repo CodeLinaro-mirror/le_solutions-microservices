@@ -10,6 +10,218 @@
 #include <drogon/drogon.h>
 
 namespace ChatCompletionUtils {
+namespace {
+
+std::string sha256Hex(const std::string& input) {
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr) {
+        LOG_ERROR << "Failed to create EVP_MD_CTX";
+        return "";
+    }
+    if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(ctx, input.data(), input.size()) != 1) {
+        LOG_ERROR << "Failed to calculate SHA-256 digest";
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
+    unsigned int hash_len = 0;
+    if (EVP_DigestFinal_ex(ctx, hash, &hash_len) != 1) {
+        LOG_ERROR << "Failed to finalize SHA-256 digest";
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
+    EVP_MD_CTX_free(ctx);
+
+    std::stringstream ss;
+    for (unsigned int i = 0; i < hash_len; ++i) {
+        ss << std::hex << std::setw(2) << std::setfill('0')
+           << static_cast<int>(hash[i]);
+    }
+    return ss.str();
+}
+
+std::string mediaFingerprintMarker(const std::string& label, const json& part) {
+    nlohmann::json canonical = part;
+    return "[" + label + ":sha256:" + sha256Hex(canonical.dump()) + "]";
+}
+
+RequestValidationResult validRequest() {
+    return {true, ""};
+}
+
+RequestValidationResult invalidRequest(const std::string& message) {
+    return {false, message};
+}
+
+RequestValidationResult validateTextPart(const json& part,
+                                         const std::string& path) {
+    if (!part.contains("text") || !part["text"].is_string()) {
+        return invalidRequest(path + ".text must be a string.");
+    }
+    return validRequest();
+}
+
+RequestValidationResult validateImagePart(const json& part,
+                                          const std::string& path) {
+    if (!part.contains("image_url")) {
+        return invalidRequest(path + ".image_url is required.");
+    }
+    const json& image_url = part["image_url"];
+    if (image_url.is_string()) {
+        return validRequest();
+    }
+    if (!image_url.is_object() || !image_url.contains("url") ||
+        !image_url["url"].is_string()) {
+        return invalidRequest(
+            path + ".image_url must be a string or an object with a string url.");
+    }
+    return validRequest();
+}
+
+RequestValidationResult validateAudioPart(const json& part,
+                                          const std::string& path) {
+    if (!part.contains("input_audio") || !part["input_audio"].is_object()) {
+        return invalidRequest(path + ".input_audio must be an object.");
+    }
+    const json& audio = part["input_audio"];
+    if (!audio.contains("data") || !audio["data"].is_string()) {
+        return invalidRequest(path + ".input_audio.data must be a string.");
+    }
+    if (!audio.contains("format") || !audio["format"].is_string()) {
+        return invalidRequest(path + ".input_audio.format must be a string.");
+    }
+    const std::string format = audio["format"].get<std::string>();
+    if (format != "wav" && format != "mp3") {
+        return invalidRequest(
+            path + ".input_audio.format must be either wav or mp3.");
+    }
+    return validRequest();
+}
+
+RequestValidationResult validateContentParts(const json& content,
+                                             const std::string& path,
+                                             const std::string& role) {
+    if (!content.is_array()) {
+        return invalidRequest(path + " must be a string or an array of content parts.");
+    }
+
+    for (std::size_t index = 0; index < content.size(); ++index) {
+        const json& part = content[index];
+        const std::string part_path = path + "[" + std::to_string(index) + "]";
+        if (!part.is_object()) {
+            return invalidRequest(part_path + " must be an object.");
+        }
+        if (!part.contains("type") || !part["type"].is_string()) {
+            return invalidRequest(part_path + ".type must be a string.");
+        }
+
+        const std::string type = part["type"].get<std::string>();
+        if (type == "text") {
+            const RequestValidationResult result = validateTextPart(part, part_path);
+            if (!result.ok) return result;
+            continue;
+        }
+
+        if (role == "user" && type == "image_url") {
+            const RequestValidationResult result = validateImagePart(part, part_path);
+            if (!result.ok) return result;
+            continue;
+        }
+        if (role == "user" && type == "input_audio") {
+            const RequestValidationResult result = validateAudioPart(part, part_path);
+            if (!result.ok) return result;
+            continue;
+        }
+        return invalidRequest(part_path + ".type is not valid for role '" + role + "'.");
+    }
+    return validRequest();
+}
+
+RequestValidationResult validateTextOrPartsContent(const json& message,
+                                                    const std::string& path,
+                                                    const std::string& role) {
+    if (!message.contains("content")) {
+        return invalidRequest(path + ".content is required.");
+    }
+    const json& content = message["content"];
+    if (content.is_null()) {
+        return invalidRequest(path + ".content must not be null.");
+    }
+    if (content.is_string()) {
+        return validRequest();
+    }
+    return validateContentParts(content, path + ".content", role);
+}
+
+RequestValidationResult validateAssistantMessage(const json& message,
+                                                 const std::string& path) {
+    if (!message.contains("content")) {
+        return validRequest();
+    }
+    if (message["content"].is_null()) {
+        return validRequest();
+    }
+    if (message["content"].is_string()) {
+        return validRequest();
+    }
+    return validateContentParts(message["content"], path + ".content", "assistant");
+}
+
+RequestValidationResult validateMessage(const json& message,
+                                        std::size_t index) {
+    const std::string path = "messages[" + std::to_string(index) + "]";
+    if (!message.is_object()) {
+        return invalidRequest(path + " must be an object.");
+    }
+    if (!message.contains("role") || !message["role"].is_string()) {
+        return invalidRequest(path + ".role must be a string.");
+    }
+    if (message.contains("name") && !message["name"].is_string()) {
+        return invalidRequest(path + ".name must be a string.");
+    }
+
+    const std::string role = message["role"].get<std::string>();
+    if (role == "developer" || role == "system" || role == "user") {
+        return validateTextOrPartsContent(message, path, role);
+    }
+    if (role == "assistant") {
+        return validateAssistantMessage(message, path);
+    }
+    if (role == "tool") {
+        if (!message.contains("tool_call_id") || !message["tool_call_id"].is_string()) {
+            return invalidRequest(path + ".tool_call_id must be a string.");
+        }
+        return validateTextOrPartsContent(message, path, role);
+    }
+    return invalidRequest(path + ".role must be one of: developer, system, user, assistant, tool.");
+}
+
+} // namespace
+
+RequestValidationResult validateChatCompletionRequest(const json& body) {
+    if (!body.is_object()) {
+        return invalidRequest("Request body must be a JSON object.");
+    }
+    if (!body.contains("model") || !body["model"].is_string() ||
+        body["model"].get<std::string>().empty()) {
+        return invalidRequest("model must be a non-empty string.");
+    }
+    if (!body.contains("messages") || !body["messages"].is_array() ||
+        body["messages"].empty()) {
+        return invalidRequest("messages must be a non-empty array.");
+    }
+    if (body.contains("stream") && !body["stream"].is_boolean()) {
+        return invalidRequest("stream must be a boolean.");
+    }
+
+    const json& messages = body["messages"];
+    for (std::size_t index = 0; index < messages.size(); ++index) {
+        const RequestValidationResult result = validateMessage(messages[index], index);
+        if (!result.ok) return result;
+    }
+    return validRequest();
+}
 
 std::string hashSpecificMessages(const json& messages, bool debug) {
     if (!messages.is_array()) {
@@ -177,9 +389,11 @@ std::string getContentString(const json& message) {
                 std::string type = item["type"].get<std::string>();
                 if (type == "text" && item.contains("text")) {
                     result += item["text"].get<std::string>();
-                } else if (type == "image_url" && item.contains("image_url")) {
-                    // For images, just note that an image is present
-                    result += "[image]";
+                } else if ((type == "image_url" && item.contains("image_url")) ||
+                           type == "input_image") {
+                    result += mediaFingerprintMarker("image", item);
+                } else if (type == "input_audio" && item.contains("input_audio")) {
+                    result += mediaFingerprintMarker("audio", item);
                 }
             }
         }

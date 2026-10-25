@@ -1296,6 +1296,7 @@ std::optional<qai_forge::ConversationMemorySnapshot> GenieOrchestrator::postTurn
     updated.summary_token_count = session.summary_token_count;
     updated.facts = session.facts;
     updated.canonical_boundary = session.evicted_message_count;
+    updated.audio_memories = prepared->input_memory.audio_memories;
     if (updated.canonical_boundary != 0) {
         json canonical = json::array();
         for (const auto& message : session.messages) {

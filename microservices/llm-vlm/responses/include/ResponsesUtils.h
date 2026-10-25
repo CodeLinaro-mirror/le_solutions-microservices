@@ -70,6 +70,10 @@ std::string generate_response_id();
 // ─────────────────────────────────────────────────────────────────────────────
 json input_to_messages(const json& input, const std::string& system_prompt = "");
 
+// Return true if the raw Chat/Responses wire JSON contains an input_audio
+// content part. This is a gate helper only; it does not validate or decode.
+bool contains_input_audio(const json& value);
+
 // ─────────────────────────────────────────────────────────────────────────────
 // build_text_runtime_messages — build model-facing messages for text inference
 //

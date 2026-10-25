@@ -8,6 +8,7 @@
 #include "qai_forge/backend/IGenerativeBackend.h"
 #include "qai_forge/backend/IPlacementAwareGenerativeBackend.h"
 #include "qai_forge/execution/ExecutionPlan.h"
+#include "qai_forge/utils/MediaUtils.h"
 #include "qai_forge/worker/LlamaCppWorkerManager.h"
 #include <nlohmann/json.hpp>
 #include <cstdint>
@@ -98,13 +99,10 @@ public:
      * LlamaCppOrchestrator via dynamic_cast, mirroring
      * LiteRTLMBackend::generateStructured().
      *
-     * @param images  Raw image bytes (e.g. PNG/JPEG), forwarded unmodified
-     *                to the worker via the shared-memory image_refs
-     *                mechanism. Empty for text-only requests or when the
-     *                loaded model has no mmproj projector — the worker
-     *                degrades gracefully to text-only in the latter case.
+     * @param media   Ordered image/audio bytes, forwarded unmodified to the
+     *                worker via the shared-memory media_refs mechanism.
      */
-    void generateStructured(
+    virtual void generateStructured(
         const std::string& event_id,
         const std::string& session_id,
         const json& messages,
@@ -119,7 +117,8 @@ public:
         std::function<void(const IPCTokenEvent&)> on_token,
         std::function<void(const IPCDoneEvent&)> on_done,
         std::function<void(const IPCErrorEvent&)> on_error,
-        const std::vector<std::vector<uint8_t>>& images = {});
+        const std::vector<qai_forge::media::MediaItem>& media = {},
+        bool enable_thinking = true);
 
     /**
      * Called after context compaction. FULL_RECOMPUTE already clears the KV
@@ -157,6 +156,8 @@ private:
                                       const std::string& mmproj_path);
 
     std::string current_model_id_;
+    bool loaded_worker_supports_image_ = false;
+    bool loaded_worker_supports_audio_ = false;
     std::unique_ptr<LlamaCppWorkerManager> worker_;
 };
 

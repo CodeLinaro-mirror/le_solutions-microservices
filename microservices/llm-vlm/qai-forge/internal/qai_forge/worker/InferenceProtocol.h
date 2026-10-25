@@ -175,7 +175,8 @@ public:
         int top_k = 40,
         float presence_penalty = 0.0f,
         float frequency_penalty = 0.0f,
-        const std::string& session_id = "") {
+        const std::string& session_id = "",
+        bool enable_thinking = true) {
         return {
             {"type", CommandType::EXECUTE},
             {"event_id", event_id},
@@ -188,7 +189,8 @@ public:
             {"top_p", top_p},
             {"top_k", top_k},
             {"presence_penalty", presence_penalty},
-            {"frequency_penalty", frequency_penalty}
+            {"frequency_penalty", frequency_penalty},
+            {"enable_thinking", enable_thinking}
         };
     }
 
@@ -276,7 +278,12 @@ public:
         return {
             msg.value("event_id", ""),
             msg.value("session_id", ""),
-            msg.value("finish_reason", "stop")
+            msg.value("finish_reason", "stop"),
+            msg.value("prompt_positions", 0),
+            msg.value("text_positions", 0),
+            msg.value("image_positions", 0),
+            msg.value("audio_positions", 0),
+            msg.value("completion_tokens", 0)
         };
     }
 
@@ -285,7 +292,9 @@ public:
             msg.value("event_id", ""),
             msg.value("session_id", ""),
             msg.value("command_id", ""),
-            msg.value("message", "Unknown error")
+            msg.value("message", "Unknown error"),
+            msg.value("code", ""),
+            msg.value("http_status", 500)
         };
     }
 };

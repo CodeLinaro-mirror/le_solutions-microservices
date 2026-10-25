@@ -10,6 +10,43 @@
 #include <drogon/drogon.h>
 
 namespace ChatCompletionUtils {
+namespace {
+
+std::string sha256Hex(const std::string& input) {
+    unsigned char hash[SHA256_DIGEST_LENGTH];
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr) {
+        LOG_ERROR << "Failed to create EVP_MD_CTX";
+        return "";
+    }
+    if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(ctx, input.data(), input.size()) != 1) {
+        LOG_ERROR << "Failed to calculate SHA-256 digest";
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
+    unsigned int hash_len = 0;
+    if (EVP_DigestFinal_ex(ctx, hash, &hash_len) != 1) {
+        LOG_ERROR << "Failed to finalize SHA-256 digest";
+        EVP_MD_CTX_free(ctx);
+        return "";
+    }
+    EVP_MD_CTX_free(ctx);
+
+    std::stringstream ss;
+    for (unsigned int i = 0; i < hash_len; ++i) {
+        ss << std::hex << std::setw(2) << std::setfill('0')
+           << static_cast<int>(hash[i]);
+    }
+    return ss.str();
+}
+
+std::string mediaFingerprintMarker(const std::string& label, const json& part) {
+    nlohmann::json canonical = part;
+    return "[" + label + ":sha256:" + sha256Hex(canonical.dump()) + "]";
+}
+
+} // namespace
 
 std::string hashSpecificMessages(const json& messages, bool debug) {
     if (!messages.is_array()) {
@@ -177,9 +214,11 @@ std::string getContentString(const json& message) {
                 std::string type = item["type"].get<std::string>();
                 if (type == "text" && item.contains("text")) {
                     result += item["text"].get<std::string>();
-                } else if (type == "image_url" && item.contains("image_url")) {
-                    // For images, just note that an image is present
-                    result += "[image]";
+                } else if ((type == "image_url" && item.contains("image_url")) ||
+                           type == "input_image") {
+                    result += mediaFingerprintMarker("image", item);
+                } else if (type == "input_audio" && item.contains("input_audio")) {
+                    result += mediaFingerprintMarker("audio", item);
                 }
             }
         }

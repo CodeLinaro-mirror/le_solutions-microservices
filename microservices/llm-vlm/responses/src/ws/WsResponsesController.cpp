@@ -19,6 +19,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "ws/WsResponsesController.h"
+#include "ResponsesUtils.h"
 #include "qai_forge/QaiForge.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include <algorithm>
@@ -302,6 +303,14 @@ void WsResponsesController::onResponseCreate(
         sendEvent(conn, WsProtocol::make_error(404,
             WsProtocol::ERR_MODEL_NOT_FOUND,
             "Model '" + model + "' not found. Check /v1/models for available models."));
+        return;
+    }
+
+    if (ResponsesUtils::contains_input_audio(event["input"])) {
+        state->response_in_flight.store(false);
+        sendEvent(conn, WsProtocol::make_error(400,
+            "unsupported_modality",
+            "Responses API audio input is not supported in V1."));
         return;
     }
 

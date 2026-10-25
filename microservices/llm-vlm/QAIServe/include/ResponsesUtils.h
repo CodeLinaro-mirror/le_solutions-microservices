@@ -70,6 +70,9 @@ std::string generate_response_id();
 // ─────────────────────────────────────────────────────────────────────────────
 json input_to_messages(const json& input, const std::string& system_prompt = "");
 
+// Gate helper only; media validation and decoding remain in qai-forge.
+bool contains_input_audio(const json& value);
+
 // ─────────────────────────────────────────────────────────────────────────────
 // build_text_runtime_messages — build model-facing messages for text inference
 //

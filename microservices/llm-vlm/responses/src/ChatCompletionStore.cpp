@@ -12,6 +12,27 @@
 #include <sstream>
 #include <utility>
 
+namespace {
+
+std::string buildRetryCandidateHash(const json& messages) {
+    if (!messages.is_array() || messages.empty()) {
+        return "";
+    }
+
+    std::string retry_hash =
+        ChatCompletionUtils::hashConversationPairs(messages, false);
+    if (!retry_hash.empty()) {
+        return retry_hash;
+    }
+
+    // First-turn retries have no completed user/assistant pair yet, so the
+    // conversation-pair hash is empty. Fall back to the request messages
+    // themselves; the full request signature is still checked before replay.
+    return ChatCompletionUtils::hashSpecificMessages(messages);
+}
+
+} // namespace
+
 std::string ChatCompletionStore::generateUUID() {
     std::random_device random_device;
     std::mt19937 generator(random_device());
@@ -102,8 +123,9 @@ ChatCompletionStore::SessionMatch ChatCompletionStore::findSessionLocked(
         }
     }
 
-    auto retry_it = retry_index_.find(ChatCompletionUtils::hashSpecificMessages(messages));
-    if (retry_it != retry_index_.end()) {
+    const std::string retry_hash = buildRetryCandidateHash(messages);
+    auto retry_it = retry_index_.find(retry_hash);
+    if (!retry_hash.empty() && retry_it != retry_index_.end()) {
         auto session_it = sessions_.find(retry_it->second);
         if (session_it != sessions_.end()
             && !session_it->second.last_request_signature.empty()
@@ -208,16 +230,7 @@ bool ChatCompletionStore::completeTurn(
     session.active_request_messages = json::array();
     session.last_accessed = std::chrono::steady_clock::now();
 
-    // retry_candidate_hash must hash the literal input messages of the turn
-    // that just completed (so an identical-input retry index-hits here) —
-    // NOT continuation_hash, which only hashes *complete* user+assistant
-    // pairs via hashConversationPairs() and therefore drops the trailing,
-    // not-yet-answered user message entirely. For a session's first turn
-    // (just one user message, no prior pairs) that made continuation_hash
-    // always empty, so retry_candidate_hash was never registered and a
-    // repeat of the exact same first message could never hash-match.
-    session.retry_candidate_hash =
-        ChatCompletionUtils::hashSpecificMessages(request_messages);
+    session.retry_candidate_hash = buildRetryCandidateHash(request_messages);
     const std::string next_continuation_hash =
         ChatCompletionUtils::hashConversationPairs(session.messages, false);
     if (!next_continuation_hash.empty()) {

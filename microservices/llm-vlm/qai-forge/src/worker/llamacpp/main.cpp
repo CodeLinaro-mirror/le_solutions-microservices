@@ -21,10 +21,10 @@
 //   Inference sequence (per request), via createStructuredExecuteCommand():
 //     1. Parent sends EXECUTE { event_id, messages, tools, streaming,
 //        max_tokens, temperature, top_p, top_k, presence_penalty,
-//        frequency_penalty, image_refs? }
+//        frequency_penalty, media_refs? }
 //     2. Worker clears the KV cache, renders messages/tools through the
 //        model's own embedded chat template (common_chat_templates_apply),
-//        tokenizes, and decodes token-by-token. If image_refs are present
+//        tokenizes, and decodes token-by-token. If media_refs are present
 //        and an mmproj projector was loaded (QAI_FORGE_LLAMACPP_MTMD build),
 //        a media marker is injected into the last message before rendering
 //        and the prefill goes through libmtmd instead of plain llama_tokenize.
@@ -39,9 +39,8 @@
 // mapped for parity with InferenceWorkerManager's contract but go unused
 // here: the structured EXECUTE command carries messages/tools inline, not
 // via the shm-backed prompt_ref path used by the plain-text EXECUTE variant.
-// IMAGE_SHM_FD/IMAGE_SHM_BYTES map the image shared-memory region that
-// EXECUTE's "image_refs" ({"offset","len"} pairs) resolve into — mirrors
-// vlm-worker's identical resolution pattern.
+// IMAGE_SHM_FD/IMAGE_SHM_BYTES map the shared-memory region used by
+// EXECUTE's "media_refs" entries — mirrors vlm-worker's image transport.
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "qai_forge/utils/Logger.h"
@@ -56,6 +55,9 @@
 #include <csignal>
 #include <fstream>
 #include <thread>
+#include <algorithm>
+#include <unordered_set>
+#include <utility>
 
 // POSIX
 #include <unistd.h>
@@ -79,6 +81,247 @@
 #endif
 
 using json = nlohmann::ordered_json;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Output-channel filter
+//
+// Some Gemma llama.cpp templates can emit private channel blocks such as:
+//
+//   <|channel>thought
+//   ...
+//   <channel|>final answer
+//
+// These blocks are model-internal reasoning and must not leak in Chat output.
+// The filter is stream-safe: markers can be split across token pieces.
+// ─────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+struct MediaRefView {
+    std::size_t index = 0;
+    std::string kind;
+    const uint8_t* data = nullptr;
+    std::size_t len = 0;
+};
+
+bool resolveMediaRefs(const json& refs,
+                      const uint8_t* shared_memory,
+                      std::size_t shared_memory_bytes,
+                      std::vector<MediaRefView>& media,
+                      std::string& error) {
+    media.clear();
+    error.clear();
+    if (!refs.is_array()) {
+        error = "media_refs must be an array";
+        return false;
+    }
+    if (!refs.empty() && shared_memory == nullptr) {
+        error = "Media shared memory is not available";
+        return false;
+    }
+
+    std::unordered_set<std::size_t> seen;
+    std::vector<std::pair<std::size_t, std::size_t>> ranges;
+    media.resize(refs.size());
+    for (const auto& ref : refs) {
+        if (!ref.is_object() ||
+            !ref.contains("index") || !ref["index"].is_number_unsigned() ||
+            !ref.contains("kind") || !ref["kind"].is_string() ||
+            !ref.contains("offset") || !ref["offset"].is_number_unsigned() ||
+            !ref.contains("len") || !ref["len"].is_number_unsigned()) {
+            error = "Invalid media_ref shape";
+            media.clear();
+            return false;
+        }
+
+        const std::size_t index = ref["index"].get<std::size_t>();
+        const std::string kind = ref["kind"].get<std::string>();
+        const std::size_t offset = ref["offset"].get<std::size_t>();
+        const std::size_t len = ref["len"].get<std::size_t>();
+
+        if (index >= refs.size() || !seen.insert(index).second ||
+            (kind != "image" && kind != "audio") || len == 0 ||
+            offset > shared_memory_bytes || len > shared_memory_bytes - offset) {
+            error = "Invalid media_ref bounds or index";
+            media.clear();
+            return false;
+        }
+
+        media[index] = MediaRefView{index, kind, shared_memory + offset, len};
+        ranges.emplace_back(offset, len);
+    }
+
+    for (std::size_t index = 0; index < media.size(); ++index) {
+        if (!seen.count(index)) {
+            error = "Missing media_ref index";
+            media.clear();
+            return false;
+        }
+    }
+
+    std::sort(ranges.begin(), ranges.end(),
+              [](const auto& lhs, const auto& rhs) {
+                  return lhs.first < rhs.first;
+              });
+    for (std::size_t index = 1; index < ranges.size(); ++index) {
+        const std::size_t previous_end =
+            ranges[index - 1].first + ranges[index - 1].second;
+        if (ranges[index].first < previous_end) {
+            error = "Overlapping media_ref ranges";
+            media.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+bool buildMarkerPlan(json& messages,
+                     const std::vector<MediaRefView>& media_refs,
+                     const std::string& marker,
+                     std::vector<MediaRefView>& marker_plan,
+                     std::string& error) {
+    marker_plan.clear();
+    error.clear();
+    if (!messages.is_array()) {
+        error = "messages must be an array";
+        return false;
+    }
+
+    std::unordered_set<std::size_t> used;
+    for (auto& message : messages) {
+        if (!message.is_object() || !message.contains("content") ||
+            !message["content"].is_array()) {
+            continue;
+        }
+        for (auto& part : message["content"]) {
+            if (!part.is_object() || part.value("type", "") != "qai_media_ref") {
+                continue;
+            }
+            if (!part.contains("index") || !part["index"].is_number_unsigned()) {
+                error = "Invalid qai_media_ref placeholder";
+                return false;
+            }
+            const std::size_t index = part["index"].get<std::size_t>();
+            if (index >= media_refs.size() || !used.insert(index).second) {
+                error = "Invalid or duplicate qai_media_ref index";
+                return false;
+            }
+            marker_plan.push_back(media_refs[index]);
+            part = {{"type", "text"}, {"text", marker}};
+        }
+    }
+
+    if (used.size() != media_refs.size()) {
+        error = "media_refs contains an item without a prompt marker";
+        return false;
+    }
+    return true;
+}
+
+struct OutputChannelFilterState {
+    bool in_channel = false;
+    std::string carry;
+    std::string active_end;
+};
+
+struct OutputChannelMarker {
+    std::string begin;
+    std::string end;
+};
+
+const std::vector<OutputChannelMarker> kOutputChannelMarkers = {
+    {"<|channel>thought", "<channel|>"},
+    {"<|channel>analysis", "<channel|>"},
+    {"<channel>", "</channel>"},
+};
+
+size_t longestSuffixPrefix(const std::string& data, const std::string& token) {
+    if (token.empty()) {
+        return 0;
+    }
+    const size_t max_len = std::min(token.size() - 1, data.size());
+    for (size_t len = max_len; len > 0; --len) {
+        if (data.compare(data.size() - len, len, token, 0, len) == 0) {
+            return len;
+        }
+    }
+    return 0;
+}
+
+size_t longestOutputChannelBeginSuffix(const std::string& data) {
+    size_t best = 0;
+    for (const auto& marker : kOutputChannelMarkers) {
+        best = std::max(best, longestSuffixPrefix(data, marker.begin));
+    }
+    return best;
+}
+
+std::string filterOutputChannelBlocks(
+    const std::string& chunk,
+    OutputChannelFilterState& state) {
+    std::string data = state.carry + chunk;
+    state.carry.clear();
+
+    std::string out;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        if (state.in_channel) {
+            const size_t end_pos = data.find(state.active_end, pos);
+            if (end_pos == std::string::npos) {
+                const size_t suffix = longestSuffixPrefix(data, state.active_end);
+                if (suffix > 0) {
+                    state.carry = data.substr(data.size() - suffix);
+                }
+                return out;
+            }
+            pos = end_pos + state.active_end.size();
+            state.in_channel = false;
+            state.active_end.clear();
+            continue;
+        }
+
+        size_t best_pos = std::string::npos;
+        const OutputChannelMarker* best_marker = nullptr;
+        for (const auto& marker : kOutputChannelMarkers) {
+            const size_t marker_pos = data.find(marker.begin, pos);
+            if (marker_pos != std::string::npos
+                && (best_marker == nullptr || marker_pos < best_pos)) {
+                best_pos = marker_pos;
+                best_marker = &marker;
+            }
+        }
+
+        if (!best_marker) {
+            const size_t suffix = longestOutputChannelBeginSuffix(data);
+            if (suffix > 0) {
+                out.append(data, pos, data.size() - pos - suffix);
+                state.carry = data.substr(data.size() - suffix);
+            } else {
+                out.append(data, pos, std::string::npos);
+            }
+            return out;
+        }
+
+        out.append(data, pos, best_pos - pos);
+        pos = best_pos + best_marker->begin.size();
+        state.in_channel = true;
+        state.active_end = best_marker->end;
+    }
+
+    return out;
+}
+
+std::string flushOutputChannelFilter(OutputChannelFilterState& state) {
+    if (state.in_channel) {
+        state.carry.clear();
+        return "";
+    }
+    std::string out = std::move(state.carry);
+    state.carry.clear();
+    return out;
+}
+
+} // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
 // IPC helpers — identical shape to litert-lm-inference-worker/main.cpp
@@ -153,18 +396,27 @@ static json readMessage() {
     }
 }
 
-static void sendReady(const std::string& command_id = "") {
+static void sendReady(const std::string& command_id = "",
+                      bool supports_image = false,
+                      bool supports_audio = false) {
     json msg = {{"type", "READY"}};
     if (!command_id.empty()) msg["command_id"] = command_id;
+    msg["supports_image"] = supports_image;
+    msg["supports_audio"] = supports_audio;
     sendMessage(msg);
 }
 
-static void sendError(const std::string& event_id, const std::string& message) {
+static void sendError(const std::string& event_id,
+                      const std::string& message,
+                      const std::string& code = "",
+                      int http_status = 500) {
     json msg = {
         {"type", "ERROR"},
         {"event_id", event_id},
         {"message", message}
     };
+    if (!code.empty()) msg["code"] = code;
+    if (http_status > 0) msg["http_status"] = http_status;
     sendMessage(msg);
 }
 
@@ -185,10 +437,30 @@ struct LlamaCppSession {
 
 #ifdef QAI_FORGE_LLAMACPP_MTMD
     mtmd_context* mtmd_ctx = nullptr;
+    bool mtmd_supports_vision = false;
+    bool mtmd_supports_audio = false;
 #endif
 
     bool loaded = false;
 };
+
+static bool sessionSupportsImage(const LlamaCppSession& sess) {
+#ifdef QAI_FORGE_LLAMACPP_MTMD
+    return sess.mtmd_ctx != nullptr && sess.mtmd_supports_vision;
+#else
+    (void)sess;
+    return false;
+#endif
+}
+
+static bool sessionSupportsAudio(const LlamaCppSession& sess) {
+#ifdef QAI_FORGE_LLAMACPP_MTMD
+    return sess.mtmd_ctx != nullptr && sess.mtmd_supports_audio;
+#else
+    (void)sess;
+    return false;
+#endif
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // loadModel — parse the JSON sidecar config_file and load the GGUF model
@@ -280,6 +552,8 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
             LOG_WARN("[LlamaCppWorker] Failed to init mtmd context from mmproj: "
                      << sess.mmproj_path << " — continuing text-only");
         } else {
+            sess.mtmd_supports_vision = mtmd_support_vision(sess.mtmd_ctx);
+            sess.mtmd_supports_audio = mtmd_support_audio(sess.mtmd_ctx);
             LOG_INFO("[LlamaCppWorker] mmproj loaded: " << sess.mmproj_path);
         }
     }
@@ -323,55 +597,91 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
 
     resetKvCache(sess);
 
-    // ── Resolve images from the shared-memory region ────────────────────────
-    // image_refs are {"offset","len"} pairs written by the parent's
-    // writeImagesToShm() — mirrors vlm-worker's identical resolution pattern.
-    std::vector<std::pair<const uint8_t*, size_t>> image_views;
-    if (cmd.contains("image_refs") && cmd["image_refs"].is_array()) {
-        for (const auto& ref : cmd["image_refs"]) {
-            size_t offset = ref.value("offset", (size_t)0);
-            size_t len    = ref.value("len", (size_t)0);
-            if (offset + len > g_image_shm_bytes) {
-                LOG_WARN("[LlamaCppWorker] image_ref out of bounds: offset="
-                         << offset << " len=" << len);
-                continue;
-            }
-            image_views.emplace_back(g_image_shm_ptr + offset, len);
+    std::vector<MediaRefView> media_refs;
+    if (cmd.contains("media_refs")) {
+        if (!cmd["media_refs"].is_array()) {
+            sendError(event_id, "media_refs must be an array", "invalid_request", 400);
+            sendReady();
+            return;
+        }
+        std::string media_error;
+        if (!resolveMediaRefs(
+                cmd["media_refs"],
+                g_image_shm_ptr,
+                g_image_shm_bytes,
+                media_refs,
+                media_error)) {
+            sendError(event_id, media_error, "invalid_request", 400);
+            sendReady();
+            return;
         }
     }
 
+    const bool has_audio_media = std::any_of(
+        media_refs.begin(), media_refs.end(), [](const auto& ref) {
+            return ref.kind == "audio";
+        });
 #ifdef QAI_FORGE_LLAMACPP_MTMD
-    const bool use_mtmd = !image_views.empty() && sess.mtmd_ctx != nullptr;
+    const bool use_mtmd = !media_refs.empty() && sess.mtmd_ctx != nullptr;
 #else
     const bool use_mtmd = false;
 #endif
-    if (!image_views.empty() && !use_mtmd) {
-        LOG_WARN("[LlamaCppWorker] Received " << image_views.size()
-                 << " image(s) but no mmproj is loaded for this model — "
-                    "ignoring images, falling back to text-only");
+#ifdef QAI_FORGE_LLAMACPP_MTMD
+    if (has_audio_media && !sess.mtmd_supports_audio) {
+        sendError(event_id,
+                  "Loaded llama.cpp worker does not support audio input.",
+                  "unsupported_modality",
+                  400);
+        sendReady();
+        return;
     }
+#else
+    if (has_audio_media) {
+        sendError(event_id,
+                  "llama.cpp worker was built without MTMD audio support.",
+                  "unsupported_modality",
+                  400);
+        sendReady();
+        return;
+    }
+#endif
 
     // ── Render messages/tools via the model's own chat template ───────────
     json messages_json = cmd.value("messages", json::array());
+    std::vector<MediaRefView> marker_plan;
+    std::string marker_error;
 #ifdef QAI_FORGE_LLAMACPP_MTMD
-    if (use_mtmd && !messages_json.empty()) {
-        // Inject one media marker per image into the last message's content
-        // so the rendered prompt contains mtmd_default_marker() at the exact
-        // spot mtmd_tokenize() expects to substitute each image chunk.
-        // Prepended, not appended — most vision models require the marker
-        // before the accompanying text (llama.cpp PR #17616).
-        std::string markers;
-        for (size_t i = 0; i < image_views.size(); ++i) {
-            markers += mtmd_default_marker();
+    if (use_mtmd) {
+        if (!buildMarkerPlan(
+                messages_json, media_refs, mtmd_default_marker(), marker_plan, marker_error)) {
+            sendError(event_id, marker_error, "invalid_request", 400);
+            sendReady();
+            return;
         }
-        json& last = messages_json.back();
-        json& content = last["content"];
-        if (content.is_string()) {
-            content = markers + content.get<std::string>();
-        } else if (content.is_array()) {
-            content.insert(content.begin(), {{"type", "text"}, {"text", markers}});
-        } else {
-            content = markers;
+    } else if (!media_refs.empty()) {
+        // This is the existing image-only llama.cpp behavior for a model
+        // without a loaded projector: render the text and omit images. Audio
+        // took the rejection path above and can never fall through here.
+        LOG_WARN("[LlamaCppWorker] Received image(s) without an MMProj; "
+                 "rendering the text-only prompt");
+        if (!buildMarkerPlan(
+                messages_json, media_refs, "", marker_plan, marker_error)) {
+            sendError(event_id, marker_error, "invalid_request", 400);
+            sendReady();
+            return;
+        }
+    }
+#else
+    if (!media_refs.empty()) {
+        // Audio took the rejection path above. Preserve the old image-only
+        // fallback for workers built without MTMD.
+        LOG_WARN("[LlamaCppWorker] Received image(s) in a worker without MTMD; "
+                 "rendering the text-only prompt");
+        if (!buildMarkerPlan(
+                messages_json, media_refs, "", marker_plan, marker_error)) {
+            sendError(event_id, marker_error, "invalid_request", 400);
+            sendReady();
+            return;
         }
     }
 #endif
@@ -381,7 +691,9 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         common_chat_templates_inputs inputs;
         inputs.use_jinja = true;
         inputs.add_generation_prompt = true;
-        inputs.messages = common_chat_msgs_parse_oaicompat(common_json::parse(messages_json.dump()));
+        inputs.enable_thinking = cmd.value("enable_thinking", true);
+        inputs.messages =
+            common_chat_msgs_parse_oaicompat(common_json::parse(messages_json.dump()));
 
         json tools = cmd.value("tools", json::array());
         if (tools.is_array() && !tools.empty()) {
@@ -405,17 +717,21 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     std::vector<llama_token> prompt_tokens;
     llama_batch pending_batch{};
     bool have_pending_batch = false;
+    int prompt_positions = 0;
+    int text_positions = 0;
+    int image_positions = 0;
+    int audio_positions = 0;
 
 #ifdef QAI_FORGE_LLAMACPP_MTMD
     if (use_mtmd) {
         mtmd::bitmaps mtmd_bitmaps;
         mtmd::input_chunks mtmd_chunks(mtmd_input_chunks_init());
-        for (const auto& view : image_views) {
+        for (const auto& view : marker_plan) {
             auto wrapper = mtmd_helper_bitmap_init_from_buf(
-                sess.mtmd_ctx, view.first, view.second, /*placeholder=*/false,
+                sess.mtmd_ctx, view.data, view.len, /*placeholder=*/false,
                 mtmd_helper_init_opt_default());
             if (!wrapper.bitmap) {
-                sendError(event_id, "Failed to decode image bitmap");
+                sendError(event_id, "Failed to decode media item", "invalid_media", 400);
                 sendReady();
                 return;
             }
@@ -432,7 +748,39 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         int32_t tok_res = mtmd_tokenize(sess.mtmd_ctx, mtmd_chunks.ptr.get(),
                                         &input_text, bitmap_ptrs.data(), bitmap_ptrs.size());
         if (tok_res != 0) {
-            sendError(event_id, "mtmd_tokenize failed (code " + std::to_string(tok_res) + ")");
+            sendError(event_id,
+                      "mtmd_tokenize failed (code " + std::to_string(tok_res) + ")",
+                      "invalid_media",
+                      400);
+            sendReady();
+            return;
+        }
+
+        const std::size_t chunk_count =
+            mtmd_input_chunks_size(mtmd_chunks.ptr.get());
+        for (std::size_t index = 0; index < chunk_count; ++index) {
+            const mtmd_input_chunk* chunk =
+                mtmd_input_chunks_get(mtmd_chunks.ptr.get(), index);
+            const int positions = static_cast<int>(
+                mtmd_input_chunk_get_n_pos(chunk));
+            switch (mtmd_input_chunk_get_type(chunk)) {
+                case MTMD_INPUT_CHUNK_TYPE_TEXT:
+                    text_positions += positions;
+                    break;
+                case MTMD_INPUT_CHUNK_TYPE_IMAGE:
+                    image_positions += positions;
+                    break;
+                case MTMD_INPUT_CHUNK_TYPE_AUDIO:
+                    audio_positions += positions;
+                    break;
+                default:
+                    break;
+            }
+        }
+        prompt_positions = text_positions + image_positions + audio_positions;
+
+        if (prompt_positions + std::max(0, max_tokens) > n_ctx) {
+            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded", 400);
             sendReady();
             return;
         }
@@ -444,6 +792,11 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             /*logits_last=*/true, &new_n_past);
         if (eval_res != 0) {
             sendError(event_id, "mtmd_helper_eval_chunks failed (code " + std::to_string(eval_res) + ")");
+            sendReady();
+            return;
+        }
+        if ((int)new_n_past >= n_ctx) {
+            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded", 400);
             sendReady();
             return;
         }
@@ -469,8 +822,10 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             return;
         }
 
-        if ((int)prompt_tokens.size() >= n_ctx) {
-            sendError(event_id, "Prompt exceeds context size");
+        prompt_positions = static_cast<int>(prompt_tokens.size());
+        text_positions = prompt_positions;
+        if (prompt_positions + std::max(0, max_tokens) > n_ctx) {
+            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded", 400);
             sendReady();
             return;
         }
@@ -496,6 +851,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
 
     std::string finish_reason = "stop";
     int n_generated = 0;
+    OutputChannelFilterState output_channel_filter;
     std::string pending_utf8;
 
     while (true) {
@@ -537,12 +893,16 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         pending_utf8.append(piece_buf, piece_len);
         size_t safe_len = validateUtf8PrefixLen(pending_utf8);
         if (safe_len > 0) {
-            json token_msg = {
-                {"type", "TOKEN"},
-                {"event_id", event_id},
-                {"content", pending_utf8.substr(0, safe_len)}
-            };
-            sendMessage(token_msg);
+            const std::string content = filterOutputChannelBlocks(
+                pending_utf8.substr(0, safe_len), output_channel_filter);
+            if (!content.empty()) {
+                json token_msg = {
+                    {"type", "TOKEN"},
+                    {"event_id", event_id},
+                    {"content", content}
+                };
+                sendMessage(token_msg);
+            }
             pending_utf8.erase(0, safe_len);
         }
 
@@ -562,24 +922,43 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     // multi-byte sequence (shouldn't normally happen) — flush it anyway via
     // the hardened sendMessage() rather than silently dropping it.
     if (!pending_utf8.empty()) {
+        const std::string content =
+            filterOutputChannelBlocks(pending_utf8, output_channel_filter);
+        if (!content.empty()) {
+            json token_msg = {
+                {"type", "TOKEN"},
+                {"event_id", event_id},
+                {"content", content}
+            };
+            sendMessage(token_msg);
+        }
+        pending_utf8.clear();
+    }
+
+    std::string final_content = flushOutputChannelFilter(output_channel_filter);
+    if (!final_content.empty()) {
         json token_msg = {
             {"type", "TOKEN"},
             {"event_id", event_id},
-            {"content", pending_utf8}
+            {"content", final_content}
         };
         sendMessage(token_msg);
-        pending_utf8.clear();
     }
 
     json done_msg = {
         {"type", "DONE"},
         {"event_id", event_id},
-        {"finish_reason", finish_reason}
+        {"finish_reason", finish_reason},
+        {"prompt_positions", prompt_positions},
+        {"text_positions", text_positions},
+        {"image_positions", image_positions},
+        {"audio_positions", audio_positions},
+        {"completion_tokens", n_generated}
     };
     sendMessage(done_msg);
 
     // Send READY to signal completion of this request
-    sendReady();
+    sendReady("", sessionSupportsImage(sess), sessionSupportsAudio(sess));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -641,8 +1020,8 @@ int main() {
 
     // Attach the image shared-memory region inherited from the parent —
     // InferenceWorkerManager now creates this for process_type "llamacpp"
-    // too (see Section H), used to resolve EXECUTE's "image_refs" for
-    // vision requests against a model with an mmproj projector loaded.
+    // too (see Section H), used to resolve EXECUTE's "media_refs" for
+    // image/audio requests against a model with an mmproj projector loaded.
     const char* image_shm_fd_env    = std::getenv("IMAGE_SHM_FD");
     const char* image_shm_bytes_env = std::getenv("IMAGE_SHM_BYTES");
     if (image_shm_fd_env && image_shm_bytes_env) {
@@ -695,7 +1074,7 @@ int main() {
     }
 
     // Step 4: Send READY (model loaded, ready for inference)
-    sendReady();
+    sendReady("", sessionSupportsImage(sess), sessionSupportsAudio(sess));
 
     LOG_INFO("[LlamaCppWorker] Ready for inference: model=" << model_id);
 

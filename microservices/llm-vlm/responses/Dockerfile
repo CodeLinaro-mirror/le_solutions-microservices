@@ -21,11 +21,10 @@ ARG BUILD_QNN=true
 #
 # Stages: 0 litert_lm_builder, 1 llamacpp_builder (both conditional via
 # shell if), 2 builder (compile+strip), 3 stager (cherry-pick runtime .so),
-# 4 runtime (distroless/cc-debian12). Privilege drop by the C++ binary.
+# 4 runtime (distroless/cc-debian13). Privilege drop by the C++ binary.
 #
-# NOTE: builder/stager stages currently use ubuntu:22.04 (temporary, pending
-# debian:bookworm-slim availability on the build host for glibc consistency
-# + smaller image size).
+# Match QAIServe's trixie builder/stager and Debian 13 runtime so llama.cpp
+# uses the same compiler and the deployed libraries share a compatible ABI.
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Stage 0: LiteRT-LM Builder (conditional via shell if) — cross-compiles for
@@ -120,7 +119,7 @@ RUN if [ "$BUILD_LITERT_LM" = "true" ]; then \
 # with Hexagon NPU backend for AArch64 when BUILD_LLAMACPP=true, no QEMU
 # (see QAIServe/Dockerfile's builder stage for the full rationale). When
 # false, only creates minimal directory structure (zero build cost).
-FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS llamacpp_builder
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS llamacpp_builder
 
 # Re-declare ARG after FROM
 ARG BUILD_LLAMACPP=false
@@ -135,28 +134,11 @@ RUN mkdir -p ${DEPLOY_DIR}/usr/bin ${DEPLOY_DIR}/usr/lib/rfsa/adsp ${LLAMACPP_IN
 
 # dpkg --add-architecture arm64 + :arm64 -dev packages: cross-compiles to
 # aarch64 rather than QEMU; libatomic1:arm64/zlib1g:arm64 are runtime deps
-# of hexagon-clang (fails to start without them). Ubuntu doesn't mirror
-# arm64 on archive.ubuntu.com — restrict existing sources to amd64 and add
-# a ports.ubuntu.com arm64 source. BUILD_ARCH-gated: unneeded (and wrong) on
-# a native arm64 build host, which already uses the ports.ubuntu.com mirror
-# (same gate as the builder/stager stages below).
+# of hexagon-clang (fails to start without them). Debian's existing sources
+# support both architectures, matching QAIServe's builder setup.
 RUN if [ "$BUILD_LLAMACPP" = "true" ]; then \
         echo "=== Building llama.cpp (BUILD_LLAMACPP=true) ===" && \
-        BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
-        if [ "${BUILD_ARCH}" != "arm64" ]; then \
-            dpkg --add-architecture arm64 && \
-            UBUNTU_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")" && \
-            if [ -s /etc/apt/sources.list.d/ubuntu.sources ]; then \
-                sed -i '/^Types:/i Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources; \
-            fi && \
-            if [ -s /etc/apt/sources.list ]; then \
-                sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list; \
-            fi && \
-            { echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME} main restricted universe multiverse"; \
-              echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-updates main restricted universe multiverse"; \
-              echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-security main restricted universe multiverse"; \
-            } > /etc/apt/sources.list.d/arm64.list; \
-        fi && \
+        dpkg --add-architecture arm64 && \
         apt-get update && \
         apt-get install -y --no-install-recommends \
             build-essential \
@@ -179,11 +161,9 @@ RUN if [ "$BUILD_LLAMACPP" = "true" ]; then \
             zlib1g:arm64 \
             binutils \
             python3 \
-            python3-pip \
             python-is-python3 \
         && apt-get clean \
-        && rm -rf /var/lib/apt/lists/* \
-        && pip3 install 'cmake<4'; \
+        && rm -rf /var/lib/apt/lists/*; \
     else \
         echo "=== Skipping llama.cpp build (BUILD_LLAMACPP=false) ==="; \
     fi
@@ -206,33 +186,15 @@ RUN if [ "$BUILD_LLAMACPP" = "true" ]; then \
 # Stage 2: Builder — cross-compiles fastrpc/Drogon/qai-forge/responses-server
 # to aarch64 natively on $BUILDPLATFORM instead of QEMU (same rationale as
 # QAIServe/Dockerfile's builder stage).
-FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS builder
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS builder
 
 ARG QAIRT_SDK_VERSION
 
-# ubuntu:22.04's apt cmake (3.22.1) is below qai-forge's 3.23 minimum —
-# upgrade via pip3, pinned to <4 (CMake 4.0 dropped cmake_minimum_required()
-# < 3.5 support, which jinja2cpp's vendored rapidjson still uses).
+# Use trixie's apt CMake, matching QAIServe's builder.
 # dpkg --add-architecture arm64 + :arm64 -dev packages give aarch64
-# headers/libs for the cross compiler. Ubuntu doesn't mirror arm64 on
-# archive.ubuntu.com — restrict existing sources to amd64, add a
-# ports.ubuntu.com arm64 source. BUILD_ARCH-gated: unneeded (and wrong) on
-# a native arm64 build host, which already uses the ports.ubuntu.com mirror.
-RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
-    if [ "${BUILD_ARCH}" != "arm64" ]; then \
-        dpkg --add-architecture arm64 && \
-        UBUNTU_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")" && \
-        if [ -s /etc/apt/sources.list.d/ubuntu.sources ]; then \
-            sed -i '/^Types:/i Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources; \
-        fi && \
-        if [ -s /etc/apt/sources.list ]; then \
-            sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list; \
-        fi && \
-        { echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME} main restricted universe multiverse"; \
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-updates main restricted universe multiverse"; \
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-security main restricted universe multiverse"; \
-        } > /etc/apt/sources.list.d/arm64.list; \
-    fi && \
+# headers/libs for the cross compiler. Debian's existing sources support
+# both architectures, including native arm64 builds.
+RUN dpkg --add-architecture arm64 && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
         build-essential \
@@ -258,11 +220,9 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
         binutils \
         binutils-aarch64-linux-gnu \
         python3 \
-        python3-pip \
         python-is-python3 \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install 'cmake<4'
+    && rm -rf /var/lib/apt/lists/*
 
 ENV DEPLOY_DIR=/build/deploy
 
@@ -464,26 +424,12 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
 # Stage 3: Stager — installs runtime apt packages solely to obtain .so
 # files, cherry-picked into /export. $BUILDPLATFORM: no target-arch code
 # ever executes.
-FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS stager
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS stager
 
 ENV DEPLOY_DIR=/build/deploy
 
-# Same BUILD_ARCH gate as the builder stage above.
-RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
-    if [ "${BUILD_ARCH}" != "arm64" ]; then \
-        dpkg --add-architecture arm64 && \
-        UBUNTU_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")" && \
-        if [ -s /etc/apt/sources.list.d/ubuntu.sources ]; then \
-            sed -i '/^Types:/i Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources; \
-        fi && \
-        if [ -s /etc/apt/sources.list ]; then \
-            sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list; \
-        fi && \
-        { echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME} main restricted universe multiverse"; \
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-updates main restricted universe multiverse"; \
-          echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-security main restricted universe multiverse"; \
-        } > /etc/apt/sources.list.d/arm64.list; \
-    fi
+# Same multiarch setup as QAIServe's stager.
+RUN dpkg --add-architecture arm64
 
 # Install runtime deps
 RUN apt-get update && \
@@ -491,7 +437,7 @@ RUN apt-get update && \
         libyaml-0-2:arm64 \
         libbsd0:arm64 \
         libmd0:arm64 \
-        libjsoncpp25:arm64 \
+        libjsoncpp26:arm64 \
         libssl3:arm64 \
         zlib1g:arm64 \
         libuuid1:arm64 \
@@ -529,7 +475,7 @@ RUN { \
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage 4: Runtime (distroless)
 # ─────────────────────────────────────────────────────────────────────────────
-FROM --platform=linux/arm64 gcr.io/distroless/cc-debian12 AS responses-runtime
+FROM --platform=linux/arm64 gcr.io/distroless/cc-debian13 AS responses-runtime
 
 COPY --from=stager /export /
 
@@ -538,6 +484,7 @@ ENV RESPONSES_PORT=9002
 ENV GENAI_MODELS_DIR=/mnt/work/models
 ENV GENAI_WORKER_BINARY=/usr/bin/genai-inference-worker
 ENV GENAI_VLM_WORKER_BINARY=/usr/bin/genai-vlm-inference-worker
+ENV LLAMACPP_WORKER_BINARY=/usr/bin/llamacpp-inference-worker
 ENV LITERT_LM_WORKER_BINARY=/usr/bin/litert-lm-inference-worker
 ENV LITERT_LM_BACKEND=npu
 # Directory PluginLoader scans at startup for qaiforge_plugin_*.so files

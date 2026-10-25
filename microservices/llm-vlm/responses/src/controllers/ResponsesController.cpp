@@ -1003,6 +1003,15 @@ void ResponsesController::createResponse(
             "model"));
         return;
     }
+    if (ResponsesUtils::contains_input_audio(body["input"])) {
+        callback(make_error_response(
+            400,
+            "Responses API audio input is not supported in V1.",
+            "invalid_request_error",
+            "",
+            "unsupported_modality"));
+        return;
+    }
 
     // ── MCP path ──────────────────────────────────────────────────────────────
     if (has_mcp_tools) {

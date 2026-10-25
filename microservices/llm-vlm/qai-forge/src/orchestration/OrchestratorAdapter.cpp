@@ -3,6 +3,8 @@
 
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
 
+#include "qai_forge/managers/ModelConfigManager.h"
+#include "qai_forge/utils/MediaUtils.h"
 #include "qai_forge/utils/Logger.h"
 
 #include <utility>
@@ -17,6 +19,7 @@ qai_forge::ConversationMemorySnapshot toPublicSnapshot(
     snapshot.facts = memory.facts;
     snapshot.canonical_boundary = memory.canonical_boundary;
     snapshot.transcript_digest = memory.transcript_digest;
+    snapshot.audio_memories = memory.audio_memories;
     return snapshot;
 }
 
@@ -28,6 +31,7 @@ scheduler::GenieMemoryState toInternalMemory(
     memory.facts = snapshot.facts;
     memory.canonical_boundary = snapshot.canonical_boundary;
     memory.transcript_digest = snapshot.transcript_digest;
+    memory.audio_memories = snapshot.audio_memories;
     return memory;
 }
 
@@ -48,7 +52,8 @@ bool memoryChanged(const scheduler::GenieMemoryState& before,
            before.summary_token_count != after.summary_token_count ||
            before.facts != after.facts ||
            before.canonical_boundary != after.canonical_boundary ||
-           before.transcript_digest != after.transcript_digest;
+           before.transcript_digest != after.transcript_digest ||
+           before.audio_memories != after.audio_memories;
 }
 
 } // namespace
@@ -59,7 +64,7 @@ bool memoryChanged(const scheduler::GenieMemoryState& before,
 namespace {
 
 struct PostTurnInput {
-    std::string session_id;
+    qai_forge::GenerationJobInfo info;
     scheduler::MemoryTurnCommitToken memory_turn;
     scheduler::GenieMemoryState before_memory;
     std::unique_ptr<qai_forge::PreparedGenerationState> prepared_state;
@@ -77,44 +82,38 @@ public:
         StandardResponse response,
         std::shared_ptr<qai_forge::IGenerativeOrchestrator> impl,
         std::shared_ptr<scheduler::ConversationMemoryCoordinator> coordinator)
-        : ::PostTurnWork(input.session_id),
+        : ::PostTurnWork(input.info.session_id),
           input_(std::move(input)),
           response_(std::move(response)),
           impl_(std::move(impl)),
           coordinator_(std::move(coordinator)) {}
 
     void run(BackendAdapter& backend) noexcept override {
-        qai_forge::GenerationJobInfo info;
-        info.session_id = input_.session_id;
-        info.model_id = response_.model;
-        info.response_id = response_.id;
-        info.streaming = false;
-
         if (!input_.prepared_state) {
             LOG_WARN("[OrchestratorAdapter] Post-turn task has no prepared state: session="
-                     << input_.session_id);
-            coordinator_->publish(input_.memory_turn, scheduler::MemoryOutcome::Failed);
+                     << input_.info.session_id);
+            publish(scheduler::MemoryOutcome::Failed, std::nullopt);
             return;
         }
 
         std::optional<qai_forge::ConversationMemorySnapshot> updated;
         try {
             updated = impl_->postTurn(
-                info, *input_.prepared_state, response_, backend.publicBackend());
+                input_.info, *input_.prepared_state, response_, backend.publicBackend());
         } catch (const std::exception& e) {
             LOG_WARN("[OrchestratorAdapter] postTurn() threw: session="
-                     << input_.session_id << " message=\"" << e.what() << "\"");
-            coordinator_->publish(input_.memory_turn, scheduler::MemoryOutcome::Failed);
+                     << input_.info.session_id << " message=\"" << e.what() << "\"");
+            publish(scheduler::MemoryOutcome::Failed, std::nullopt);
             return;
         } catch (...) {
             LOG_WARN("[OrchestratorAdapter] postTurn() threw: session="
-                     << input_.session_id << " message=<unknown>");
-            coordinator_->publish(input_.memory_turn, scheduler::MemoryOutcome::Failed);
+                     << input_.info.session_id << " message=<unknown>");
+            publish(scheduler::MemoryOutcome::Failed, std::nullopt);
             return;
         }
 
         if (!updated.has_value()) {
-            coordinator_->publish(input_.memory_turn, scheduler::MemoryOutcome::Unchanged);
+            publish(scheduler::MemoryOutcome::Unchanged, std::nullopt);
             return;
         }
 
@@ -123,8 +122,7 @@ public:
             memoryChanged(input_.before_memory, after)
                 ? scheduler::MemoryOutcome::Updated
                 : scheduler::MemoryOutcome::Unchanged;
-        coordinator_->publish(
-            input_.memory_turn,
+        publish(
             outcome,
             outcome == scheduler::MemoryOutcome::Updated
                 ? std::optional<scheduler::GenieMemoryState>(std::move(after))
@@ -134,9 +132,16 @@ public:
     void cancel() noexcept override {
         coordinator_->abortTurn(
             input_.memory_turn, scheduler::MemoryTurnState::Cancelled);
+        input_.prepared_state.reset();
     }
 
 private:
+    void publish(
+        scheduler::MemoryOutcome outcome,
+        std::optional<scheduler::GenieMemoryState> memory) noexcept {
+        coordinator_->publish(input_.memory_turn, outcome, std::move(memory));
+    }
+
     PostTurnInput input_;
     StandardResponse response_;
     std::shared_ptr<qai_forge::IGenerativeOrchestrator> impl_;
@@ -160,6 +165,15 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
     const std::string session_id = context.execution_session_id.empty()
         ? context.job_id
         : context.execution_session_id;
+
+    if (qai_forge::media::MediaUtils::containsInputAudio(
+            context.request.messages) &&
+        !ModelConfigManager::getInstance().supportsAudio(context.request.model)) {
+        throw GenAIException(
+            GenAIErrorCode::UNSUPPORTED_MODALITY,
+            "Model '" + context.request.model + "' does not support audio input.",
+            400);
+    }
 
     // Begin the conversation-memory turn (if the caller opted into
     // QaiForge-owned conversation memory for this request) here, rather
@@ -319,7 +333,7 @@ std::unique_ptr<PostTurnWork> OrchestratorAdapter::createPostTurnTask(
     }
 
     PostTurnInput input;
-    input.session_id = job.session_id;
+    input.info = toJobInfo(job, false);
     input.memory_turn = job.memory_turn.value();
     input.before_memory = job.initial_memory_state;
     input.prepared_state = std::move(job.prepared_state);

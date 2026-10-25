@@ -60,6 +60,24 @@ GgufMetadataReader::GgufMetadata GgufMetadataReader::readMetadata(const std::str
     return result;
 }
 
+std::optional<bool> GgufMetadataReader::readBoolValue(
+    const std::string& ggufPath,
+    const char* key) {
+    struct gguf_init_params params;
+    params.no_alloc = true;
+    params.ctx = nullptr;
+
+    struct gguf_context* ctx = gguf_init_from_file(ggufPath.c_str(), params);
+    if (!ctx) {
+        LOG_WARN("[GgufMetadataReader] Failed to open GGUF file: " << ggufPath);
+        return std::nullopt;
+    }
+
+    std::optional<bool> value = extractBool(ctx, key);
+    gguf_free(ctx);
+    return value;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // extractString — Get string value from GGUF context by key
 // ─────────────────────────────────────────────────────────────────────────────
@@ -119,6 +137,22 @@ uint32_t GgufMetadataReader::extractUint32(struct gguf_context* ctx, const char*
     }
 
     return gguf_get_val_u32(ctx, key_id);
+}
+
+std::optional<bool> GgufMetadataReader::extractBool(struct gguf_context* ctx, const char* key) {
+    int key_id = gguf_find_key(ctx, key);
+    if (key_id == -1) {
+        return std::nullopt;
+    }
+
+    enum gguf_type type = gguf_get_kv_type(ctx, key_id);
+    if (type != GGUF_TYPE_BOOL) {
+        LOG_DEBUG("[GgufMetadataReader] Key '" << key << "' is not bool (type="
+                  << static_cast<int>(type) << ")");
+        return std::nullopt;
+    }
+
+    return gguf_get_val_bool(ctx, key_id);
 }
 
 #endif // QAI_FORGE_BUILD_LLAMACPP

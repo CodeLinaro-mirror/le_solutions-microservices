@@ -5,6 +5,7 @@
 
 #include "qai_forge/worker/InferenceProtocol.h"
 #include "qai_forge/InternalDTOs.h"
+#include "qai_forge/utils/MediaUtils.h"
 #include "qai_forge/utils/ThreadPool.h"
 #include <string>
 #include <functional>
@@ -172,7 +173,25 @@ public:
                                   TokenCallback on_token,
                                   DoneCallback on_done,
                                   ErrorCallback on_error,
-                                  const std::vector<std::vector<uint8_t>>& images = {});
+                                  const std::vector<std::vector<uint8_t>>& images = {},
+                                  bool enable_thinking = true);
+
+    void executeStructuredRequest(const std::string& event_id,
+                                  const std::string& session_id,
+                                  const json& messages,
+                                  const json& tools,
+                                  bool streaming,
+                                  int max_tokens,
+                                  float temperature,
+                                  float top_p,
+                                  int top_k,
+                                  float presence_penalty,
+                                  float frequency_penalty,
+                                  TokenCallback on_token,
+                                  DoneCallback on_done,
+                                  ErrorCallback on_error,
+                                  const std::vector<qai_forge::media::MediaItem>& media,
+                                  bool enable_thinking = true);
 
     /**
      * Send a RESET command and wait for the matching READY response.
@@ -529,5 +548,7 @@ protected:
      * on_error rather than letting it propagate.
      */
     json writeImagesToShm(const std::vector<std::vector<uint8_t>>& images);
+
+    json writeMediaToShm(const std::vector<qai_forge::media::MediaItem>& media);
 
 };

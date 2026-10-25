@@ -37,6 +37,11 @@ struct IPCDoneEvent {
     std::string event_id;
     std::string session_id;  // Continuous-batching slot key; empty in single-slot mode
     std::string finish_reason;  // "stop", "length", "error"
+    int prompt_positions = 0;
+    int text_positions = 0;
+    int image_positions = 0;
+    int audio_positions = 0;
+    int completion_tokens = 0;
 };
 
 struct IPCErrorEvent {
@@ -44,4 +49,6 @@ struct IPCErrorEvent {
     std::string session_id;  // Continuous-batching slot key; empty in single-slot mode
     std::string command_id;
     std::string message;
+    std::string code;
+    int http_status = 500;
 };

@@ -27,6 +27,13 @@ public:
                           const json& chat_template = json::object(),
                           int extra_images = 0) const override;
 
+    MultimodalRuntimeOrder multimodalRuntimeOrder(
+        const std::string& backend) const override {
+        return backend == "llamacpp"
+            ? MultimodalRuntimeOrder::ImageTextAudioWithinUserMessage
+            : MultimodalRuntimeOrder::PreserveSourceOrder;
+    }
+
     std::string formatToolInstructions(const json& tools) const override {
         (void)tools;
         return "";

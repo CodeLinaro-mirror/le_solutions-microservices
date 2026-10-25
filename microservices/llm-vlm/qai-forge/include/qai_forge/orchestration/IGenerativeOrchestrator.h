@@ -7,6 +7,7 @@
 #include "qai_forge/backend/IGenerativeBackend.h"
 
 #include <functional>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -43,6 +44,24 @@
 
 namespace qai_forge {
 
+struct AudioMemoryEntry {
+    std::string transcript;
+    std::string language;
+    std::uint64_t duration_ms = 0;
+    std::string transcriber_model;
+    std::string prompt_version;
+    std::string source_turn_id;
+
+    bool operator==(const AudioMemoryEntry& other) const {
+        return transcript == other.transcript &&
+               language == other.language &&
+               duration_ms == other.duration_ms &&
+               transcriber_model == other.transcriber_model &&
+               prompt_version == other.prompt_version &&
+               source_turn_id == other.source_turn_id;
+    }
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ConversationMemorySnapshot — public, renamed replacement for the internal
 // GenieMemoryState DTO. Fields are 100% model-agnostic (rolling summary,
@@ -61,6 +80,7 @@ struct ConversationMemorySnapshot {
     std::unordered_map<std::string, std::string> facts;
     std::size_t canonical_boundary = 0;
     std::string transcript_digest;
+    std::unordered_map<std::string, AudioMemoryEntry> audio_memories;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -50,6 +50,7 @@ option(QAI_FORGE_BUILD_ADAPTER_GEMMA "Build Gemma model-adapter plugin" ON)
 
 # ── Required dependencies ─────────────────────────────────────────────────────
 find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 include(FetchContent)
 
@@ -368,7 +369,9 @@ set(QAI_FORGE_SOURCES
     src/reasoning/ReasoningBudgetCalculator.cpp
 
     # Utils (Layer 2)
+    src/utils/AudioUtils.cpp
     src/utils/ImageUtils.cpp
+    src/utils/MediaUtils.cpp
     src/utils/PrivilegeDrop.cpp
     src/utils/UseLock.cpp
 
@@ -483,6 +486,8 @@ target_include_directories(qai_forge
         ${stb_SOURCE_DIR}
 )
 
+target_link_libraries(qai_forge PRIVATE OpenSSL::Crypto)
+
 # ── Add QNN include path if enabled (QnnTopologyProbe.cpp needs QnnInterface.h) ─
 if(QAI_FORGE_BUILD_QNN)
     target_include_directories(qai_forge PRIVATE ${QNN_INCLUDE_PATH})
@@ -511,7 +516,7 @@ if(QAI_FORGE_BUILD_LLAMACPP)
     # itself also contains llama.cpp's vendored nlohmann/json.hpp, which
     # would shadow the project's pinned nlohmann version for this target.
     target_include_directories(qai_forge PRIVATE
-            ${LLAMACPP_INCLUDE_PATH}/ggml/include
+        ${LLAMACPP_INCLUDE_PATH}/ggml/include
     )
     message(STATUS "[qai-forge] Added llama.cpp ggml include path: ${LLAMACPP_INCLUDE_PATH}/ggml/include")
 
@@ -1309,7 +1314,10 @@ if(QAI_FORGE_BUILD_LLAMACPP AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
     add_executable(llamacpp-inference-worker
         src/worker/llamacpp/main.cpp
     )
-    target_include_directories(llamacpp-inference-worker PRIVATE
+    # llama.cpp's common-chat library is built with its bundled nlohmann/json
+    # (v3.12.0). Keep that header ABI isolated from qai-forge's v3.11.3 target;
+    # mixing the two changes the common_chat_* symbol names and breaks linking.
+    target_include_directories(llamacpp-inference-worker BEFORE PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${LLAMACPP_INCLUDE_PATH}
         ${LLAMACPP_INCLUDE_PATH}/ggml/include
@@ -1347,7 +1355,6 @@ if(QAI_FORGE_BUILD_LLAMACPP AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
     endif()
 
     target_link_libraries(llamacpp-inference-worker PRIVATE
-        nlohmann_json::nlohmann_json
         Threads::Threads
     )
 

@@ -59,6 +59,9 @@ struct StandardResponse : BaseResponseChunk {
     int completion_tokens = 0;
     int total_tokens = 0;
     int reasoning_tokens = 0;  // Thinking tokens generated (for output_tokens_details)
+    int prompt_text_tokens = 0;
+    int prompt_image_tokens = 0;
+    int prompt_audio_tokens = 0;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -68,6 +71,10 @@ struct StandardResponse : BaseResponseChunk {
 enum class GenAIErrorCode {
     MODEL_NOT_FOUND,
     CONTEXT_LENGTH_EXCEEDED,
+    UNSUPPORTED_MODALITY,
+    MEDIA_TOO_LARGE,
+    INVALID_MEDIA,
+    AUDIO_DURATION_EXCEEDED,
     TOOL_RESPONSE_TIMEOUT,
     INFERENCE_FAILED,
     INSUFFICIENT_MEMORY,

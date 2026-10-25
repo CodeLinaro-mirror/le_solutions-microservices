@@ -11,7 +11,41 @@
 #include "qai_forge/QaiForge.h"
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <string>
+
+namespace {
+
+std::size_t parse_max_request_body_bytes() {
+    constexpr std::size_t kMiB = 1024 * 1024;
+    constexpr std::size_t kDefault = 32 * kMiB;
+    constexpr std::size_t kMin = 1 * kMiB;
+    constexpr std::size_t kMax = 256 * kMiB;
+
+    const char* env = std::getenv("GENAI_MAX_REQUEST_BODY_BYTES");
+    if (!env || env[0] == '\0') {
+        return kDefault;
+    }
+
+    std::string value(env);
+    std::size_t pos = 0;
+    unsigned long long parsed = 0;
+    try {
+        parsed = std::stoull(value, &pos, 10);
+    } catch (...) {
+        throw std::runtime_error(
+            "GENAI_MAX_REQUEST_BODY_BYTES must be a decimal byte count");
+    }
+    if (pos != value.size() || parsed < kMin || parsed > kMax ||
+        parsed > std::numeric_limits<std::size_t>::max()) {
+        throw std::runtime_error(
+            "GENAI_MAX_REQUEST_BODY_BYTES must be between 1048576 and 268435456");
+    }
+    return static_cast<std::size_t>(parsed);
+}
+
+} // namespace
 
 int main() {
     // Step 1: Drop privileges before any threads or sockets are opened.
@@ -23,6 +57,7 @@ int main() {
     // Step 2: Read port from environment variable (default 9002)
     const char* port_env = std::getenv("RESPONSES_PORT");
     int port = port_env ? std::stoi(port_env) : 9002;
+    const std::size_t max_request_body_bytes = parse_max_request_body_bytes();
 
     // Read max body size from env (bytes). Default 16 MB — large enough for
     // base64-encoded image inputs on the vision-model endpoints.
@@ -36,6 +71,7 @@ int main() {
     drogon::app()
         .setLogLevel(trantor::Logger::kInfo)
         .addListener("0.0.0.0", port)
+        .setClientMaxBodySize(max_request_body_bytes)
         .setThreadNum(4)
         .setMaxConnectionNum(1000)
         .setClientMaxBodySize(max_body_size)

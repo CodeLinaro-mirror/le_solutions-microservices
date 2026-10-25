@@ -12,8 +12,10 @@
 #include "qai_forge/backend/LlamaCppBackend.h"
 #include "qai_forge/execution/LlamaCppLaunchOptions.h"
 #include "qai_forge/managers/ModelConfigManager.h"
+#include "qai_forge/utils/MediaUtils.h"
 #include "qai_forge/utils/Logger.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -197,6 +199,8 @@ void LlamaCppBackend::unloadModel(bool force) {
     }
 
     current_model_id_.clear();
+    loaded_worker_supports_image_ = false;
+    loaded_worker_supports_audio_ = false;
 }
 
 // -----------------------------------------------------------------------------
@@ -206,10 +210,30 @@ void LlamaCppBackend::unloadModel(bool force) {
 void LlamaCppBackend::ensureWorkerRunning(const std::string& model_id,
                                           const std::string& config_file,
                                           const std::string& sampler_file) {
+    const bool model_switch = current_model_id_ != model_id;
+    if (model_switch) {
+        loaded_worker_supports_image_ = false;
+        loaded_worker_supports_audio_ = false;
+    }
     current_model_id_ = model_id;
     LOG_DEBUG("[LlamaCppBackend] ensureWorkerRunning: model=" << model_id
               << " config=" << config_file);
-    worker().ensureWorkerRunning(model_id, config_file, sampler_file);
+    try {
+        worker().ensureWorkerRunning(
+            model_id,
+            config_file,
+            sampler_file,
+            [this](const json& ready) {
+                loaded_worker_supports_image_ =
+                    ready.value("supports_image", false);
+                loaded_worker_supports_audio_ =
+                    ready.value("supports_audio", false);
+            });
+    } catch (...) {
+        loaded_worker_supports_image_ = false;
+        loaded_worker_supports_audio_ = false;
+        throw;
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -265,7 +289,23 @@ void LlamaCppBackend::generateStructured(
     std::function<void(const IPCTokenEvent&)> on_token,
     std::function<void(const IPCDoneEvent&)> on_done,
     std::function<void(const IPCErrorEvent&)> on_error,
-    const std::vector<std::vector<uint8_t>>& images) {
+    const std::vector<qai_forge::media::MediaItem>& media,
+    bool enable_thinking) {
+    const bool has_audio = std::any_of(
+        media.begin(), media.end(), [](const auto& item) {
+            return item.kind == qai_forge::media::MediaKind::Audio;
+        });
+    if (has_audio && !loaded_worker_supports_audio_) {
+        IPCErrorEvent error;
+        error.event_id = event_id;
+        error.session_id = session_id;
+        error.message = "Loaded llama.cpp worker does not support audio input.";
+        error.code = "unsupported_modality";
+        error.http_status = 400;
+        on_error(error);
+        return;
+    }
+
     worker().executeStructuredRequest(
         event_id,
         session_id,
@@ -281,7 +321,8 @@ void LlamaCppBackend::generateStructured(
         std::move(on_token),
         std::move(on_done),
         std::move(on_error),
-        images);
+        media,
+        enable_thinking);
 }
 
 // -----------------------------------------------------------------------------
@@ -313,6 +354,8 @@ void LlamaCppBackend::terminateWorker(bool force) {
         worker_->terminateWorker(force);
     }
     current_model_id_.clear();
+    loaded_worker_supports_image_ = false;
+    loaded_worker_supports_audio_ = false;
 }
 
 bool LlamaCppBackend::forceKillActiveWorker() {

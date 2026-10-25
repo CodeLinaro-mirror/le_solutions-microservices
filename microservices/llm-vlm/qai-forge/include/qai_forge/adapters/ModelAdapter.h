@@ -9,6 +9,11 @@
 
 using json = nlohmann::ordered_json;
 
+enum class MultimodalRuntimeOrder {
+    PreserveSourceOrder,
+    ImageTextAudioWithinUserMessage
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ModelAdapter — Abstract Interface
 //
@@ -52,6 +57,41 @@ public:
     virtual json preprocessVision(const json& messages,
                                   const json& chat_template = json::object(),
                                   int extra_images = 0) const = 0;
+
+    // ── Audio Preprocessing ────────────────────────────────────────────────────
+
+    /**
+     * Preprocess OpenAI-format input_audio content parts for a model family.
+     *
+     * This hook runs before the runtime's generic media parser decodes audio
+     * bytes. The default preserves the original messages, allowing validated
+     * WAV payloads to continue unchanged to the runtime (for example, the
+     * llama.cpp worker and libmtmd). An adapter can override it when a future
+     * model requires an audio-specific message representation.
+     *
+     * Generic base64/WAV validation, duration limits, media ownership, and
+     * byte transport remain runtime concerns, not adapter responsibilities.
+     *
+     * @param messages       Raw OpenAI-format messages array
+     * @param chat_template  Chat template config from ModelConfigManager
+     * @return               Transformed messages, or the original messages
+     */
+    virtual json preprocessAudio(const json& messages,
+                                 const json& chat_template = json::object()) const {
+        (void)chat_template;
+        return messages;
+    }
+
+    /**
+     * Select the internal multimodal layout used by a runtime backend.
+     * The public request remains unchanged; orchestration applies this policy
+     * only to its parsed runtime-message copy.
+     */
+    virtual MultimodalRuntimeOrder multimodalRuntimeOrder(
+        const std::string& backend) const {
+        (void)backend;
+        return MultimodalRuntimeOrder::PreserveSourceOrder;
+    }
 
     // ── Tool Calling ───────────────────────────────────────────────────────────
 

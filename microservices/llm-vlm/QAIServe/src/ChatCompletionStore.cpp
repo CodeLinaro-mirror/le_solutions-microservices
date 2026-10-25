@@ -102,8 +102,9 @@ ChatCompletionStore::SessionMatch ChatCompletionStore::findSessionLocked(
         }
     }
 
-    auto retry_it = retry_index_.find(ChatCompletionUtils::hashSpecificMessages(messages));
-    if (retry_it != retry_index_.end()) {
+    const std::string retry_hash = ChatCompletionUtils::hashSpecificMessages(messages);
+    auto retry_it = retry_index_.find(retry_hash);
+    if (!retry_hash.empty() && retry_it != retry_index_.end()) {
         auto session_it = sessions_.find(retry_it->second);
         if (session_it != sessions_.end()
             && !session_it->second.last_request_signature.empty()

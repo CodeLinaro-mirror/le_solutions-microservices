@@ -4,6 +4,7 @@
 #pragma once
 
 #include "qai_forge/QaiForge.h"
+#include "qai_forge/orchestration/IGenerativeOrchestrator.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -42,6 +43,7 @@ struct GenieMemoryState {
     std::unordered_map<std::string, std::string> facts;
     std::size_t canonical_boundary = 0;
     std::string transcript_digest;
+    std::unordered_map<std::string, qai_forge::AudioMemoryEntry> audio_memories;
 };
 
 // Private scheduler capability. Publication performs lookup only and verifies

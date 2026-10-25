@@ -534,6 +534,51 @@ json InferenceWorkerManager::writeImagesToShm(const std::vector<std::vector<uint
     return refs;
 }
 
+json InferenceWorkerManager::writeMediaToShm(
+    const std::vector<qai_forge::media::MediaItem>& media) {
+    if (!media.empty() && !image_shm_ptr_) {
+        throw std::runtime_error("Media shared-memory region is not available");
+    }
+
+    size_t total = 0;
+    for (const auto& item : media) {
+        total += item.bytes.size();
+    }
+    if (total > image_shm_bytes_) {
+        throw std::runtime_error(
+            "Media exceeds shared-memory capacity (" +
+            std::to_string(image_shm_bytes_) + " bytes)");
+    }
+
+    json refs = json::array();
+    size_t offset = 0;
+    auto* base = static_cast<uint8_t*>(image_shm_ptr_);
+    for (std::size_t index = 0; index < media.size(); ++index) {
+        const auto& item = media[index];
+        if (!item.bytes.empty()) {
+            std::memcpy(base + offset, item.bytes.data(), item.bytes.size());
+        }
+        json ref = {
+            {"index", index},
+            {"kind", qai_forge::media::MediaUtils::kindToWire(item.kind)},
+            {"offset", offset},
+            {"len", item.bytes.size()},
+            {"mime_type", item.mime_type.empty()
+                ? qai_forge::media::MediaUtils::defaultMimeType(item.kind)
+                : item.mime_type}
+        };
+        ref["message_index"] = item.message_index.has_value()
+            ? json(*item.message_index)
+            : json(nullptr);
+        ref["content_index"] = item.content_index.has_value()
+            ? json(*item.content_index)
+            : json(nullptr);
+        refs.push_back(std::move(ref));
+        offset += item.bytes.size();
+    }
+    return refs;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Reader thread — the sole reader of sock_fd_ once started. Demuxes every
 // incoming message to whichever caller thread is waiting on its event_id
@@ -808,7 +853,8 @@ void InferenceWorkerManager::executeStructuredRequest(
     TokenCallback on_token,
     DoneCallback on_done,
     ErrorCallback on_error,
-    const std::vector<std::vector<uint8_t>>& images) {
+    const std::vector<std::vector<uint8_t>>& images,
+    bool enable_thinking) {
     waitForPendingReset(session_id);
 
     std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -819,7 +865,11 @@ void InferenceWorkerManager::executeStructuredRequest(
         try {
             image_refs = writeImagesToShm(images);
         } catch (const std::exception& e) {
-            on_error({event_id, "", e.what()});
+            IPCErrorEvent error;
+            error.event_id = event_id;
+            error.session_id = session_id;
+            error.message = e.what();
+            on_error(error);
             return;
         }
     }
@@ -835,9 +885,67 @@ void InferenceWorkerManager::executeStructuredRequest(
         top_k,
         presence_penalty,
         frequency_penalty,
-        session_id);
+        session_id,
+        enable_thinking);
     if (!images.empty()) {
         execute_cmd["image_refs"] = image_refs;
+    }
+    sendExecuteAndStream(execute_cmd, event_id, on_token, on_done, on_error);
+}
+
+void InferenceWorkerManager::executeStructuredRequest(
+    const std::string& event_id,
+    const std::string& session_id,
+    const json& messages,
+    const json& tools,
+    bool streaming,
+    int max_tokens,
+    float temperature,
+    float top_p,
+    int top_k,
+    float presence_penalty,
+    float frequency_penalty,
+    TokenCallback on_token,
+    DoneCallback on_done,
+    ErrorCallback on_error,
+    const std::vector<qai_forge::media::MediaItem>& media,
+    bool enable_thinking) {
+    waitForPendingReset(session_id);
+
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    ActiveRequestGuard active_guard{active_request_count_};
+
+    json media_refs;
+    if (!media.empty()) {
+        try {
+            media_refs = writeMediaToShm(media);
+        } catch (const std::exception& e) {
+            IPCErrorEvent error;
+            error.event_id = event_id;
+            error.session_id = session_id;
+            error.message = e.what();
+            error.code = "media_too_large";
+            error.http_status = 400;
+            on_error(error);
+            return;
+        }
+    }
+
+    json execute_cmd = InferenceProtocol::createStructuredExecuteCommand(
+        event_id,
+        messages,
+        tools,
+        streaming,
+        max_tokens,
+        temperature,
+        top_p,
+        top_k,
+        presence_penalty,
+        frequency_penalty,
+        session_id,
+        enable_thinking);
+    if (!media_refs.empty()) {
+        execute_cmd["media_refs"] = media_refs;
     }
     sendExecuteAndStream(execute_cmd, event_id, on_token, on_done, on_error);
 }

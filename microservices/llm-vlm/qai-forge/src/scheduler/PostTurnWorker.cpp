@@ -37,16 +37,32 @@ void PostTurnWorker::start() {
 }
 
 bool PostTurnWorker::enqueue(std::unique_ptr<PostTurnWork> work) {
+    if (!work) {
+        return false;
+    }
+    bool accepted = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_ || stop_requested_ ||
             queue_.size() >= max_queue_depth_) {
-            return false;
+            accepted = false;
+        } else {
+            try {
+                queue_.push_back(std::move(work));
+                accepted = true;
+            } catch (...) {
+                accepted = false;
+            }
         }
-        queue_.push_back(std::move(work));
     }
-    cv_.notify_one();
-    return true;
+    if (accepted) {
+        cv_.notify_one();
+        return true;
+    }
+    if (work) {
+        work->cancel();
+    }
+    return false;
 }
 
 void PostTurnWorker::setMaxQueueDepth(size_t max_queue_depth) {

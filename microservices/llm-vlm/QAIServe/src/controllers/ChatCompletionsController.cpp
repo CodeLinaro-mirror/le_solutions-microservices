@@ -4,6 +4,7 @@
 #include "controllers/ChatCompletionsController.h"
 #include "ChatCompletionStore.h"
 #include "ChatCompletionUtils.h"
+#include "ResponsesUtils.h"
 #include <qai_forge/QaiForge.h>
 #include <qai_forge/InternalDTOs.h>
 #include <qai_forge/managers/ModelConfigManager.h>
@@ -56,6 +57,29 @@ GenerateOptions makeChatGenerateOptions(const BeginChatTurnResult& turn,
     return options;
 }
 
+std::string genAIErrorCodeToWire(GenAIErrorCode code) {
+    switch (code) {
+        case GenAIErrorCode::UNSUPPORTED_MODALITY: return "unsupported_modality";
+        case GenAIErrorCode::MEDIA_TOO_LARGE: return "media_too_large";
+        case GenAIErrorCode::INVALID_MEDIA: return "invalid_media";
+        case GenAIErrorCode::AUDIO_DURATION_EXCEEDED: return "audio_duration_exceeded";
+        case GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED: return "context_length_exceeded";
+        default: return "";
+    }
+}
+
+json buildUsage(int prompt_tokens, int completion_tokens, int total_tokens,
+                int audio_tokens) {
+    json usage = {{"prompt_tokens", prompt_tokens},
+                  {"completion_tokens", completion_tokens},
+                  {"total_tokens", total_tokens}};
+    if (audio_tokens > 0) {
+        usage["prompt_tokens_details"] = {
+            {"audio_tokens", audio_tokens}, {"cached_tokens", 0}};
+    }
+    return usage;
+}
+
 HttpResponsePtr buildReplayResponse(const BeginChatTurnResult& turn,
                                     const json& replay_result) {
     json assistant_message = {
@@ -78,11 +102,10 @@ HttpResponsePtr buildReplayResponse(const BeginChatTurnResult& turn,
             {"message", assistant_message},
             {"finish_reason", replay_result.value("finish_reason", "stop")}
         }})},
-        {"usage", {
-            {"prompt_tokens", replay_result.value("prompt_tokens", 0)},
-            {"completion_tokens", replay_result.value("completion_tokens", 0)},
-            {"total_tokens", replay_result.value("total_tokens", 0)}
-        }}
+        {"usage", buildUsage(replay_result.value("prompt_tokens", 0),
+                             replay_result.value("completion_tokens", 0),
+                             replay_result.value("total_tokens", 0),
+                             replay_result.value("audio_tokens", 0))}
     };
     auto response = HttpResponse::newHttpResponse();
     response->setBody(response_json.dump());
@@ -186,13 +209,14 @@ ChatCompletionsController::~ChatCompletionsController() {
 HttpResponsePtr ChatCompletionsController::formatErrorResponse(
     const std::string& message,
     const std::string& type,
-    HttpStatusCode status
+    HttpStatusCode status,
+    const std::string& code
 ) {
     json error_body = {
         {"error", {
             {"message", message},
             {"type", type},
-            {"code", nullptr}
+            {"code", code.empty() ? json(nullptr) : json(code)}
         }}
     };
 
@@ -229,10 +253,10 @@ void ChatCompletionsController::createChatCompletion(
         std::string body_str(req->body().data(), req->body().length());
         json body = json::parse(body_str);
 
-        // Validate required fields
-        if (!body.contains("model") || !body.contains("messages")) {
+        const auto validation = ChatCompletionUtils::validateChatCompletionRequest(body);
+        if (!validation.ok) {
             callback(formatErrorResponse(
-                "Missing required fields: model and messages",
+                validation.error_message,
                 "invalid_request_error",
                 k400BadRequest
             ));
@@ -240,14 +264,6 @@ void ChatCompletionsController::createChatCompletion(
         }
 
         const json& messages = body["messages"];
-        if (!messages.is_array() || messages.empty()) {
-            callback(formatErrorResponse(
-                "messages must be a non-empty array",
-                "invalid_request_error",
-                k400BadRequest
-            ));
-            return;
-        }
 
         std::string model = body["model"].get<std::string>();
         bool stream = body.value("stream", false);
@@ -260,6 +276,14 @@ void ChatCompletionsController::createChatCompletion(
                 "invalid_request_error",
                 k404NotFound
             ));
+            return;
+        }
+
+        if (ResponsesUtils::contains_input_audio(messages) &&
+            !config_mgr.supportsAudio(model)) {
+            callback(formatErrorResponse(
+                "Model '" + model + "' does not support audio input.",
+                "invalid_request_error", k400BadRequest, "unsupported_modality"));
             return;
         }
 
@@ -464,6 +488,9 @@ void ChatCompletionsController::handleStreamingRequest(
                     {"completion_tokens", final_response.completion_tokens},
                     {"total_tokens", final_response.total_tokens}
                 };
+                if (final_response.prompt_audio_tokens > 0) {
+                    replay_result["audio_tokens"] = final_response.prompt_audio_tokens;
+                }
                 if (*has_tool_calls && final_response.tool_calls.has_value()) {
                     replay_result["tool_calls"] = *final_response.tool_calls;
                 }
@@ -528,10 +555,13 @@ void ChatCompletionsController::handleStreamingRequest(
                 LOG_ERROR << "Streaming error for session " << turn.completion_id
                           << ": " << error.message;
 
+                const std::string code = genAIErrorCodeToWire(error.code);
                 json error_chunk = {
                     {"error", {
                         {"message", error.message},
-                        {"type", "server_error"}
+                        {"type", error.http_status >= 500
+                            ? "server_error" : "invalid_request_error"},
+                        {"code", code.empty() ? json(nullptr) : json(code)}
                     }}
                 };
 
@@ -624,6 +654,9 @@ void ChatCompletionsController::handleNonStreamingRequest(
             {"completion_tokens", response.completion_tokens},
             {"total_tokens", response.total_tokens}
         };
+        if (response.prompt_audio_tokens > 0) {
+            replay_result["audio_tokens"] = response.prompt_audio_tokens;
+        }
         if (has_tool_calls) {
             replay_result["tool_calls"] = *response.tool_calls;
         }
@@ -639,11 +672,10 @@ void ChatCompletionsController::handleNonStreamingRequest(
         }
 
         // Build usage object separately to avoid nested initializer issues
-        json usage_obj = {
-            {"prompt_tokens", response.prompt_tokens},
-            {"completion_tokens", response.completion_tokens},
-            {"total_tokens", response.total_tokens}
-        };
+        json usage_obj = buildUsage(response.prompt_tokens,
+                                   response.completion_tokens,
+                                   response.total_tokens,
+                                   response.prompt_audio_tokens);
 
         // Format OpenAI-compatible response
         json response_json = {
@@ -677,8 +709,9 @@ void ChatCompletionsController::handleNonStreamingRequest(
 
         callback(formatErrorResponse(
             e.message,
-            "server_error",
-            static_cast<HttpStatusCode>(e.http_status)
+            e.http_status >= 500 ? "server_error" : "invalid_request_error",
+            static_cast<HttpStatusCode>(e.http_status),
+            genAIErrorCodeToWire(e.code)
         ));
 
     } catch (const std::exception& e) {

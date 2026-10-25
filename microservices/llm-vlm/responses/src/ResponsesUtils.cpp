@@ -268,6 +268,28 @@ json input_to_messages(const json& input, const std::string& system_prompt) {
     return messages;
 }
 
+bool contains_input_audio(const json& value) {
+    if (value.is_object()) {
+        if (value.value("type", "") == "input_audio") {
+            return true;
+        }
+        for (const auto& item : value.items()) {
+            if (contains_input_audio(item.value())) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (value.is_array()) {
+        for (const auto& item : value) {
+            if (contains_input_audio(item)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // build_text_runtime_messages
 // ─────────────────────────────────────────────────────────────────────────────

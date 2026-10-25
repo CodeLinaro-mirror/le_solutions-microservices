@@ -45,6 +45,10 @@ struct ModelConfig {
     int context_size = 4096;                // Max context window in tokens (after capping)
     int memory_requirement_mb = 4096;       // Estimated memory footprint in MB
     bool supports_vision = false;           // True for VLM models
+    bool supports_audio = false;            // True for models that accept audio input
+    int max_audio_duration_ms = 30000;       // Per-clip model limit
+    float audio_positions_per_second = 25.0f; // Gemma 4 E4B planning profile
+    int image_positions_per_item = 256;      // Preliminary planning profile
     bool supports_streaming = true;
     bool supports_thinking = false;         // True for reasoning models (e.g. DeepSeek-R1, Qwen3)
     std::string thinking_start_tag = "<think>";
@@ -166,6 +170,7 @@ public:
     int getContextSize(const std::string& model_id) const;
     int getMemoryRequirementMb(const std::string& model_id) const;
     bool supportsVision(const std::string& model_id) const;
+    bool supportsAudio(const std::string& model_id) const;
     bool supportsThinking(const std::string& model_id) const;
     std::string getConfigFilePath(const std::string& model_id) const;
     std::optional<json> getVisionPreprocessing(const std::string& model_id) const;

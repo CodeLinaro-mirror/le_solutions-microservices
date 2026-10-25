@@ -7,6 +7,7 @@
 
 #include <string>
 #include <cstdint>
+#include <optional>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GgufMetadataReader — Zero-copy GGUF file header parser
@@ -60,6 +61,14 @@ public:
      */
     static GgufMetadata readMetadata(const std::string& ggufPath);
 
+    /**
+     * Read one Boolean metadata key from a GGUF file.
+     * Returns nullopt when the file cannot be opened, the key is missing, or
+     * the key is present with a non-Boolean type.
+     */
+    static std::optional<bool> readBoolValue(const std::string& ggufPath,
+                                             const char* key);
+
 private:
     // Pure static utility class — no instances
     GgufMetadataReader() = delete;
@@ -84,6 +93,8 @@ private:
      * Returns defaultValue if key not found or wrong type.
      */
     static uint32_t extractUint32(struct gguf_context* ctx, const char* key, uint32_t defaultValue);
+
+    static std::optional<bool> extractBool(struct gguf_context* ctx, const char* key);
 };
 
 #endif // QAI_FORGE_BUILD_LLAMACPP

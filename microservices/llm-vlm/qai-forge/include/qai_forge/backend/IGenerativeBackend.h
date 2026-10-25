@@ -185,7 +185,10 @@ public:
         (void)top_p; (void)top_k; (void)presence_penalty; (void)frequency_penalty;
         (void)use_reasoning; (void)on_token; (void)on_done; (void)kv_invalidated;
         (void)prompt;
-        on_error({event_id, "", name() + " does not support session-based KV reuse"});
+        IPCErrorEvent error;
+        error.event_id = event_id;
+        error.message = name() + " does not support session-based KV reuse";
+        on_error(error);
     }
 
     /**

@@ -4,36 +4,244 @@
 #ifdef QAI_FORGE_BUILD_LLAMACPP
 
 #include "qai_forge/orchestration/LlamaCppOrchestrator.h"
+#include "qai_forge/adapters/ModelAdapterFactory.h"
 #include "qai_forge/backend/LlamaCppBackend.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/ImageUtils.h"
 #include "qai_forge/utils/Logger.h"
+#include "qai_forge/utils/MediaUtils.h"
 #include "qai_forge/utils/TokenEstimation.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <iomanip>
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
+#include <utility>
 
 namespace {
+constexpr int kDefaultGenerationMaxTokens = 512;
+
 std::string generateEventId() {
     static std::mt19937_64 rng(std::random_device{}());
     std::ostringstream oss;
     oss << "evt-" << std::hex << rng();
     return oss.str();
 }
+
+std::string trimCopy(std::string value) {
+    const auto first = std::find_if_not(
+        value.begin(), value.end(), [](unsigned char c) {
+            return std::isspace(c) != 0;
+        });
+    const auto last = std::find_if_not(
+        value.rbegin(), value.rend(), [](unsigned char c) {
+            return std::isspace(c) != 0;
+        }).base();
+    if (first >= last) {
+        return "";
+    }
+    return std::string(first, last);
+}
+
+std::uint64_t effectiveMaxAudioDurationMs(const ModelConfig& config) {
+    int product_seconds = 30;
+    if (const char* value = std::getenv("GENAI_MAX_AUDIO_SECONDS")) {
+        try {
+            product_seconds = std::clamp(std::stoi(value), 1, 30);
+        } catch (...) {
+            product_seconds = 30;
+        }
+    }
+    return static_cast<std::uint64_t>(std::min(
+        product_seconds * 1000,
+        config.max_audio_duration_ms > 0
+            ? config.max_audio_duration_ms
+            : 30000));
+}
+
+std::string detectRawImageMimeType(const std::vector<uint8_t>& bytes) {
+    const std::string detected = ImageUtils::detectImageFormat(bytes);
+    return detected.empty() ? "application/octet-stream" : detected;
+}
+
+void addRawImagePlaceholders(json& messages,
+                             const std::vector<std::vector<uint8_t>>& raw_images,
+                             std::vector<qai_forge::media::MediaItem>& media) {
+    if (raw_images.empty() || !messages.is_array() || messages.empty()) {
+        return;
+    }
+
+    json prefix = json::array();
+    for (const auto& raw_image : raw_images) {
+        qai_forge::media::MediaItem item;
+        item.kind = qai_forge::media::MediaKind::Image;
+        item.mime_type = detectRawImageMimeType(raw_image);
+        item.bytes = raw_image;
+        const std::size_t index = media.size();
+        media.push_back(std::move(item));
+        prefix.push_back(qai_forge::media::MediaUtils::mediaRefPart(index));
+    }
+
+    json& last = messages.back();
+    if (!last.is_object()) {
+        return;
+    }
+
+    json combined = json::array();
+    for (auto& part : prefix) {
+        combined.push_back(std::move(part));
+    }
+
+    json& content = last["content"];
+    if (content.is_string()) {
+        const std::string text = content.get<std::string>();
+        if (!text.empty()) {
+            combined.push_back({{"type", "text"}, {"text", text}});
+        }
+    } else if (content.is_array()) {
+        for (auto& part : content) {
+            combined.push_back(std::move(part));
+        }
+    } else if (!content.is_null()) {
+        combined.push_back(std::move(content));
+    }
+
+    content = std::move(combined);
+}
+
+struct MultimodalInputEstimate {
+    int text_positions = 0;
+    int image_positions = 0;
+    int audio_positions = 0;
+
+    int total() const {
+        return text_positions + image_positions + audio_positions;
+    }
+};
+
+MultimodalInputEstimate estimateMultimodalInput(
+    const json& messages,
+    const json& tools,
+    const std::vector<qai_forge::media::MediaItem>& media,
+    float audio_positions_per_second,
+    int image_positions_per_item) {
+    MultimodalInputEstimate result;
+    result.text_positions = qai_forge::utils::estimateTokensApprox(messages, tools);
+
+    if (!messages.is_array()) {
+        return result;
+    }
+    for (const auto& message : messages) {
+        if (!message.is_object() || !message.contains("content") ||
+            !message["content"].is_array()) {
+            continue;
+        }
+        for (const auto& part : message["content"]) {
+            const auto index = qai_forge::media::MediaUtils::mediaRefIndex(part);
+            if (!index.has_value() || index.value() >= media.size()) {
+                continue;
+            }
+            const auto& item = media[index.value()];
+            if (item.kind == qai_forge::media::MediaKind::Image) {
+                result.image_positions += std::max(0, image_positions_per_item);
+            } else {
+                result.audio_positions += static_cast<int>(std::ceil(
+                    (static_cast<double>(item.duration_ms) / 1000.0) *
+                    std::max(0.0f, audio_positions_per_second)));
+            }
+        }
+    }
+    return result;
+}
+
+std::pair<std::size_t, std::size_t> oldestCompleteTurn(const json& messages) {
+    if (!messages.is_array() || messages.size() <= 1) {
+        return {0, 0};
+    }
+    const bool has_system = messages.front().is_object() &&
+        messages.front().value("role", "") == "system";
+    const std::size_t start = has_system ? 1 : 0;
+    const std::size_t current = messages.size() - 1;
+    if (start >= current) {
+        return {0, 0};
+    }
+
+    std::size_t end = start + 1;
+    for (std::size_t index = start; index < current; ++index) {
+        end = index + 1;
+        if (!messages[index].is_object() ||
+            messages[index].value("role", "") != "assistant") {
+            continue;
+        }
+        const bool has_tool_calls = messages[index].contains("tool_calls") &&
+            messages[index]["tool_calls"].is_array() &&
+            !messages[index]["tool_calls"].empty();
+        if (!has_tool_calls) {
+            break;
+        }
+    }
+    return {start, std::min(end, current)};
+}
+
+int evictLlamaCppMultimodalHistory(
+    json& messages,
+    const json& tools,
+    const std::vector<qai_forge::media::MediaItem>& media,
+    int active_context,
+    int requested_output_positions,
+    float compaction_threshold,
+    float audio_positions_per_second,
+    int image_positions_per_item) {
+    if (active_context <= 0) {
+        return 0;
+    }
+
+    const int history_target = static_cast<int>(
+        active_context * std::max(0.0f, compaction_threshold));
+    const int output_protected_target = std::max(
+        0, active_context - std::max(0, requested_output_positions));
+    const int planning_input_budget = std::min(
+        history_target, output_protected_target);
+
+    int evicted_messages = 0;
+    MultimodalInputEstimate estimate = estimateMultimodalInput(
+        messages, tools, media, audio_positions_per_second, image_positions_per_item);
+    while (estimate.total() > planning_input_budget) {
+        const auto range = oldestCompleteTurn(messages);
+        if (range.first >= range.second) {
+            break;
+        }
+        evicted_messages += static_cast<int>(range.second - range.first);
+        messages.erase(
+            messages.begin() + static_cast<std::ptrdiff_t>(range.first),
+            messages.begin() + static_cast<std::ptrdiff_t>(range.second));
+        estimate = estimateMultimodalInput(
+            messages, tools, media,
+            audio_positions_per_second, image_positions_per_item);
+    }
+    return evicted_messages;
+}
+
 } // namespace
 
 // LlamaCppOrchestrator::PreparedState — concrete opaque prepared-state
-// subclass. Holds the merged messages/tools, vision buffers, and
-// generation parameters needed by execute().
+// subclass. Holds the merged messages/tools, ordered media, and generation
+// parameters needed by execute().
 struct LlamaCppOrchestrator::PreparedState : qai_forge::PreparedGenerationState {
     json messages = json::array();
     json tools = json::array();
-    std::vector<std::vector<uint8_t>> vision_buffers;
+    std::vector<qai_forge::media::MediaItem> media;
+    std::vector<std::size_t> new_audio_indices;
+    qai_forge::ConversationMemorySnapshot input_memory;
+    bool enable_thinking = true;
 
-    int max_tokens = 512;
+    int max_tokens = kDefaultGenerationMaxTokens;
     float temperature = 0.7f;
     float top_p = 0.9f;
     int top_k = 40;
@@ -45,38 +253,77 @@ struct LlamaCppOrchestrator::PreparedState : qai_forge::PreparedGenerationState 
 // front eviction, and stashes generation parameters into a PreparedState.
 std::unique_ptr<qai_forge::PreparedGenerationState> LlamaCppOrchestrator::prepare(
     const CreateChatCompletionRequest& request_in,
-    const qai_forge::ConversationMemorySnapshot& /*memory*/,
+    const qai_forge::ConversationMemorySnapshot& memory,
     const std::string& /*session_id*/) const {
     json merged_messages = request_in.messages;
     if (!merged_messages.is_array()) {
         merged_messages = json::array();
     }
+    const auto& adapter = ModelAdapterFactory::getAdapter(request_in.model);
+    merged_messages = adapter.preprocessAudio(
+        merged_messages,
+        ModelConfigManager::getInstance().getChatTemplate(request_in.model));
 
-    std::vector<std::vector<uint8_t>> inline_images =
-        extractImagesFromMessages(merged_messages);
+    std::unordered_map<std::string, std::string> audio_transcripts;
+    for (const auto& entry : memory.audio_memories) {
+        if (!entry.second.transcript.empty()) {
+            audio_transcripts.emplace(entry.first, entry.second.transcript);
+        }
+    }
+    const auto model_config =
+        ModelConfigManager::getInstance().getModelConfig(request_in.model);
+    const ModelConfig fallback_config;
+    const ModelConfig& config = model_config ? *model_config : fallback_config;
+    qai_forge::media::MediaParseResult media_result =
+        qai_forge::media::MediaUtils::parseMessages(
+            merged_messages, audio_transcripts,
+            effectiveMaxAudioDurationMs(config));
+    merged_messages = std::move(media_result.runtime_messages);
+    std::vector<qai_forge::media::MediaItem> media =
+        std::move(media_result.media);
+    addRawImagePlaceholders(merged_messages, request_in.raw_images, media);
+    qai_forge::media::MediaUtils::applyMultimodalRuntimeOrder(
+        merged_messages, media,
+        adapter.multimodalRuntimeOrder("llamacpp"));
 
     json tools = request_in.tools.value_or(json::array());
-    const int evicted = qai_forge::utils::applyFrontEviction(
+    const int max_tokens = request_in.max_completion_tokens.value_or(
+        kDefaultGenerationMaxTokens);
+    const int active_context =
+        ModelConfigManager::getInstance().getContextSize(request_in.model);
+    const int evicted_messages = evictLlamaCppMultimodalHistory(
         merged_messages,
         tools,
-        ModelConfigManager::getInstance().getContextSize(request_in.model),
-        kCompactionThreshold);
-    if (evicted > 0) {
-        LOG_INFO("[LlamaCppOrchestrator] Evicted " << evicted
+        media,
+        active_context,
+        max_tokens,
+        kCompactionThreshold,
+        config.audio_positions_per_second,
+        config.image_positions_per_item);
+    if (evicted_messages > 0) {
+        LOG_INFO("[LlamaCppOrchestrator] Evicted " << evicted_messages
                  << " messages while preparing model=" << request_in.model);
     }
+    qai_forge::media::MediaUtils::retainReferencedMedia(
+        merged_messages, media);
 
     auto prepared = std::make_unique<PreparedState>();
     prepared->messages = std::move(merged_messages);
     prepared->tools = std::move(tools);
-    prepared->vision_buffers = request_in.raw_images;
-    if (!inline_images.empty()) {
-        prepared->vision_buffers.insert(
-            prepared->vision_buffers.end(),
-            std::make_move_iterator(inline_images.begin()),
-            std::make_move_iterator(inline_images.end()));
+    prepared->media = std::move(media);
+    prepared->input_memory = memory;
+    // Chat Completions sets reasoning_effort="none". Callers that do not set
+    // it, including Responses, keep their existing template behavior.
+    prepared->enable_thinking = request_in.reasoning_effort.value_or("") != "none";
+    std::unordered_set<std::string> distinct_audio;
+    for (std::size_t index = 0; index < prepared->media.size(); ++index) {
+        const auto& item = prepared->media[index];
+        if (item.kind == qai_forge::media::MediaKind::Audio &&
+            distinct_audio.insert(item.fingerprint).second) {
+            prepared->new_audio_indices.push_back(index);
+        }
     }
-    prepared->max_tokens = request_in.max_completion_tokens.value_or(512);
+    prepared->max_tokens = max_tokens;
     prepared->temperature = request_in.temperature.value_or(0.7f);
     prepared->top_p = request_in.top_p.value_or(0.9f);
     prepared->top_k = request_in.top_k.value_or(40);
@@ -114,8 +361,14 @@ StandardResponse LlamaCppOrchestrator::execute(
     std::string accumulated_text;
     std::string finish_reason = "stop";
     int completion_tokens = 0;
+    int prompt_tokens = 0;
+    int prompt_text_tokens = 0;
+    int prompt_image_tokens = 0;
+    int prompt_audio_tokens = 0;
     bool inference_error = false;
     std::string error_message;
+    std::string error_code;
+    int error_http_status = 500;
 
     if (streaming && on_token) {
         StreamChunk role_chunk;
@@ -154,19 +407,37 @@ StandardResponse LlamaCppOrchestrator::execute(
         [&](const IPCDoneEvent& done) {
             finish_reason = done.finish_reason.empty()
                 ? "stop" : done.finish_reason;
+            prompt_tokens = done.prompt_positions;
+            prompt_text_tokens = done.text_positions;
+            prompt_image_tokens = done.image_positions;
+            prompt_audio_tokens = done.audio_positions;
+            completion_tokens = done.completion_tokens;
         },
         [&](const IPCErrorEvent& error) {
             inference_error = true;
             error_message = error.message;
+            error_code = error.code;
+            error_http_status = error.http_status > 0 ? error.http_status : 500;
         },
-        prepared->vision_buffers);
+        prepared->media,
+        prepared->enable_thinking);
 
     backend.resetKvAsync();
     if (inference_error) {
+        GenAIErrorCode code = GenAIErrorCode::INFERENCE_FAILED;
+        if (error_code == "unsupported_modality") {
+            code = GenAIErrorCode::UNSUPPORTED_MODALITY;
+        } else if (error_code == "media_too_large") {
+            code = GenAIErrorCode::MEDIA_TOO_LARGE;
+        } else if (error_code == "invalid_media") {
+            code = GenAIErrorCode::INVALID_MEDIA;
+        } else if (error_code == "context_length_exceeded") {
+            code = GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED;
+        }
         throw GenAIException(
-            GenAIErrorCode::INFERENCE_FAILED,
+            code,
             "llama.cpp inference failed: " + error_message,
-            500);
+            error_http_status);
     }
 
     StandardResponse response;
@@ -174,10 +445,15 @@ StandardResponse LlamaCppOrchestrator::execute(
     response.model = info.model_id;
     response.role = "assistant";
     response.finish_reason = finish_reason;
-    response.prompt_tokens = qai_forge::utils::estimateTokensApprox(
-        prepared->messages, prepared->tools);
+    response.prompt_tokens = prompt_tokens > 0
+        ? prompt_tokens
+        : qai_forge::utils::estimateTokensApprox(
+            prepared->messages, prepared->tools);
     response.completion_tokens = completion_tokens;
     response.total_tokens = response.prompt_tokens + completion_tokens;
+    response.prompt_text_tokens = prompt_text_tokens;
+    response.prompt_image_tokens = prompt_image_tokens;
+    response.prompt_audio_tokens = prompt_audio_tokens;
 
     const bool has_tool_call = !tool_call_delimiter.empty() &&
         accumulated_text.find(tool_call_delimiter) != std::string::npos;
@@ -210,61 +486,93 @@ StandardResponse LlamaCppOrchestrator::execute(
     return response;
 }
 
-std::vector<std::vector<uint8_t>> LlamaCppOrchestrator::extractImagesFromMessages(
-    json& messages) const {
-    std::vector<std::vector<uint8_t>> images;
-    if (!messages.is_array()) {
-        return images;
+std::optional<qai_forge::ConversationMemorySnapshot>
+LlamaCppOrchestrator::postTurn(
+    const qai_forge::GenerationJobInfo& info,
+    qai_forge::PreparedGenerationState& prepared_base,
+    const StandardResponse& response,
+    qai_forge::IGenerativeBackend& backend) const {
+    (void)response;
+    auto* prepared = dynamic_cast<PreparedState*>(&prepared_base);
+    auto* llama_backend = dynamic_cast<LlamaCppBackend*>(&backend);
+    if (!prepared || !llama_backend || prepared->new_audio_indices.empty()) {
+        return std::nullopt;
     }
 
-    for (auto& message : messages) {
-        if (!message.is_object()) {
+    qai_forge::ConversationMemorySnapshot updated = prepared->input_memory;
+    bool changed = false;
+    for (const std::size_t index : prepared->new_audio_indices) {
+        if (index >= prepared->media.size()) {
             continue;
         }
-        auto content_it = message.find("content");
-        if (content_it == message.end() || !content_it->is_array()) {
+        const auto& audio = prepared->media[index];
+        if (audio.kind != qai_forge::media::MediaKind::Audio ||
+            audio.bytes.empty() || audio.fingerprint.empty()) {
             continue;
         }
 
-        std::string combined_text;
-        bool has_image = false;
-        for (auto& part : *content_it) {
-            if (!part.is_object()) {
-                continue;
-            }
-            const std::string type = part.value("type", "");
-            if (type != "image_url" && type != "input_image") {
-                if (type == "text") {
-                    if (!combined_text.empty()) {
-                        combined_text += "\n";
-                    }
-                    combined_text += part.value("text", "");
-                }
-                continue;
-            }
+        json messages = json::array({{
+            {"role", "user"},
+            {"content", json::array({
+                {{"type", "text"},
+                 {"text", "Transcribe the audio. Return only the spoken words. Do not explain."}},
+                qai_forge::media::MediaUtils::mediaRefPart(0)
+            })}
+        }});
+        std::vector<qai_forge::media::MediaItem> one_audio{audio};
+        std::string transcript_output;
+        bool failed = false;
 
-            has_image = true;
-            auto image_url = part.value("image_url", json::object());
-            const std::string url = image_url.is_string()
-                ? image_url.get<std::string>()
-                : image_url.value("url", "");
-            if (url.empty()) {
-                continue;
-            }
-            try {
-                ImageData image_data = ImageUtils::resolveImage(url);
-                images.push_back(ImageUtils::base64Decode(image_data.base64_data));
-            } catch (const std::exception& error) {
-                LOG_WARN("[LlamaCppOrchestrator] Failed to resolve inline image: "
-                         << error.what());
-            }
+        llama_backend->generateStructured(
+            generateEventId(),
+            info.session_id,
+            messages,
+            json::array(),
+            false,
+            kDefaultGenerationMaxTokens,
+            0.0f,
+            1.0f,
+            1,
+            0.0f,
+            0.0f,
+            [&](const IPCTokenEvent& token) {
+                transcript_output += token.content;
+            },
+            [](const IPCDoneEvent&) {},
+            [&](const IPCErrorEvent& error) {
+                failed = true;
+                LOG_WARN("[LlamaCppOrchestrator] Audio transcription failed: model="
+                         << info.model_id << " code=" << error.code
+                         << " message=\"" << error.message << "\"");
+            },
+            one_audio,
+            false);
+
+        if (failed) {
+            continue;
+        }
+        const std::string transcript = trimCopy(std::move(transcript_output));
+        if (transcript.empty()) {
+            continue;
         }
 
-        if (has_image) {
-            *content_it = combined_text;
-        }
+        qai_forge::AudioMemoryEntry memory_entry;
+        memory_entry.transcript = transcript;
+        memory_entry.duration_ms = audio.duration_ms;
+        memory_entry.transcriber_model = info.model_id;
+        memory_entry.prompt_version = "audio-transcript-v1";
+        memory_entry.source_turn_id = info.job_id;
+        updated.audio_memories[
+            qai_forge::media::MediaUtils::audioMemoryKey(audio.fingerprint)] =
+                std::move(memory_entry);
+        changed = true;
     }
-    return images;
+
+    prepared->media.clear();
+    prepared->new_audio_indices.clear();
+    return changed
+        ? std::optional<qai_forge::ConversationMemorySnapshot>(std::move(updated))
+        : std::nullopt;
 }
 
 json LlamaCppOrchestrator::parseToolCalls(

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
 #include <drogon/drogon.h>
+#include <nlohmann/json.hpp>
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/PrivilegeDrop.h"
 #include "qai_forge/QaiForge.h"
@@ -83,6 +84,24 @@ int main() {
 
     // Step 3: Configure and run the Drogon HTTP server
     // Log to stdout — standard practice for containerised services.
+    // Return JSON for oversized requests; preserve all other HTTP error handling.
+    const auto fallback_error_handler = drogon::app().getCustomErrorHandler();
+    drogon::app().setCustomErrorHandler(
+        [fallback_error_handler](drogon::HttpStatusCode status,
+                                 const drogon::HttpRequestPtr& request) {
+            if (status != drogon::k413RequestEntityTooLarge) {
+                return fallback_error_handler(status, request);
+            }
+            nlohmann::ordered_json body = {{"error", {
+                {"message", "Request body exceeds the configured size limit."},
+                {"type", "invalid_request_error"}, {"code", "request_too_large"}}}};
+            auto response = drogon::HttpResponse::newHttpResponse();
+            response->setStatusCode(status);
+            response->setContentTypeCode(drogon::CT_APPLICATION_JSON);
+            response->setBody(body.dump());
+            response->addHeader("Access-Control-Allow-Origin", "*");
+            return response;
+        });
     drogon::app()
         .setLogLevel(trantor::Logger::kInfo)
         .addListener("0.0.0.0", port)

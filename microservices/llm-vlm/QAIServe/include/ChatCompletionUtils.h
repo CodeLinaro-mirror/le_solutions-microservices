@@ -18,6 +18,14 @@ struct MessagePair {
     std::vector<json> messages;
 };
 
+struct RequestValidationResult {
+    bool ok = false;
+    std::string error_message;
+};
+
+// Validate wire content before hashing, media parsing, or chat templating.
+RequestValidationResult validateChatCompletionRequest(const json& body);
+
 /**
  * @brief Calculate SHA-256 hash for specific messages without filtering
  *

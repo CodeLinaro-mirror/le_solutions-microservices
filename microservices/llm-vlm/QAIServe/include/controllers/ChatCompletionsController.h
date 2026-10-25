@@ -141,7 +141,8 @@ private:
     HttpResponsePtr formatErrorResponse(
         const std::string& message,
         const std::string& type,
-        HttpStatusCode status);
+        HttpStatusCode status,
+        const std::string& code = "");
 
     // Session store (hash-based lookup)
     std::unique_ptr<ChatCompletionStore> store_;

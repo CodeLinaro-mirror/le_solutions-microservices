@@ -121,6 +121,7 @@ void ModelsController::listModelsV1(const HttpRequestPtr& /*req*/,
             {"object",   "model"},
             {"created",  static_cast<int64_t>(std::time(nullptr))},
             {"owned_by", ""},
+            {"supports_audio", m.supports_audio},
         });
     }
 

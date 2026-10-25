@@ -8,6 +8,7 @@
 #include "qai_forge/orchestration/IGenerativeOrchestrator.h"
 #include "qai_forge/InternalDTOs.h"
 #include <nlohmann/json.hpp>
+#include "qai_forge/utils/MediaUtils.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,7 +33,7 @@ public:
     ~LlamaCppOrchestrator() override = default;
 
     qai_forge::OrchestratorCapabilities capabilities() const override {
-        return {false, false};
+        return {true, true};
     }
 
     std::unique_ptr<qai_forge::PreparedGenerationState> prepare(
@@ -46,6 +47,12 @@ public:
         qai_forge::IGenerativeBackend& backend,
         std::function<void(const StreamChunk&)> on_token) const override;
 
+    std::optional<qai_forge::ConversationMemorySnapshot> postTurn(
+        const qai_forge::GenerationJobInfo& info,
+        qai_forge::PreparedGenerationState& prepared,
+        const StandardResponse& response,
+        qai_forge::IGenerativeBackend& backend) const override;
+
 private:
     // Concrete prepared-state subclass — opaque to all scheduler and
     // OrchestratorAdapter code, which only ever hold a
@@ -57,9 +64,6 @@ private:
     std::string extractPreToolContent(
         const std::string& text,
         const std::string& delimiter) const;
-    std::vector<std::vector<uint8_t>> extractImagesFromMessages(
-        json& messages) const;
-
     static constexpr float kCompactionThreshold = 0.70f;
 };
 

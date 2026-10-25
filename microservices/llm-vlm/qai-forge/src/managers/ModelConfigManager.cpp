@@ -165,6 +165,24 @@ bool isSafeRelativePath(const fs::path& path) {
     return first == normalized.end() || *first != "..";
 }
 
+bool boolValueOrFalse(const json& object, const char* key) {
+    if (!object.is_object() || !object.contains(key) || !object[key].is_boolean()) {
+        return false;
+    }
+    return object[key].get<bool>();
+}
+
+#ifdef QAI_FORGE_BUILD_LLAMACPP
+bool mmprojHasAudioEncoder(const std::string& mmproj_path) {
+    if (mmproj_path.empty()) {
+        return false;
+    }
+    std::optional<bool> has_audio =
+        GgufMetadataReader::readBoolValue(mmproj_path, "clip.has_audio_encoder");
+    return has_audio.value_or(false);
+}
+#endif
+
 fs::path resolveBundleRelativePath(
     const std::string& relative_path,
     const std::string& bundle_path,
@@ -327,6 +345,13 @@ void ModelConfigManager::scanModelBundles() {
                     config.context_size = model_info.value("max_tokens", 4096);
                     config.supports_streaming = model_info.value("supports_streaming", true);
                     config.supports_vision = model_info.value("supports_vision", false);
+                    config.supports_audio = boolValueOrFalse(model_info, "supports_audio");
+                    config.max_audio_duration_ms = model_info.value(
+                        "max_audio_duration_ms", 30000);
+                    config.audio_positions_per_second = model_info.value(
+                        "audio_positions_per_second", 25.0f);
+                    config.image_positions_per_item = model_info.value(
+                        "image_positions_per_item", 256);
                     config.memory_requirement_mb = model_info.value("memory_requirement_mb", 4096);
 
                     // Resolve config_file to the processed copy
@@ -639,8 +664,10 @@ void ModelConfigManager::scanModelBundles() {
             if (mmproj_it != mmproj_by_dir.end()) {
                 config.mmproj_path     = mmproj_it->second;
                 config.supports_vision = true;
+                config.supports_audio  = mmprojHasAudioEncoder(config.mmproj_path);
             } else {
                 config.supports_vision = false;
+                config.supports_audio  = false;
             }
 
             // Store Jinja template from GGUF header
@@ -803,6 +830,13 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
 
     auto genie = metadata.value("genie", json::object());
     config.supports_vision = genie.value("supports_vision", false);
+    config.supports_audio = boolValueOrFalse(genie, "supports_audio");
+    config.max_audio_duration_ms = genie.value(
+        "max_audio_duration_ms", 30000);
+    config.audio_positions_per_second = genie.value(
+        "audio_positions_per_second", 25.0f);
+    config.image_positions_per_item = genie.value(
+        "image_positions_per_item", 256);
     config.supports_streaming = genie.value("supports_streaming", true);
 
     auto context_lengths = genie.value("context_lengths", json::array({4096}));
@@ -1326,7 +1360,6 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
                 }
                 cfg.config_file = gguf_path.string();
                 cfg.mmproj_path = mmproj_resolved;
-
                 // geniex.json carries no context-length field of its own — read it
                 // straight from the GGUF header, same as the bare-.gguf auto-discovery
                 // path (above), instead of silently inheriting ModelConfig's 4096 default.
@@ -1342,6 +1375,9 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
                     } catch (...) {}
                 }
 
+#ifdef QAI_FORGE_BUILD_LLAMACPP
+                cfg.supports_audio = mmprojHasAudioEncoder(cfg.mmproj_path);
+#endif
                 results.push_back(std::move(cfg));
             }
             if (!results.empty()) return results;
@@ -1350,6 +1386,11 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
 #endif // QAI_FORGE_BUILD_LLAMACPP
 
     config.mmproj_path = mmproj_resolved;
+#ifdef QAI_FORGE_BUILD_LLAMACPP
+    if (config.runtime == "llamacpp") {
+        config.supports_audio = mmprojHasAudioEncoder(config.mmproj_path);
+    }
+#endif
 
     // GenieX/HF-manifest pulls don't carry the legacy prefix/suffix chat_template
     // object (this manifest format has no "genie.chat_template" field at all),
@@ -1840,6 +1881,12 @@ bool ModelConfigManager::supportsVision(const std::string& model_id) const {
     std::shared_lock lock(mutex_);
     auto it = models_.find(model_id);
     return (it != models_.end() && it->second) && it->second->supports_vision;
+}
+
+bool ModelConfigManager::supportsAudio(const std::string& model_id) const {
+    std::shared_lock lock(mutex_);
+    auto it = models_.find(model_id);
+    return (it != models_.end() && it->second) && it->second->supports_audio;
 }
 
 bool ModelConfigManager::supportsThinking(const std::string& model_id) const {
