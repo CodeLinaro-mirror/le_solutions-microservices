@@ -727,6 +727,21 @@ static HttpResponsePtr make_invalid_reasoning_response() {
         "invalid_reasoning");
 }
 
+// Maps a GenAIException's GenAIErrorCode to the string the OpenAI-compatible
+// error envelope's "error.code" field expects. Mirrors grpc_util::MapErrorCode
+// (GrpcErrorMapping.cpp), which does the equivalent switch for the gRPC side.
+// Only context_length_exceeded has a client-recognized string today; every
+// other category leaves "code" null, same as the rest of this file already
+// does for errors raised outside TokenBudgetUtils.
+static std::string genai_error_code_to_string(GenAIErrorCode code) {
+    switch (code) {
+        case GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED:
+            return ResponsesConstants::ERROR_CODE_CONTEXT_LENGTH_EXCEEDED;
+        default:
+            return "";
+    }
+}
+
 static std::optional<json> get_stored_cancelled_response_object(
     const std::string& response_id) {
     std::optional<StoredResponse> stored =
@@ -1088,6 +1103,7 @@ void ResponsesController::createResponse(
                         McpLoopResult loop_result;
                         bool had_error = false;
                         std::string error_msg;
+                        std::optional<GenAIErrorCode> error_code;
 
                         try {
                             auto& registry = McpClientRegistry::getInstance();
@@ -1108,6 +1124,7 @@ void ResponsesController::createResponse(
                         } catch (const GenAIException& e) {
                             had_error = true;
                             error_msg = e.message;
+                            error_code = e.code;
                         } catch (const std::exception& e) {
                             had_error = true;
                             error_msg = e.what();
@@ -1188,9 +1205,17 @@ void ResponsesController::createResponse(
                                 response_id,
                                 make_store_error_object(
                                     "server_error", error_msg));
+                            json code_value = "server_error";
+                            if (error_code.has_value()) {
+                                const std::string mapped_code =
+                                    genai_error_code_to_string(error_code.value());
+                                code_value = mapped_code.empty()
+                                    ? json(nullptr)
+                                    : json(mapped_code);
+                            }
                             emit_event("error", {
                                 {"type",    "error"},
-                                {"code",    "server_error"},
+                                {"code",    code_value},
                                 {"message", error_msg}
                             });
                         }
@@ -1264,7 +1289,8 @@ void ResponsesController::createResponse(
                     e.message));
             std::string error_type = (e.http_status >= 500) ? "server_error"
                                                              : "invalid_request_error";
-            callback(make_error_response(e.http_status, e.message, error_type));
+            callback(make_error_response(e.http_status, e.message, error_type,
+                                          "", genai_error_code_to_string(e.code)));
         } catch (const std::exception& e) {
             qai_forge::QaiForge::getInstance().cancel(response_id);
             store.failResponse(
@@ -1709,9 +1735,13 @@ void ResponsesController::createResponse(
                             if (!failed && emit_cancelled_if_stored()) {
                                 // Already cancelled, don't emit error
                             } else {
+                                const std::string mapped_code =
+                                    genai_error_code_to_string(error.code);
                                 emit_event("error", {
                                     {"type",    "error"},
-                                    {"code",    "server_error"},
+                                    {"code",    mapped_code.empty()
+                                                    ? json(nullptr)
+                                                    : json(mapped_code)},
                                     {"message", error.message}
                                 });
                             }
@@ -1753,9 +1783,13 @@ void ResponsesController::createResponse(
 
                     } catch (const GenAIException& e) {
                         LOG_ERROR("[ResponsesController] Exception in generateStream setup: " << e.message);
+                        const std::string mapped_code =
+                            genai_error_code_to_string(e.code);
                         emit_event("error", {
                             {"type",    "error"},
-                            {"code",    "server_error"},
+                            {"code",    mapped_code.empty()
+                                            ? json(nullptr)
+                                            : json(mapped_code)},
                             {"message", e.message}
                         });
                         stream->send("data: [DONE]\n\n");
@@ -1834,7 +1868,8 @@ void ResponsesController::createResponse(
                 return;
             }
         }
-        callback(make_error_response(e.http_status, e.message, error_type));
+        callback(make_error_response(e.http_status, e.message, error_type,
+                                      "", genai_error_code_to_string(e.code)));
     } catch (const std::exception& e) {
         bool failed = store.failResponse(
             response_id,

@@ -562,6 +562,8 @@ void WsResponsesController::runResponse(
     // ── Step 3: Run inference ─────────────────────────────────────────────────
     bool had_error = false;
     std::string error_msg;
+    std::optional<GenAIErrorCode> error_code;
+    int error_http_status = 500;
     std::vector<McpCallRecord> mcp_records;
     StandardResponse final_response;
     qai_forge::GenerateOptions options = make_generate_options(
@@ -602,6 +604,8 @@ void WsResponsesController::runResponse(
         } catch (const GenAIException& e) {
             had_error = true;
             error_msg = e.message;
+            error_code = e.code;
+            error_http_status = e.http_status;
         } catch (const std::exception& e) {
             had_error = true;
             error_msg = e.what();
@@ -664,10 +668,14 @@ void WsResponsesController::runResponse(
             callbacks.onError = [
                 &had_error,
                 &error_msg,
+                &error_code,
+                &error_http_status,
                 done_promise,
                 terminal](const GenAIException& error) {
                 had_error = true;
                 error_msg = error.message;
+                error_code = error.code;
+                error_http_status = error.http_status;
                 if (!terminal->exchange(true)) {
                     done_promise->set_value();
                 }
@@ -694,6 +702,8 @@ void WsResponsesController::runResponse(
         } catch (const GenAIException& e) {
             had_error = true;
             error_msg = e.message;
+            error_code = e.code;
+            error_http_status = e.http_status;
         } catch (const std::exception& e) {
             had_error = true;
             error_msg = e.what();
@@ -715,8 +725,16 @@ void WsResponsesController::runResponse(
     // ── Step 4: Error or completion ───────────────────────────────────────────
     if (had_error) {
         qai_forge::QaiForge::getInstance().cancel(response_id);
-        sendEvent(conn, WsProtocol::make_error(500,
-            WsProtocol::ERR_INFERENCE_FAILED, error_msg));
+        if (error_code.has_value() &&
+            error_code.value() == GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED) {
+            sendEvent(conn, WsProtocol::make_error(
+                error_http_status,
+                WsProtocol::ERR_CONTEXT_LENGTH_EXCEEDED,
+                error_msg));
+        } else {
+            sendEvent(conn, WsProtocol::make_error(500,
+                WsProtocol::ERR_INFERENCE_FAILED, error_msg));
+        }
 
         // Release in-flight flag even on error
         std::unique_lock<std::shared_mutex> lock(mutex_);

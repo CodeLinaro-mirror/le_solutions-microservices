@@ -54,6 +54,7 @@ constexpr const char* ERR_PREVIOUS_RESPONSE_NOT_FOUND  = "previous_response_not_
 constexpr const char* ERR_MCP_SERVER_NOT_FOUND         = "mcp_server_not_found";
 constexpr const char* ERR_MODEL_NOT_FOUND              = "model_not_found";
 constexpr const char* ERR_INFERENCE_FAILED             = "inference_failed";
+constexpr const char* ERR_CONTEXT_LENGTH_EXCEEDED      = "context_length_exceeded";
 constexpr const char* ERR_UNKNOWN_EVENT_TYPE           = "unknown_event_type";
 constexpr const char* ERR_INVALID_REQUEST              = "invalid_request_error";
 constexpr const char* ERR_SERVER_ERROR                 = "server_error";

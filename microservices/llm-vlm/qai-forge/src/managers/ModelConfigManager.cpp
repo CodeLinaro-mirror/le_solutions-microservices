@@ -30,6 +30,9 @@
 #ifdef QAI_FORGE_BUILD_LLAMACPP
 #include "qai_forge/utils/GgufMetadataReader.h"
 #endif
+#if defined(QAI_FORGE_BUILD_GENIE) || defined(QAI_FORGE_BUILD_LITERT_LM)
+#include "minja/chat-template.hpp"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -1216,6 +1219,7 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
 
     // llama_cpp bundles: each downloaded quantization in ModelFile becomes a
     // separate ModelConfig with its own id and config_file path.
+#ifdef QAI_FORGE_BUILD_LLAMACPP
     if (config.config_file.empty() && config.runtime == "llamacpp") {
         auto model_file = manifest.value("ModelFile", json::object());
         if (model_file.is_object() && !model_file.empty()) {
@@ -1261,6 +1265,7 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
             if (!results.empty()) return results;
         }
     }
+#endif // QAI_FORGE_BUILD_LLAMACPP
 
     config.mmproj_path = mmproj_resolved;
 
@@ -1778,6 +1783,79 @@ json ModelConfigManager::getChatTemplate(const std::string& model_id) const {
     std::shared_lock lock(mutex_);
     auto it = models_.find(model_id);
     return (it != models_.end() && it->second) ? it->second->chat_template : json::object();
+}
+
+#if defined(QAI_FORGE_BUILD_GENIE) || defined(QAI_FORGE_BUILD_LITERT_LM)
+namespace {
+// Compiled-template cache for renderJinjaPromptForEstimation(), separate
+// from any orchestrator-owned cache. Keyed by the ModelConfig object's own
+// address rather than model_id: scanModelBundles() publishes an entirely
+// new ModelConfig instance per model on every rescan (see the discovery-
+// safety design note atop this file), so keying on the pointer naturally
+// drops stale entries instead of serving a template compiled from a config
+// that no longer matches the live model.
+std::mutex g_estimation_template_mutex;
+std::unordered_map<const ModelConfig*, std::shared_ptr<minja::chat_template>>
+    g_estimation_template_cache;
+} // namespace
+#endif
+
+std::optional<std::string> ModelConfigManager::renderJinjaPromptForEstimation(
+    const std::string& model_id,
+    const json& messages,
+    const json& tools,
+    bool enable_thinking) const {
+#if defined(QAI_FORGE_BUILD_GENIE) || defined(QAI_FORGE_BUILD_LITERT_LM)
+    ModelConfigHandle handle = getModelConfig(model_id);
+    if (!handle || handle->jinja_chat_template.empty()) {
+        return std::nullopt;
+    }
+
+    const ModelConfig* key = &(*handle);
+    std::shared_ptr<minja::chat_template> tmpl;
+    {
+        std::lock_guard<std::mutex> lock(g_estimation_template_mutex);
+        auto it = g_estimation_template_cache.find(key);
+        if (it != g_estimation_template_cache.end()) {
+            tmpl = it->second;
+        } else {
+            try {
+                tmpl = std::make_shared<minja::chat_template>(
+                    handle->jinja_chat_template, handle->jinja_bos_token,
+                    /*eos_token=*/"");
+            } catch (const std::exception&) {
+                return std::nullopt;
+            }
+            g_estimation_template_cache[key] = tmpl;
+        }
+    }
+
+    minja::chat_template_inputs inputs;
+    inputs.messages = messages;
+    inputs.tools = tools;
+    inputs.add_generation_prompt = true;
+    inputs.extra_context = json::object();
+    inputs.extra_context["enable_thinking"] = enable_thinking;
+
+    // Same polyfill overrides as GenieOrchestrator::buildContextPrompt() —
+    // see that function's comment for why these are disabled by default.
+    minja::chat_template_options opts;
+    opts.polyfill_tool_calls = false;
+    opts.polyfill_object_arguments = false;
+    opts.polyfill_tool_responses = false;
+
+    try {
+        return tmpl->apply(inputs, opts);
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+#else
+    (void)model_id;
+    (void)messages;
+    (void)tools;
+    (void)enable_thinking;
+    return std::nullopt;
+#endif
 }
 
 std::string ModelConfigManager::getRuntime(const std::string& model_id) const {

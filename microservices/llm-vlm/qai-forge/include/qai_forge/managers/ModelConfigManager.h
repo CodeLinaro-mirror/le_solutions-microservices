@@ -171,6 +171,25 @@ public:
     std::optional<json> getVisionPreprocessing(const std::string& model_id) const;
     json getChatTemplate(const std::string& model_id) const;
 
+    // Render `messages` through model_id's own Jinja chat template — the
+    // same minja path GenieOrchestrator::buildContextPrompt() uses for real
+    // generation — so pre-flight token-budget estimation (TokenBudgetUtils)
+    // sees the same prompt shape/overhead actually sent to the model instead
+    // of a generic approximation that can drift arbitrarily far from it.
+    // Returns std::nullopt if model_id has no jinja_chat_template configured,
+    // rendering fails, or this build has neither QAI_FORGE_BUILD_GENIE nor
+    // QAI_FORGE_BUILD_LITERT_LM — callers must fall back to a plain-text
+    // estimate in that case.
+    // Note: Slot 1.5 (reasoning budget notification) is NOT included in the
+    // pre-flight estimation, as it only affects actual generation, not token
+    // count estimation. The estimation focuses on the structural overhead
+    // (Slot 1/2/3/4/5) which is identical between pre-flight and generation.
+    std::optional<std::string> renderJinjaPromptForEstimation(
+        const std::string& model_id,
+        const json& messages,
+        const json& tools,
+        bool enable_thinking) const;
+
     // Returns the GenIE continuous-batching slot capacity for a model
     int getMaxSlots(const std::string& model_id) const;
 
