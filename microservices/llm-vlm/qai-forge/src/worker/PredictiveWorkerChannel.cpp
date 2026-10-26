@@ -28,6 +28,11 @@ PredictiveWorkerChannel::~PredictiveWorkerChannel() {
     terminate();
 }
 
+std::string PredictiveWorkerChannel::nextEventId() {
+    const uint64_t id = event_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+    return process_type_ + "-evt-" + std::to_string(id);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Process lifecycle
 // ─────────────────────────────────────────────────────────────────────────────

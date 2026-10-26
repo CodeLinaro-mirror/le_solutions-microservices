@@ -181,6 +181,7 @@ bool PredictiveModelRuntime::enqueue(PredictiveJobPtr job,
         }
         queue_.push_back(
             {std::move(job), std::chrono::steady_clock::now()});
+        queue_depth_relaxed_.store(queue_.size(), std::memory_order_relaxed);
         const auto& queued = queue_.back().job;
         LOG_INFO("[PredictiveModelRuntime] Enqueued inference: model="
                  << model_id_ << " replica=" << runtime_id_.replica_id
@@ -206,6 +207,7 @@ void PredictiveModelRuntime::stop(bool force) {
             queued.push_back(std::move(queue_.front().job));
             queue_.pop_front();
         }
+        queue_depth_relaxed_.store(0, std::memory_order_relaxed);
         should_join = executor_thread_.joinable();
     }
 
@@ -228,6 +230,7 @@ void PredictiveModelRuntime::stop(bool force) {
         started_ = false;
         running_job_.reset();
     }
+    has_running_job_relaxed_.store(false, std::memory_order_relaxed);
     setState(ModelRuntimeState::Stopped);
     LOG_INFO("[PredictiveModelRuntime] Stopped executor: model=" << model_id_
              << " replica=" << runtime_id_.replica_id);
@@ -263,26 +266,30 @@ PredictiveModelRuntime::lastUsedAt() const {
 void PredictiveModelRuntime::executorLoop() {
     while (true) {
         std::vector<scheduler::PredictiveBatchEntry> batch;
-        size_t capacity = 1;
         size_t used = 0;
-        const auto stored_config =
-            ModelConfigManager::getInstance().getModelConfig(model_id_);
-        const std::optional<ModelConfig> config =
+        if (!batch_capacity_.has_value()) {
+            const auto stored_config =
+                ModelConfigManager::getInstance().getModelConfig(model_id_);
+			const std::optional<ModelConfig> config =
             stored_config ? std::optional<ModelConfig>(*stored_config)
                           : std::nullopt;
-        if (config && !config->input_specs.empty() &&
-            !config->input_specs.front().shape.empty() &&
-            config->input_specs.front().shape.front() > 1) {
-            capacity = static_cast<size_t>(
-                config->input_specs.front().shape.front());
-            for (const auto& spec : config->input_specs) {
-                if (spec.shape.empty() || spec.shape.front() <= 0 ||
-                    static_cast<size_t>(spec.shape.front()) != capacity) {
-                    capacity = 1;
-                    break;
+            size_t computed = 1;
+            if (config && !config->input_specs.empty() &&
+                !config->input_specs.front().shape.empty() &&
+                config->input_specs.front().shape.front() > 1) {
+                computed = static_cast<size_t>(
+                    config->input_specs.front().shape.front());
+                for (const auto& spec : config->input_specs) {
+                    if (spec.shape.empty() || spec.shape.front() <= 0 ||
+                        static_cast<size_t>(spec.shape.front()) != computed) {
+                        computed = 1;
+                        break;
+                    }
                 }
             }
+            batch_capacity_ = computed;
         }
+        size_t capacity = *batch_capacity_;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -298,6 +305,7 @@ void PredictiveModelRuntime::executorLoop() {
             if (used == 0 || used > capacity) capacity = used ? used : 1;
             batch.push_back({first, 0, used});
             running_job_ = first;
+            has_running_job_relaxed_.store(true, std::memory_order_relaxed);
             last_used_at_ = std::chrono::steady_clock::now();
 
             const auto deadline = anchor_enqueued_at + batchWaitDuration();
@@ -380,6 +388,7 @@ void PredictiveModelRuntime::executorLoop() {
                     break;
                 }
             }
+            queue_depth_relaxed_.store(queue_.size(), std::memory_order_relaxed);
         }
 
         if (stop_requested_) {
@@ -404,6 +413,7 @@ void PredictiveModelRuntime::executorLoop() {
             std::lock_guard<std::mutex> lock(mutex_);
             running_job_.reset();
             last_used_at_ = std::chrono::steady_clock::now();
+            has_running_job_relaxed_.store(false, std::memory_order_relaxed);
         };
 
         try {
@@ -645,6 +655,7 @@ void PredictiveModelRuntime::ensureModelLoaded() {
                 backend_healthy_ = true;
                 last_used_at_ = std::chrono::steady_clock::now();
             }
+            healthy_relaxed_.store(true, std::memory_order_relaxed);
             setState(ModelRuntimeState::Idle);
             LOG_INFO("[PredictiveModelRuntime] Backend loaded: model="
                      << model_id_ << " replica=" << runtime_id_.replica_id
@@ -680,6 +691,7 @@ bool PredictiveModelRuntime::unloadBackend() {
         use_lock_written_ = false;
         backend_healthy_ = false;
     }
+    healthy_relaxed_.store(false, std::memory_order_relaxed);
     // Release any resource lease regardless of whether the backend actually
     // started — a failed load attempt after placement admission but before
     // backend_started_ was observably true must not leak the lease either.
@@ -725,6 +737,7 @@ void PredictiveModelRuntime::setState(ModelRuntimeState state) {
         }
         state_ = state;
     }
+    state_relaxed_.store(state, std::memory_order_relaxed);
     notifyStateChanged(state);
 }
 

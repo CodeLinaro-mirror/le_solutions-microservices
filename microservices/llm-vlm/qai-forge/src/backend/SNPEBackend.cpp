@@ -233,8 +233,7 @@ TensorInferenceResponse SNPEBackend::infer(
         }
     }
 
-    static int event_counter = 0;
-    std::string event_id = "snpe-evt-" + std::to_string(++event_counter);
+    const std::string event_id = channel_->nextEventId();
 
     const PredictiveExecuteRequest worker_request = prepareWorkerRequest(request);
 

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -151,6 +152,15 @@ public:
                                const json& execute_message,
                                int timeout_seconds = 60);
 
+    /**
+     * Generate a unique event_id for correlating an EXECUTE with its
+     * RESULT/ERROR on this channel. Thread-safe — every backend instance
+     * sharing this channel (one per model replica) must call this instead
+     * of maintaining its own counter, since uniqueness is only guaranteed
+     * within this channel's event_calls_ map.
+     */
+    std::string nextEventId();
+
     /** True if the worker subprocess is alive (best-effort, via POLLHUP). */
     bool isAlive() const noexcept;
 
@@ -200,6 +210,8 @@ private:
     std::mutex calls_mutex_;
     std::unordered_map<std::string, std::shared_ptr<PendingCall>> model_calls_;
     std::unordered_map<std::string, std::shared_ptr<PendingCall>> event_calls_;
+
+    std::atomic<uint64_t> event_counter_{0};  // backs nextEventId()
 
     std::string read_buf_;  // reader-thread-local partial-line carryover
 };

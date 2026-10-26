@@ -278,6 +278,17 @@ void PredictiveModelPool::stop(bool force) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 void PredictiveModelPool::evictIfNeeded(const std::string& model_id_to_load) {
+    if (!ensureCapacityLocked(model_id_to_load)) {
+        throw GenAIException(
+            GenAIErrorCode::INSUFFICIENT_MEMORY,
+            "Cannot load model '" + model_id_to_load +
+                "': no idle predictive model is eligible for eviction",
+            503);
+    }
+}
+
+bool PredictiveModelPool::ensureCapacityLocked(
+    const std::string& model_id_to_load) {
     const size_t active_count = activeModelCount();
     const long available_mb = availableMemoryMb();
     const long required_mb = modelMemoryMb(model_id_to_load);
@@ -287,14 +298,14 @@ void PredictiveModelPool::evictIfNeeded(const std::string& model_id_to_load) {
         available_mb >= required_mb + config_.memory_headroom_mb;
 
     if (!at_model_limit && memory_available) {
-        return;
+        return true;
     }
 
     if (!at_model_limit &&
         load_coordinator_->isMemoryTransitionActive()) {
         LOG_INFO("[PredictiveModelPool] Shared memory is changing; "
                  "deferring admission: model=" << model_id_to_load);
-        return;
+        return true;
     }
 
     if (at_model_limit) {
@@ -311,20 +322,15 @@ void PredictiveModelPool::evictIfNeeded(const std::string& model_id_to_load) {
         qai_forge::execution::RuntimeId,
         std::chrono::steady_clock::time_point>> candidates;
     for (const auto& [runtime_id, record] : runtimes_) {
-        const ModelRuntimeSnapshot snapshot = record.runtime->snapshot();
-        if (snapshot.state == ModelRuntimeState::Idle &&
-            snapshot.queue.total() == 0 &&
+        if (record.runtime->stateRelaxed() == ModelRuntimeState::Idle &&
+            record.runtime->queueDepthRelaxed() == 0 &&
             record.reservation_count == 0) {
             candidates.emplace_back(runtime_id, record.runtime->lastUsedAt());
         }
     }
 
     if (candidates.empty()) {
-        throw GenAIException(
-            GenAIErrorCode::INSUFFICIENT_MEMORY,
-            "Cannot load model '" + model_id_to_load +
-                "': no idle predictive model is eligible for eviction",
-            503);
+        return false;
     }
 
     std::sort(candidates.begin(), candidates.end(),
@@ -356,8 +362,9 @@ void PredictiveModelPool::evictIfNeeded(const std::string& model_id_to_load) {
                 replicas_by_model_.erase(bucket_it);
             }
         }
-        evictIfNeeded(model_id_to_load);
+        return ensureCapacityLocked(model_id_to_load);
     }
+    return true;
 }
 
 void PredictiveModelPool::evictIdleModels() {
@@ -365,9 +372,8 @@ void PredictiveModelPool::evictIdleModels() {
     std::vector<qai_forge::execution::RuntimeId> to_evict;
 
     for (auto& [runtime_id, record] : runtimes_) {
-        const ModelRuntimeSnapshot snapshot = record.runtime->snapshot();
-        if (snapshot.state != ModelRuntimeState::Idle ||
-            snapshot.queue.total() > 0) {
+        if (record.runtime->stateRelaxed() != ModelRuntimeState::Idle ||
+            record.runtime->queueDepthRelaxed() > 0) {
             continue;
         }
 
@@ -431,18 +437,18 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
             continue;
         }
         const RuntimeRecord& record = it->second;
-        const ModelRuntimeSnapshot detailed = record.runtime->snapshot();
+        const size_t queue_depth = record.runtime->queueDepthRelaxed();
 
         if (config_.max_queue_depth_per_model > 0 &&
-            detailed.queue.total() >= config_.max_queue_depth_per_model) {
+            queue_depth >= config_.max_queue_depth_per_model) {
             continue;
         }
         candidates.push_back(RuntimeCandidate{
             runtime_id,
-            toRoutingState(detailed.state),
-            detailed.queue.total(),
-            detailed.has_running_job,
-            detailed.healthy,
+            toRoutingState(record.runtime->stateRelaxed()),
+            queue_depth,
+            record.runtime->hasRunningJobRelaxed(),
+            record.runtime->healthyRelaxed(),
         });
     }
 
@@ -454,9 +460,19 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
         }
     }
 
-    if (replicas_it->second.size() < config_.max_replicas_per_model) {
+    // Growing a replica still consumes a resident-runtime slot, so it must
+    // respect max_active_models the same way the first replica of a model
+    // does in reserve() — otherwise a hot model's replica growth can push
+    // the pool past its configured capacity. If no slot can be freed, fall
+    // through to the existing-replica fallback below instead of growing.
+    if (replicas_it->second.size() < config_.max_replicas_per_model &&
+        ensureCapacityLocked(model_id)) {
+        replicas_it = replicas_by_model_.find(model_id);
         const uint64_t next_replica_id =
-            replicas_it->second.back().replica_id + 1;
+            (replicas_it == replicas_by_model_.end() ||
+             replicas_it->second.empty())
+                ? 0
+                : replicas_it->second.back().replica_id + 1;
         return createRuntimeLocked(
             qai_forge::execution::RuntimeId{model_id, next_replica_id});
     }
@@ -546,13 +562,13 @@ PredictiveModelPool::replicasForModelLocked(const std::string& model_id) const {
 size_t PredictiveModelPool::activeModelCount() const {
     size_t count = 0;
     for (const auto& [runtime_id, record] : runtimes_) {
-        const ModelRuntimeSnapshot snapshot = record.runtime->snapshot();
+        const ModelRuntimeState state = record.runtime->stateRelaxed();
         if (record.reservation_count > 0 ||
-            snapshot.queue.total() > 0 ||
-            snapshot.has_running_job ||
-            (snapshot.state != ModelRuntimeState::NotResident &&
-             snapshot.state != ModelRuntimeState::Stopped &&
-             snapshot.state != ModelRuntimeState::Failed)) {
+            record.runtime->queueDepthRelaxed() > 0 ||
+            record.runtime->hasRunningJobRelaxed() ||
+            (state != ModelRuntimeState::NotResident &&
+             state != ModelRuntimeState::Stopped &&
+             state != ModelRuntimeState::Failed)) {
             ++count;
         }
     }

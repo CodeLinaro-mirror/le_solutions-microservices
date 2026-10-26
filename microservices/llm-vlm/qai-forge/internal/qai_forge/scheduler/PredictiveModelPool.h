@@ -104,6 +104,7 @@ private:
     };
 
     void evictIfNeeded(const std::string& model_id_to_load);
+    bool ensureCapacityLocked(const std::string& model_id_to_load);
     void evictIdleModels();
     RuntimeRecord& routeOrCreateRuntimeLocked(const std::string& model_id);
     RuntimeRecord& createRuntimeLocked(

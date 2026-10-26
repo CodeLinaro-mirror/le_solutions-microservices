@@ -11,6 +11,7 @@
 #include "qai_forge/scheduler/PlacementAdmissionGateway.h"
 #include "qai_forge/scheduler/PredictiveJob.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -18,6 +19,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -57,6 +59,23 @@ public:
         return runtime_id_;
     }
     std::chrono::steady_clock::time_point lastUsedAt() const;
+
+    // Lock-free, best-effort reads of routing-relevant state. Used by
+    // PredictiveModelPool's candidate selection so routing never has to take
+    // this runtime's mutex_ while holding the pool-wide lock. The
+    // authoritative, mutex-protected check remains enqueue().
+    ModelRuntimeState stateRelaxed() const noexcept {
+        return state_relaxed_.load(std::memory_order_relaxed);
+    }
+    size_t queueDepthRelaxed() const noexcept {
+        return queue_depth_relaxed_.load(std::memory_order_relaxed);
+    }
+    bool hasRunningJobRelaxed() const noexcept {
+        return has_running_job_relaxed_.load(std::memory_order_relaxed);
+    }
+    bool healthyRelaxed() const noexcept {
+        return healthy_relaxed_.load(std::memory_order_relaxed);
+    }
 
 private:
     void executorLoop();
@@ -102,6 +121,18 @@ private:
     bool backend_healthy_ = false;
     std::chrono::steady_clock::time_point last_used_at_ =
         std::chrono::steady_clock::now();
+
+    // Physical batch capacity derived from the model's declared input
+    // shapes.
+    std::optional<size_t> batch_capacity_;
+
+    // Mirrors of state_/queue_.size()/running_job_/backend_healthy_ above,
+    // kept in sync wherever those are mutated, so routing can read them
+    // without taking mutex_. See the *Relaxed() accessors.
+    std::atomic<ModelRuntimeState> state_relaxed_{ModelRuntimeState::NotResident};
+    std::atomic<size_t> queue_depth_relaxed_{0};
+    std::atomic<bool> has_running_job_relaxed_{false};
+    std::atomic<bool> healthy_relaxed_{false};
 };
 
 } // namespace scheduler
