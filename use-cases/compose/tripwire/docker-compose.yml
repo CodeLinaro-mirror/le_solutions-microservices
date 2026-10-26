@@ -79,8 +79,6 @@ services:
     container_name: qimsdk-restricted-zone
     hostname: qimsdk-restricted-zone
     restart: always
-    env_file:
-      - /etc/docker/env/qimsdk.env
     volumes:
       - ${HOME}/Downloads/qimsdk_samples:/home/qimsdk/Downloads/qimsdk_samples
     command: >

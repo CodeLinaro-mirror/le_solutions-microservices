@@ -92,8 +92,6 @@ services:
       - LABELS_PATH_FIRE_SMOKE=${LABELS_PATH_FIRE_SMOKE:-/etc/labels/fire_smoke.json}
       - REDIS_OUT_PORT=${REDIS_OUT_PORT:-6379}
       - OUT_PORT=${OUT_PORT:-8900}
-    env_file:
-      - /etc/docker/env/qimsdk.env
     volumes:
       - /etc/media:/etc/media
       - /etc/models:/etc/models
