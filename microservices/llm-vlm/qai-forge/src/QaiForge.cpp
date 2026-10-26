@@ -6,6 +6,7 @@
 #include "qai_forge/backend/BackendFactory.h"
 #include "qai_forge/plugin/PluginLoader.h"
 #include "qai_forge/plugin/PluginRegistry.h"
+#include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/orchestration/PredictiveOrchestrator.h"
 #include "qai_forge/scheduler/ActiveOperationRegistry.h"
@@ -541,6 +542,49 @@ struct QaiForge::Impl {
         return BackendFactory::supportedRuntimes().dump();
     }
 
+    std::string metricsSnapshot() const {
+        auto& manager = MetricsManager::getInstance();
+
+        json system;
+        const SystemMetrics sys = manager.getSystemMetrics();
+        system["cpu_usage_percent"] = sys.cpu_usage_percent;
+        system["memory_total_gb"] = sys.memory_total_gb;
+        system["memory_used_gb"] = sys.memory_used_gb;
+        system["memory_free_gb"] = sys.memory_free_gb;
+        system["memory_usage_percent"] = sys.memory_usage_percent;
+
+        json models = json::object();
+        for (const auto& [model_id, metrics] : manager.getAllModelMetrics()) {
+            json entry;
+            entry["avg_preprocessing_time_ms"] =
+                metrics.avg_preprocessing_time_ms.has_value()
+                    ? json(metrics.avg_preprocessing_time_ms.value())
+                    : json(nullptr);
+            entry["avg_ttft_ms"] =
+                metrics.avg_ttft_ms.has_value()
+                    ? json(metrics.avg_ttft_ms.value())
+                    : json(nullptr);
+            entry["avg_tokens_per_second"] =
+                metrics.avg_tokens_per_second.has_value()
+                    ? json(metrics.avg_tokens_per_second.value())
+                    : json(nullptr);
+            entry["avg_stream_latency_ms"] =
+                metrics.avg_stream_latency_ms.has_value()
+                    ? json(metrics.avg_stream_latency_ms.value())
+                    : json(nullptr);
+            entry["avg_total_pipeline_latency_ms"] =
+                metrics.avg_total_pipeline_latency_ms.has_value()
+                    ? json(metrics.avg_total_pipeline_latency_ms.value())
+                    : json(nullptr);
+            models[model_id] = std::move(entry);
+        }
+
+        json out;
+        out["system"] = std::move(system);
+        out["models"] = std::move(models);
+        return out.dump();
+    }
+
 private:
     scheduler::GenerativeJobContext prepareContext(
         const CreateChatCompletionRequest& request,
@@ -970,6 +1014,10 @@ void QaiForge::clearSession(const std::string& model_id,
 
 std::string QaiForge::supportedRuntimes() const {
     return impl_->supportedRuntimes();
+}
+
+std::string QaiForge::metricsSnapshot() const {
+    return impl_->metricsSnapshot();
 }
 
 } // namespace qai_forge

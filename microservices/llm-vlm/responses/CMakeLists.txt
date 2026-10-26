@@ -19,6 +19,7 @@ set(SERVER_SOURCES
     src/main.cpp
     src/controllers/ResponsesController.cpp
     src/controllers/ModelsController.cpp
+    src/controllers/MetricsController.cpp
 
     # Chat Completions endpoint (OpenAI-compatible API)
     src/ChatCompletionUtils.cpp

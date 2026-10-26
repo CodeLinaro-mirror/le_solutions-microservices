@@ -247,6 +247,21 @@ public:
      */
     std::string supportedRuntimes() const;
 
+    /**
+     * Return a JSON snapshot of live system resource usage and per-model
+     * inference metrics (TTFT, tokens/sec, inter-token/stream latency,
+     * VLM preprocessing time, total pipeline latency — each a moving
+     * average over the last 100 requests for that model). Mirrors
+     * chatcompletions' GET /v1/metrics shape:
+     *   {"system": {...}, "models": {"<model_id>": {...}, ...}}
+     *
+     * @return JSON string; a field is omitted for a model until at least
+     *         one request has supplied a value for it (e.g. ttft_ms/
+     *         tokens_per_second stay absent for a model that has only
+     *         served non-streaming requests so far).
+     */
+    std::string metricsSnapshot() const;
+
     QaiForge(const QaiForge&) = delete;
     QaiForge& operator=(const QaiForge&) = delete;
 

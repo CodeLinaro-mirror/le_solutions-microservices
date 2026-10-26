@@ -102,6 +102,14 @@ struct ConversationMemorySnapshot {
 // ─────────────────────────────────────────────────────────────────────────────
 struct PreparedGenerationState {
     virtual ~PreparedGenerationState() = default;
+
+    // Time spent in prepare() on backend-specific preprocessing (e.g. VLM
+    // image decode/resize), in milliseconds — std::nullopt if this
+    // orchestrator does no such preprocessing. Read by the scheduler after
+    // execute() returns to fold preprocessing time into per-model metrics
+    // (see MetricsManager) alongside TTFT/tokens-per-second, which the
+    // scheduler already times itself.
+    virtual std::optional<float> preprocessingTimeMs() const { return std::nullopt; }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

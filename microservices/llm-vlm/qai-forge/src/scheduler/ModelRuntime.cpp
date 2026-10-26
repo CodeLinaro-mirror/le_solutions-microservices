@@ -4,6 +4,7 @@
 #include "qai_forge/scheduler/ModelRuntime.h"
 
 #include "qai_forge/backend/BackendAdapter.h"
+#include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
 #include "qai_forge/scheduler/PostTurnWorker.h"
 #include "qai_forge/utils/Logger.h"
@@ -11,6 +12,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -19,6 +21,35 @@
 namespace scheduler {
 
 namespace {
+
+// Mirrors chatcompletions' ModelMetrics.record_request() tokens/sec
+// fallback order: prefer pure first-to-last-token generation time, then
+// TTFT-adjusted steady-state time, then raw total pipeline time.
+std::optional<float> computeTokensPerSecond(
+    std::size_t tokens_generated,
+    std::optional<float> token_generation_time_ms,
+    std::optional<float> ttft_ms,
+    float total_pipeline_latency_ms) {
+    if (tokens_generated <= 1) {
+        return std::nullopt;
+    }
+    const float generated_after_first =
+        static_cast<float>(tokens_generated - 1);
+    if (token_generation_time_ms.has_value() &&
+        token_generation_time_ms.value() > 0.0f) {
+        return (generated_after_first / token_generation_time_ms.value()) * 1000.0f;
+    }
+    if (ttft_ms.has_value() && total_pipeline_latency_ms > ttft_ms.value()) {
+        const float steady_state_time_ms = total_pipeline_latency_ms - ttft_ms.value();
+        if (steady_state_time_ms > 0.0f) {
+            return (generated_after_first / steady_state_time_ms) * 1000.0f;
+        }
+    }
+    if (total_pipeline_latency_ms > 0.0f) {
+        return (static_cast<float>(tokens_generated) / total_pipeline_latency_ms) * 1000.0f;
+    }
+    return std::nullopt;
+}
 
 GenAIException stoppedError(const std::string& model_id) {
     return GenAIException(
@@ -1017,11 +1048,24 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
     std::string response_id = job.response_id;
     const auto original_on_token = job.callbacks.on_token;
     const bool streaming = static_cast<bool>(original_on_token);
+
+    const auto job_start = MetricsManager::now();
+    std::size_t token_count = 0;
+    std::optional<std::chrono::steady_clock::time_point> first_token_time;
+    std::optional<std::chrono::steady_clock::time_point> last_token_time;
+    float stream_latency_sum_ms = 0.0f;
+    std::size_t stream_latency_count = 0;
+
     if (streaming) {
         job.callbacks.on_token =
             [&job,
              &finish_reason,
              &response_id,
+             &token_count,
+             &first_token_time,
+             &last_token_time,
+             &stream_latency_sum_ms,
+             &stream_latency_count,
              original_on_token](const StreamChunk& chunk) {
                 if (chunk.finish_reason.has_value()) {
                     finish_reason = chunk.finish_reason.value();
@@ -1029,6 +1073,16 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
                 if (!chunk.id.empty()) {
                     response_id = chunk.id;
                 }
+                const auto now = MetricsManager::now();
+                ++token_count;
+                if (last_token_time.has_value()) {
+                    stream_latency_sum_ms += std::chrono::duration<float, std::milli>(
+                        now - last_token_time.value()).count();
+                    ++stream_latency_count;
+                } else {
+                    first_token_time = now;
+                }
+                last_token_time = now;
                 if (!job.isCancelled()) {
                     original_on_token(chunk);
                 }
@@ -1051,6 +1105,54 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
             backend_->waitForSessionReady(job.session_id);
             notify_cancelled();
             return false;
+        }
+
+        if (!streaming) {
+            if (response.first_token_time.has_value() &&
+                response.last_token_time.has_value() &&
+                response.decode_token_count > 1) {
+                // All three orchestrators capture real per-token IPC timing
+                // internally even for non-streaming jobs (the client-facing
+                // on_token forwarding is gated by `streaming`, the internal
+                // token counting is not). Use it so tokens_per_second below
+                // resolves to computeTokensPerSecond()'s pure-decode-speed
+                // tier instead of the naive total-latency fallback.
+                first_token_time = response.first_token_time;
+                last_token_time = response.last_token_time;
+                token_count = static_cast<std::size_t>(response.decode_token_count);
+            } else if (response.completion_tokens > 0) {
+                // Backend didn't report per-token timing -- fall back to the
+                // naive prefill-inclusive rate (tokens_generated /
+                // total_pipeline_latency_ms), same as before.
+                token_count = static_cast<std::size_t>(response.completion_tokens);
+            }
+        }
+
+        {
+            RequestMetrics metrics;
+            metrics.total_pipeline_latency_ms = MetricsManager::elapsedMs(job_start);
+            if (job.prepared_state) {
+                metrics.preprocessing_time_ms = job.prepared_state->preprocessingTimeMs();
+            }
+            if (first_token_time.has_value()) {
+                metrics.ttft_ms = std::chrono::duration<float, std::milli>(
+                    first_token_time.value() - job_start).count();
+            }
+            if (stream_latency_count > 0) {
+                metrics.stream_latency_ms = stream_latency_sum_ms /
+                    static_cast<float>(stream_latency_count);
+            }
+            std::optional<float> token_generation_time_ms;
+            if (first_token_time.has_value() && last_token_time.has_value()) {
+                token_generation_time_ms = std::chrono::duration<float, std::milli>(
+                    last_token_time.value() - first_token_time.value()).count();
+            }
+            metrics.tokens_per_second = computeTokensPerSecond(
+                token_count,
+                token_generation_time_ms,
+                metrics.ttft_ms,
+                metrics.total_pipeline_latency_ms.value());
+            MetricsManager::getInstance().recordRequest(model_id_, metrics);
         }
 
         const bool post_turn_started = beginPostTurn(job, response);

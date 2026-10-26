@@ -12,6 +12,7 @@
 #include "qai_forge/reasoning/ReasoningBudgetCalculator.h"
 #include "qai_forge/adapters/ModelAdapterFactory.h"
 #include "qai_forge/adapters/ToolCallJsonUtils.h"
+#include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/session/ConversationSession.h"
 #include "qai_forge/utils/ImageUtils.h"
@@ -355,6 +356,7 @@ struct GenieOrchestrator::PreparedState : qai_forge::PreparedGenerationState {
     std::string thinking_end_tag = "</think>";
 
     std::vector<std::vector<uint8_t>> vision_buffers;
+    std::optional<float> preprocessing_time_ms;
 
     json tools = json::array();
 
@@ -368,6 +370,10 @@ struct GenieOrchestrator::PreparedState : qai_forge::PreparedGenerationState {
     // private memory is in use), appended to the rehydrated session by
     // postTurn() before adding the assistant's response.
     json conversation_messages = json::array();
+
+    std::optional<float> preprocessingTimeMs() const override {
+        return preprocessing_time_ms;
+    }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -837,8 +843,10 @@ std::unique_ptr<qai_forge::PreparedGenerationState> GenieOrchestrator::prepare(
     prepared->input_memory = std::move(input_memory);
     prepared->uses_private_memory = uses_private_memory;
     if (is_vlm) {
+        const auto preprocess_start = MetricsManager::now();
         prepared->vision_buffers =
             preprocessImagesToBuffers(request.messages, request.raw_images, request.model);
+        prepared->preprocessing_time_ms = MetricsManager::elapsedMs(preprocess_start);
     }
     prepared->conversation_messages = std::move(post_turn_messages);
 

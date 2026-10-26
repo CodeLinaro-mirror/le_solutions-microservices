@@ -6,6 +6,7 @@
 #include "qai_forge/adapters/ModelAdapterFactory.h"
 #include "qai_forge/adapters/ToolCallJsonUtils.h"
 #include "qai_forge/backend/LiteRTLMBackend.h"
+#include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/reasoning/ReasoningRouter.h"
 #include "qai_forge/utils/Logger.h"
@@ -261,6 +262,10 @@ StandardResponse LiteRTLMOrchestrator::execute(
     bool inference_error = false;
     std::string error_message;
 
+    std::optional<std::chrono::steady_clock::time_point> first_token_time;
+    std::chrono::steady_clock::time_point last_token_time{};
+    int decode_token_count = 0;
+
     // Reasoning routing: only meaningful when the model declares both a
     // think-start and think-end tag. ReasoningRouter's find()-based state
     // machine treats an empty tag as matching at every position, which
@@ -319,6 +324,12 @@ StandardResponse LiteRTLMOrchestrator::execute(
         false,
         [&](const IPCTokenEvent& token) {
             if (token.content.find("__METADATA__:") == 0) return;
+            const auto now = MetricsManager::now();
+            if (!first_token_time.has_value()) {
+                first_token_time = now;
+            }
+            last_token_time = now;
+            ++decode_token_count;
             accumulated_text += token.content;
             ++completion_tokens;
 
@@ -409,6 +420,10 @@ StandardResponse LiteRTLMOrchestrator::execute(
     response.prompt_tokens = static_cast<int>(prompt.size() / 4);
     response.completion_tokens = completion_tokens;
     response.total_tokens = response.prompt_tokens + completion_tokens;
+    response.first_token_time = first_token_time;
+    response.last_token_time = decode_token_count > 0
+        ? std::optional(last_token_time) : std::nullopt;
+    response.decode_token_count = decode_token_count;
     if (!reasoning_text.empty()) response.reasoning_content = reasoning_text;
 
     // Delegate tool-call parsing to the model-family adapter — mirrors

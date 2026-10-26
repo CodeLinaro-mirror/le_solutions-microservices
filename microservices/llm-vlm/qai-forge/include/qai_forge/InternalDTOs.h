@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <string>
 #include <optional>
 #include <vector>
@@ -62,6 +63,9 @@ struct StandardResponse : BaseResponseChunk {
     int prompt_text_tokens = 0;
     int prompt_image_tokens = 0;
     int prompt_audio_tokens = 0;
+    std::optional<std::chrono::steady_clock::time_point> first_token_time;
+    std::optional<std::chrono::steady_clock::time_point> last_token_time;
+    int decode_token_count = 0;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -6,6 +6,7 @@
 #include "qai_forge/orchestration/LlamaCppOrchestrator.h"
 #include "qai_forge/adapters/ModelAdapterFactory.h"
 #include "qai_forge/backend/LlamaCppBackend.h"
+#include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/ImageUtils.h"
 #include "qai_forge/utils/Logger.h"
@@ -367,6 +368,10 @@ StandardResponse LlamaCppOrchestrator::execute(
     int prompt_audio_tokens = 0;
     bool inference_error = false;
     std::string error_message;
+
+    std::optional<std::chrono::steady_clock::time_point> first_token_time;
+    std::chrono::steady_clock::time_point last_token_time{};
+    int decode_token_count = 0;
     std::string error_code;
     int error_http_status = 500;
 
@@ -391,6 +396,12 @@ StandardResponse LlamaCppOrchestrator::execute(
         prepared->presence_penalty,
         prepared->frequency_penalty,
         [&](const IPCTokenEvent& token) {
+            const auto now = MetricsManager::now();
+            if (!first_token_time.has_value()) {
+                first_token_time = now;
+            }
+            last_token_time = now;
+            ++decode_token_count;
             accumulated_text += token.content;
             ++completion_tokens;
             if (!streaming || !on_token ||
@@ -454,6 +465,10 @@ StandardResponse LlamaCppOrchestrator::execute(
     response.prompt_text_tokens = prompt_text_tokens;
     response.prompt_image_tokens = prompt_image_tokens;
     response.prompt_audio_tokens = prompt_audio_tokens;
+    response.first_token_time = first_token_time;
+    response.last_token_time = decode_token_count > 0
+        ? std::optional(last_token_time) : std::nullopt;
+    response.decode_token_count = decode_token_count;
 
     const bool has_tool_call = !tool_call_delimiter.empty() &&
         accumulated_text.find(tool_call_delimiter) != std::string::npos;

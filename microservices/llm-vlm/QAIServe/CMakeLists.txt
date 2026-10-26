@@ -103,6 +103,9 @@ set(SERVER_SOURCES
     # OIP v2 — model discovery (GET /v1/models, GET /v2/models, GET /v2/models/{model})
     src/controllers/ModelsController.cpp
 
+    # Inference metrics (GET /v1/metrics)
+    src/controllers/MetricsController.cpp
+
     # OIP v2 — inference (POST /v2/models/{model}/infer|generate|generate_stream)
     # InferController.cpp already listed above; add OIP parsing helpers
     src/oip/OipDTOs.cpp
