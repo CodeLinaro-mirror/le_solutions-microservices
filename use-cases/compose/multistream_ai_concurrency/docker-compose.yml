@@ -8,8 +8,6 @@ services:
     container_name: qimsdk-multistream-ai-concurrency
     hostname: qimsdk-multistream-ai-concurrency
     restart: always
-    env_file:
-      - /etc/docker/env/qimsdk.env
     volumes:
       - ${HOME}/Downloads/qimsdk_samples:/home/qimsdk/Downloads/qimsdk_samples
     command: >
