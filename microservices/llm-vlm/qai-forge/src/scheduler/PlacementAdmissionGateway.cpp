@@ -80,8 +80,14 @@ std::string providerForModel(const std::string& model_id) {
     if (runtime == "litert_lm") {
         return "litert_lm";
     }
-    if (runtime == "llamacpp" || runtime == "embeddingllamacpp") {
-        return "llamacpp";
+    if (runtime == "embeddingllamacpp") {
+        return "embeddingllamacpp";
+    }
+    if (runtime == "llamacpp") {
+        const auto config =
+            ModelConfigManager::getInstance().getModelConfig(model_id);
+        return config && config->model_type == "embedding"
+            ? "embeddingllamacpp" : "llamacpp";
     }
 
     return "genie";

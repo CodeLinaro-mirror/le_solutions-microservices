@@ -6,6 +6,7 @@
 #include "qai_forge/execution/providers/GenieExecutionProvider.h"
 #include "qai_forge/execution/providers/LiteRtExecutionProvider.h"
 #include "qai_forge/execution/providers/LiteRtLmExecutionProvider.h"
+#include "qai_forge/execution/providers/LlamaCppEmbeddingExecutionProvider.h"
 #include "qai_forge/execution/providers/LlamaCppExecutionProvider.h"
 #include "qai_forge/execution/providers/QnnExecutionProvider.h"
 #include "qai_forge/execution/providers/SnpeExecutionProvider.h"
@@ -18,6 +19,7 @@ ExecutionProviderRegistry ExecutionProviderRegistry::createDefault() {
     registry.registerProvider(std::make_shared<QnnExecutionProvider>());
     registry.registerProvider(std::make_shared<GenieExecutionProvider>());
     registry.registerProvider(std::make_shared<LlamaCppExecutionProvider>());
+    registry.registerProvider(std::make_shared<LlamaCppEmbeddingExecutionProvider>());
     registry.registerProvider(std::make_shared<SnpeExecutionProvider>());
     registry.registerProvider(std::make_shared<LiteRtExecutionProvider>());
     registry.registerProvider(std::make_shared<LiteRtLmExecutionProvider>());

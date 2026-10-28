@@ -98,13 +98,18 @@ void LlamaCppEmbeddingWorkerManager::ensureEmbeddingWorkerRunning(
     int context_size,
     const std::string& pooling_type,
     int threads,
-    const std::string& mmproj_path) {
+    const std::string& mmproj_path,
+    const json& init_options) {
     if (model_id.empty() || model_path.empty() ||
         context_size <= 0 || threads <= 0) {
         throw std::invalid_argument("Invalid embedding worker configuration");
     }
 
-    setInitOptions({
+    if (!init_options.is_object()) {
+        throw std::invalid_argument("Embedding launch options must be an object");
+    }
+    json options = init_options;
+    options.update({
         {"embedding_mode", true},
         {"model_path", model_path},
         {"mmproj_path", mmproj_path},
@@ -114,12 +119,23 @@ void LlamaCppEmbeddingWorkerManager::ensureEmbeddingWorkerRunning(
         {"embedding_shm_fd", shared_memory_.fd()},
         {"embedding_shm_dir_bytes", shared_memory_.dirBytes()}
     });
+    setInitOptions(options);
 
+    const auto expected_selector = options.contains("llamacpp")
+        ? options.at("llamacpp").value("hexagon_devices", "") : std::string{};
     ensureWorkerRunning(model_id, model_path, "",
-        [this] (const json& ready) {
+        [this, expected_selector] (const json& ready) {
             if (!ready.value("embedding_mode", false) ||
                 ready.value("native_dimensions", 0) <= 0) {
                 throw std::runtime_error("Worker did not initialize embedding mode");
+            }
+            if (!expected_selector.empty() &&
+                (ready.value("provider", "") != "llamacpp" ||
+                 !ready.contains("llamacpp") ||
+                 ready.at("llamacpp").value("hexagon_devices", "") !=
+                     expected_selector)) {
+                throw std::runtime_error(
+                    "Embedding worker did not confirm the admitted Hexagon selector");
             }
 
             native_dimensions_ = ready.at("native_dimensions").get<int>();

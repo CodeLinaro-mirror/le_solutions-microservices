@@ -24,8 +24,8 @@ struct EmbeddingEngineConfig {
     bool normalize = true;
     // Optional matching vision projector. Empty preserves text-only inference.
     std::string mmproj_path;
-    int gpu_layers = 0;
-    bool vision_use_gpu = false;
+    // LlamaEmbeddingEngine always requires Hexagon/HTP for main and vision
+    // graphs. Unsupported operations may still execute on CPU.
 };
 
 /** One logical text input. Multiple parts are joined in their given order. */

@@ -90,13 +90,17 @@ std::vector<const resources::ResourceNode*> findNativeTargetResources(
         items.push_back(target_id);
     }
 
+    // The embedding lane has its own execution-provider identity, but uses
+    // the same ggml-hexagon endpoint namespace as generative llama.cpp.
+    const std::string native_provider =
+        provider == "embeddingllamacpp" ? "llamacpp" : provider;
     for (const auto& item : items) {
         const std::string native_target =
-            normalizedNativeTarget(provider, item);
+            normalizedNativeTarget(native_provider, item);
         const resources::ResourceNode* match = nullptr;
         for (const auto* node :
              topology.byKind(resources::ResourceKind::Htp)) {
-            auto it = node->native_ids.find(provider);
+            auto it = node->native_ids.find(native_provider);
             if (it != node->native_ids.end() &&
                 it->second == native_target) {
                 match = node;

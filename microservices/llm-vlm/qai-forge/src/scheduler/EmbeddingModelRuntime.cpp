@@ -226,7 +226,9 @@ void EmbeddingModelRuntime::ensureModelLoaded() {
                 "Embedding placement denied: " + admission.denial_reason);
         }
         placement_reservation_ = std::move(admission.reservation);
-        backend_->loadModel(model_id_);
+        const qai_forge::execution::RuntimeLaunchRequest launch_request{
+            runtime_id_, model_id_, placement_reservation_.plan()};
+        backend_->loadModel(launch_request);
         if (!backend_->isHealthy()) {
             throw std::runtime_error(
                 "Embedding backend is unhealthy after model load");

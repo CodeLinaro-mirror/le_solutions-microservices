@@ -79,7 +79,8 @@ void validateEndpointSelector(const std::string& selector) {
 }
 
 std::optional<std::string> selectedEndpoint(const ExecutionPlan& plan) {
-    if (plan.provider != "llamacpp") {
+    if (plan.provider != "llamacpp" &&
+        plan.provider != "embeddingllamacpp") {
         throw std::invalid_argument(
             "LlamaCppLaunchOptions: expected a llama.cpp execution plan");
     }
@@ -87,7 +88,7 @@ std::optional<std::string> selectedEndpoint(const ExecutionPlan& plan) {
     std::optional<std::string> selected;
     for (const auto& component : plan.components) {
         const auto& target = component.target;
-        if (target.provider != "llamacpp") {
+        if (target.provider != plan.provider) {
             throw std::invalid_argument(
                 "LlamaCppLaunchOptions: plan contains a non-llama.cpp target");
         }
@@ -140,7 +141,7 @@ std::optional<std::string> LlamaCppLaunchOptions::hexagonDevices(
     }
 
     // No topology-confirmed LogicalEndpoint target (defaultPlan() fell back
-    // to BackendAutomatic) — fall through to the raw-probe-derived selector
+    // to BackendAutomatic) â€” fall through to the raw-probe-derived selector
     // LlamaCppExecutionProvider::defaultPlan() stashes on native_options
     // when the topology has no known HTPs at all.
     const auto fallback = plan.native_options.find("hexagon_devices_fallback");

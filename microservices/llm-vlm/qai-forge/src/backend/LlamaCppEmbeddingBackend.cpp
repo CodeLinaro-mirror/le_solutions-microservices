@@ -4,6 +4,7 @@
 #include "qai_forge/backend/LlamaCppEmbeddingBackend.h"
 #include "qai_forge/InternalDTOs.h"
 #include "qai_forge/managers/ModelConfigManager.h"
+#include "qai_forge/execution/LlamaCppLaunchOptions.h"
 #include "qai_forge/worker/LlamaCppEmbeddingWorkerManager.h"
 
 #include <algorithm>
@@ -21,6 +22,25 @@ std::string LlamaCppEmbeddingBackend::name() const {
 }
 
 void LlamaCppEmbeddingBackend::loadModel(const std::string& model_id) {
+    loadModelWithOptions(model_id, nlohmann::ordered_json::object());
+}
+
+void LlamaCppEmbeddingBackend::loadModel(
+    const qai_forge::execution::RuntimeLaunchRequest& request) {
+    if (request.model_id.empty() ||
+        request.runtime_id.model_id != request.model_id) {
+        throw std::invalid_argument(
+            "Embedding launch requires matching runtime and model IDs");
+    }
+    loadModelWithOptions(
+        request.model_id,
+        qai_forge::execution::LlamaCppLaunchOptions::toInitOptions(
+            request.execution_plan));
+}
+
+void LlamaCppEmbeddingBackend::loadModelWithOptions(
+    const std::string& model_id,
+    const nlohmann::ordered_json& init_options) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto config =
         ModelConfigManager::getInstance().getModelConfig(model_id);
@@ -35,7 +55,8 @@ void LlamaCppEmbeddingBackend::loadModel(const std::string& model_id) {
         model_id, config->config_file, std::max(1, config->context_size),
         config->pooling_type,
         static_cast<int>(std::max(1U, std::thread::hardware_concurrency())),
-        config->supports_multimodal_embedding ? config->mmproj_path : "");
+        config->supports_multimodal_embedding ? config->mmproj_path : "",
+        init_options);
     model_id_ = model_id;
 }
 

@@ -45,11 +45,11 @@ ExecutionPlan LlamaCppExecutionProvider::defaultPlan(
     const std::string& /*model_id*/,
     const resources::TopologyRegistry& topology) const {
     ExecutionPlan plan;
-    plan.provider = "llamacpp";
+    plan.provider = id();
 
     ComponentPlacement component;
     component.role = ComponentRole::MainGraph;
-    component.target.provider = "llamacpp";
+    component.target.provider = id();
 
     // Enumerate every HTP the topology knows about into one combined
     // LogicalEndpoint selector. Unlike qnn (one model <-> one physical HTP),

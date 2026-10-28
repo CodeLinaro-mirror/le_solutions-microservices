@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 using json = nlohmann::ordered_json;
 
@@ -226,7 +227,7 @@ int main() {
         sendMessage({{"type", "READY"}});
 
         OutputMemory memory;
-        qai_forge::LlamaEmbeddingEngine engine;
+        std::unique_ptr<qai_forge::LlamaEmbeddingEngine> engine;
 
         try {
             const auto init = readMessage();
@@ -235,7 +236,20 @@ int main() {
                 throw std::invalid_argument("Expected INIT");
             }
 
+            // Apply the admitted provider selector before backend discovery.
+            // Each embedding runtime has its own process, so this does not
+            // mutate the environment of another resident model.
+            if (init.contains("llamacpp")) {
+                const auto selector =
+                    init.at("llamacpp").value("hexagon_devices", "");
+                if (!selector.empty() &&
+                    ::setenv("GGML_HEXAGON_DEVICES", selector.c_str(), 1) != 0) {
+                    throw std::runtime_error("Cannot apply Hexagon device selector");
+                }
+            }
+
             memory.initialize(init);
+            engine = std::make_unique<qai_forge::LlamaEmbeddingEngine>();
 
             qai_forge::EmbeddingEngineConfig config;
             config.model_id     = init.at("model").get<std::string>();
@@ -247,10 +261,13 @@ int main() {
             // Orchestration owns normalize -> truncate -> renormalize.
             config.normalize    = false;
 
-            engine.initialize(config);
+            engine->initialize(config);
 
+            const char* selector = std::getenv("GGML_HEXAGON_DEVICES");
             sendMessage({{"type", "READY"}, {"embedding_mode", true},
-                         {"native_dimensions", engine.nativeDimension()}});
+                         {"provider", "llamacpp"},
+                         {"llamacpp", {{"hexagon_devices", selector ? selector : ""}}},
+                         {"native_dimensions", engine->nativeDimension()}});
         } catch (const std::exception& e) {
             sendMessage({{"type", "ERROR"}, {"message", e.what()}});
             return 1;
@@ -263,7 +280,7 @@ int main() {
                 break;
             }
 
-            sendMessage(execute(engine, memory, command));
+            sendMessage(execute(*engine, memory, command));
         }
 
         return 0;

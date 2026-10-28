@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
 #include "qai_forge/backend/EmbeddingBackendAdapter.h"
+#include "qai_forge/backend/IPlacementAwareEmbeddingBackend.h"
 
 #include <stdexcept>
 #include <utility>
@@ -21,6 +22,16 @@ std::string EmbeddingBackendAdapter::name() const {
 
 void EmbeddingBackendAdapter::loadModel(const std::string& model_id) {
     impl_->loadModel(model_id);
+}
+
+void EmbeddingBackendAdapter::loadModel(
+    const qai_forge::execution::RuntimeLaunchRequest& request) {
+    if (auto* placement_aware =
+            dynamic_cast<IPlacementAwareEmbeddingBackend*>(impl_.get())) {
+        placement_aware->loadModel(request);
+    } else {
+        impl_->loadModel(request.model_id);
+    }
 }
 
 qai_forge::EmbeddingResponse EmbeddingBackendAdapter::embed(

@@ -22,7 +22,8 @@ public:
         int context_size,
         const std::string& pooling_type,
         int threads,
-        const std::string& mmproj_path = "");
+        const std::string& mmproj_path = "",
+        const json& init_options = json::object());
 
     // Sends prepared text and returns native vectors without postprocessing.
     qai_forge::EmbeddingResponse embed(

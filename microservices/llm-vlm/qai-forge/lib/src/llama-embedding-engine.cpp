@@ -4,6 +4,8 @@
 #include "llama-embedding-engine.hpp"
 
 #include <llama.h>
+#include <ggml-backend.h>
+#include <iostream>
 #ifdef QAI_FORGE_EMBEDDING_MTMD
 #include <mtmd.h>
 // Give stb_image functions internal linkage to avoid symbol collisions with
@@ -104,7 +106,35 @@ void LlamaEmbeddingEngine::initialize(
 
     llama_model_params model_params =
         llama_model_default_params();
-    model_params.n_gpu_layers = config.gpu_layers;
+    // GGML_HEXAGON_DEVICES is set from the admitted execution plan before
+    // this process initializes the backend. Use the exposed HTP devices,
+    // rather than independently pinning every embedding runtime to the first.
+    std::vector<ggml_backend_dev_t> selected_devices;
+    ggml_backend_load_all();
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        auto device = ggml_backend_dev_get(i);
+        auto registry = ggml_backend_dev_backend_reg(device);
+        // The pinned ggml-hexagon backend registers as "HTP".
+        if (registry && std::string(ggml_backend_reg_name(registry)) == "HTP") {
+            selected_devices.push_back(device);
+        }
+    }
+    if (selected_devices.empty()) {
+        throw std::runtime_error(
+            "Hexagon is required for embeddings but no HTP device is available");
+    }
+    // MTMD accepts one device; keep its projector on an admitted HTP.
+    const auto hexagon_device = selected_devices.front();
+    const auto device_count = selected_devices.size();
+    selected_devices.push_back(nullptr);
+    model_params.devices = selected_devices.data();
+    model_params.n_gpu_layers = -1;
+    model_params.split_mode = device_count > 1
+        ? LLAMA_SPLIT_MODE_LAYER : LLAMA_SPLIT_MODE_NONE;
+    model_params.main_gpu = 0;
+    std::cerr << "[embedding_config] hexagon_devices=" << device_count
+              << " vision_device=" << ggml_backend_dev_name(hexagon_device)
+              << " requested_layers=all; unsupported operations may use CPU\n";
     model_ = llama_model_load_from_file(
         config.model_path.c_str(), model_params);
     if (!model_) {
@@ -174,7 +204,8 @@ void LlamaEmbeddingEngine::initialize(
             }
 
             auto vision_params = mtmd_context_params_default();
-            vision_params.use_gpu = config.vision_use_gpu;
+            vision_params.use_gpu = true;
+            vision_params.device = hexagon_device;
             vision_params.n_threads = config.threads;
             vision_params.image_max_tokens = 280;
             vision_ = mtmd_init_from_file(config.mmproj_path.c_str(), model_, vision_params);
