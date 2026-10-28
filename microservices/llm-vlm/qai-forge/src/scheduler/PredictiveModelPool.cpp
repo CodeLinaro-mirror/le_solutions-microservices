@@ -82,6 +82,8 @@ PredictiveModelPool::PredictiveModelPool(
              << ", idle_timeout=" << config_.idle_timeout.count() << "ms"
              << ", memory_headroom=" << config_.memory_headroom_mb << "MB"
              << ", max_replicas_per_model=" << config_.max_replicas_per_model);
+
+    reaper_thread_ = std::thread(&PredictiveModelPool::reaperLoop, this);
 }
 
 PredictiveModelPool::~PredictiveModelPool() {
@@ -242,35 +244,51 @@ ModelPoolSnapshot PredictiveModelPool::snapshot() const {
 }
 
 void PredictiveModelPool::stop(bool force) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
 
-    if (shutdown_requested_) {
-        return;
-    }
-
-    shutdown_requested_ = true;
-    if (owns_load_coordinator_) {
-        load_coordinator_->shutdown();
-    }
-    LOG_INFO("[PredictiveModelPool] Stopping pool (force=" << force
-             << ", active_models=" << runtimes_.size() << ")");
-
-    // Stop all runtimes
-    for (auto& [runtime_id, record] : runtimes_) {
-        try {
-            if (record.runtime) {
-                record.runtime->stop(force);
-            }
-        } catch (const std::exception& e) {
-            LOG_ERROR("[PredictiveModelPool] Error stopping runtime for model '"
-                      << runtime_id.model_id << "' replica="
-                      << runtime_id.replica_id << ": " << e.what());
+        if (shutdown_requested_) {
+            return;
         }
+
+        shutdown_requested_ = true;
+        if (owns_load_coordinator_) {
+            load_coordinator_->shutdown();
+        }
+        LOG_INFO("[PredictiveModelPool] Stopping pool (force=" << force
+                 << ", active_models=" << runtimes_.size() << ")");
+
+        // Stop all runtimes
+        for (auto& [runtime_id, record] : runtimes_) {
+            try {
+                if (record.runtime) {
+                    record.runtime->stop(force);
+                }
+            } catch (const std::exception& e) {
+                LOG_ERROR("[PredictiveModelPool] Error stopping runtime for model '"
+                          << runtime_id.model_id << "' replica="
+                          << runtime_id.replica_id << ": " << e.what());
+            }
+        }
+
+        runtimes_.clear();
+        replicas_by_model_.clear();
+        LOG_INFO("[PredictiveModelPool] Pool stopped");
     }
 
-    runtimes_.clear();
-    replicas_by_model_.clear();
-    LOG_INFO("[PredictiveModelPool] Pool stopped");
+    // Signal and join the reaper outside mutex_: the reaper briefly needs
+    // mutex_ itself (to decrement pending_reclaims_) after tearing down each
+    // queued victim, and nothing else can call reserve()/submit() once
+    // shutdown_requested_ is set, so there is no reason to hold the pool
+    // lock across the join.
+    {
+        std::lock_guard<std::mutex> lock(reaper_mutex_);
+        reaper_shutdown_ = true;
+    }
+    reaper_cv_.notify_one();
+    if (reaper_thread_.joinable()) {
+        reaper_thread_.join();
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -302,7 +320,7 @@ bool PredictiveModelPool::ensureCapacityLocked(
     }
 
     if (!at_model_limit &&
-        load_coordinator_->isMemoryTransitionActive()) {
+        (pending_reclaims_ > 0 || load_coordinator_->isMemoryTransitionActive())) {
         LOG_INFO("[PredictiveModelPool] Shared memory is changing; "
                  "deferring admission: model=" << model_id_to_load);
         return true;
@@ -345,12 +363,8 @@ bool PredictiveModelPool::ensureCapacityLocked(
 
     auto it = runtimes_.find(victim_id);
     if (it != runtimes_.end()) {
-        try {
-            it->second.runtime->stop(false);
-        } catch (const std::exception& e) {
-            LOG_ERROR("[PredictiveModelPool] Error stopping runtime during eviction: "
-                      << e.what());
-        }
+        std::unique_ptr<PredictiveModelRuntime> victim =
+            std::move(it->second.runtime);
         runtimes_.erase(it);
         auto bucket_it = replicas_by_model_.find(victim_id.model_id);
         if (bucket_it != replicas_by_model_.end()) {
@@ -362,6 +376,8 @@ bool PredictiveModelPool::ensureCapacityLocked(
                 replicas_by_model_.erase(bucket_it);
             }
         }
+        ++pending_reclaims_;
+        enqueueForTeardown(std::move(victim));
         return ensureCapacityLocked(model_id_to_load);
     }
     return true;
@@ -399,12 +415,8 @@ void PredictiveModelPool::evictIdleModels() {
     for (const auto& runtime_id : to_evict) {
         auto it = runtimes_.find(runtime_id);
         if (it != runtimes_.end()) {
-            try {
-                it->second.runtime->stop(false);
-            } catch (const std::exception& e) {
-                LOG_ERROR("[PredictiveModelPool] Error stopping idle runtime: "
-                          << e.what());
-            }
+            std::unique_ptr<PredictiveModelRuntime> victim =
+                std::move(it->second.runtime);
             runtimes_.erase(it);
             auto bucket_it = replicas_by_model_.find(runtime_id.model_id);
             if (bucket_it != replicas_by_model_.end()) {
@@ -416,6 +428,50 @@ void PredictiveModelPool::evictIdleModels() {
                     replicas_by_model_.erase(bucket_it);
                 }
             }
+            ++pending_reclaims_;
+            enqueueForTeardown(std::move(victim));
+        }
+    }
+}
+
+void PredictiveModelPool::enqueueForTeardown(
+    std::unique_ptr<PredictiveModelRuntime> victim) {
+    if (!victim) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(reaper_mutex_);
+        reaper_queue_.push_back(std::move(victim));
+    }
+    reaper_cv_.notify_one();
+}
+
+void PredictiveModelPool::reaperLoop() {
+    while (true) {
+        std::unique_ptr<PredictiveModelRuntime> victim;
+        {
+            std::unique_lock<std::mutex> lock(reaper_mutex_);
+            reaper_cv_.wait(lock, [this] {
+                return reaper_shutdown_ || !reaper_queue_.empty();
+            });
+            if (reaper_queue_.empty()) {
+                // Shutdown requested and nothing left to drain.
+                return;
+            }
+            victim = std::move(reaper_queue_.front());
+            reaper_queue_.pop_front();
+        }
+
+        try {
+            victim->stop(false);
+        } catch (const std::exception& e) {
+            LOG_ERROR("[PredictiveModelPool] Error stopping evicted runtime: "
+                      << e.what());
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_reclaims_ > 0) {
+            --pending_reclaims_;
         }
     }
 }

@@ -116,6 +116,15 @@ private:
     long availableMemoryMb() const;
     long modelMemoryMb(const std::string& model_id) const;
 
+    /* Background teardown ("reaper") for evicted runtimes — lets eviction
+     * hand off the slow synchronous stop() (worker-process unload IPC +
+     * DSP reclaim sleep) to a dedicated thread instead of running it while
+     * mutex_ is held, so other models' reserve()/submit() calls are never
+     * blocked behind one model's eviction.
+	 */
+    void reaperLoop();
+    void enqueueForTeardown(std::unique_ptr<PredictiveModelRuntime> victim);
+
     WarmModelPoolConfig config_;
     PredictiveBackendFactory factory_;
     ModelRuntimeEvents runtime_events_;
@@ -130,6 +139,18 @@ private:
     // Mirrors WarmModelPool::replicas_by_model_ — see its doc comment.
     std::unordered_map<std::string, std::vector<qai_forge::execution::RuntimeId>>
         replicas_by_model_;
+
+    /* Victims removed from runtimes_ under mutex_ but not yet torn down.
+     * Counted in pending_reclaims_ (guarded by mutex_) so ensureCapacityLocked
+     * can tell admission is still memory-constrained even though the OS
+     * hasn't reflected the pending reclaim(s) yet.
+	 */
+    size_t pending_reclaims_ = 0;
+    std::deque<std::unique_ptr<PredictiveModelRuntime>> reaper_queue_;
+    std::mutex reaper_mutex_;
+    std::condition_variable reaper_cv_;
+    bool reaper_shutdown_ = false;
+    std::thread reaper_thread_;
 };
 
 } // namespace scheduler
