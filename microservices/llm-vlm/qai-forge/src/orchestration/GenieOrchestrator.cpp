@@ -17,6 +17,7 @@
 #include "qai_forge/utils/ImageUtils.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/utils/TokenEstimation.h"
+#include "genai-engine.hpp"  // kGenieContextExceededMarker
 
 #include "minja/minja.hpp"
 #include "minja/chat-template.hpp"
@@ -408,15 +409,17 @@ void GenieOrchestrator::validateRequest(
 // buildContextPrompt — renders the model's own Jinja chat template
 //
 // Folds Slot 1 / 1.25 / 1.5 / 2 / 3 (system prompt, tool-continuation
-// steering, facts, summary) into a single leading system message, because
+// steering, reasoning budget, facts, summary) into a single leading system message, because
 // the real Gemma4 canonical template (and standard HF templates generally)
 // only special-cases messages[0] as "the" system turn — any later
 // role=="system" message renders as its own separate turn instead of being
 // merged, confirmed by direct inspection of the template source.
 //
-// There is no free-text reasoning-budget notice ("use at most N tokens...")
-// here — this template only exposes a boolean `enable_thinking` extra_context
-// variable, with no slot for free-text budget instructions.
+// Slot 1.5 (reasoning budget notification) is rendered as free-text in the
+// system message since the Jinja template only exposes a boolean
+// `enable_thinking` extra_context variable, not a slot for structured budget
+// instructions. The free-text format matches the pre-Jinja behavior to maintain
+// consistency with prior model training/tuning.
 //
 // Slot 4 (session.getHistoryMessages()) and Slot 5 (request.messages, minus
 // any system entries) are appended additively — this relies on the same
@@ -476,6 +479,16 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
             "plain natural language now. Do NOT output another JSON tool "
             "call unless you genuinely need to call a different tool to "
             "fully answer the question.");
+    }
+    // ── Slot 1.5: Budget info (reasoning budget notification) ─────────────────
+    if (thinking_budget > 0 && answer_budget > 0) {
+        std::ostringstream budget_msg;
+        budget_msg << "[Reasoning Budget]: Use at most " << thinking_budget
+                   << " tokens for internal thinking and reserve " << answer_budget
+                   << " tokens for the final answer. Stop thinking when the "
+                   << "thinking budget is used. Do not mention this budget in "
+                   << "the final answer.";
+        append_sys(budget_msg.str());
     }
     std::string facts_text = session.formatFacts();
     if (!facts_text.empty()) {
@@ -786,6 +799,21 @@ StandardResponse GenieOrchestrator::executeBlockingPrepared(
     backend.resetKvAsync(info.session_id);
 
     if (had_error) {
+        if (error_msg == kGenieContextExceededMarker) {
+            const int context_size =
+                ModelConfigManager::getInstance().getContextSize(info.model_id);
+            LOG_ERROR("[GenieOrchestrator] Blocking inference hit context "
+                      "limit: model=" << info.model_id
+                      << " session=" << info.session_id
+                      << " context_size=" << context_size);
+            throw GenAIException(
+                GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED,
+                "The conversation has exceeded this model's " +
+                    std::to_string(context_size) + "-token context window. "
+                    "Reduce the conversation history or start a new "
+                    "conversation.",
+                400);
+        }
         LOG_ERROR("[GenieOrchestrator] Blocking inference failed: model="
                   << info.model_id << " session=" << info.session_id
                   << " message=\"" << error_msg << "\"");
@@ -1004,6 +1032,21 @@ StandardResponse GenieOrchestrator::executeStreamingPrepared(
     backend.resetKvAsync(info.session_id);
 
     if (had_error) {
+        if (error_msg == kGenieContextExceededMarker) {
+            const int context_size =
+                ModelConfigManager::getInstance().getContextSize(info.model_id);
+            LOG_ERROR("[GenieOrchestrator] Streaming inference hit context "
+                      "limit: model=" << info.model_id
+                      << " session=" << info.session_id
+                      << " context_size=" << context_size);
+            throw GenAIException(
+                GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED,
+                "The conversation has exceeded this model's " +
+                    std::to_string(context_size) + "-token context window. "
+                    "Reduce the conversation history or start a new "
+                    "conversation.",
+                400);
+        }
         LOG_ERROR("[GenieOrchestrator] Streaming inference failed: model="
                   << info.model_id << " session=" << info.session_id
                   << " message=\"" << error_msg << "\"");
@@ -1351,6 +1394,15 @@ void GenieOrchestrator::postTurnProcessing(
     constexpr float kEvictionTarget       = 0.60f;  // evict down to 60% of budget
     constexpr float kSummarySizeRatio     = 0.20f;  // summary = 20% of input budget
     constexpr int   kSafetyMargin         = 64;
+    // Eviction uses "chars / kCharsPerToken" instead of a real tokenizer.
+    // Matches the same 4:1 ratio TokenEstimation.h's shared heuristic uses
+    // elsewhere in qai-forge. Model replies in this codebase are markdown-
+    // and emoji-heavy (headers, bullets, bold markers, emoji), which a real
+    // BPE tokenizer splits more densely than a flat 4:1 ratio accounts for,
+    // so eviction can fire later than the engine's real token usage would
+    // warrant — retune (or replace with real tokenization) if that under-
+    // triggering becomes a problem in practice.
+    constexpr int   kCharsPerToken        = 4;
 
     auto& config_mgr = ModelConfigManager::getInstance();
     int context_size = config_mgr.getContextSize(model_id);
@@ -1373,10 +1425,10 @@ void GenieOrchestrator::postTurnProcessing(
         if (message.value("role", "") == "system") {
             continue;
         }
-        current_tokens += static_cast<int>(messageText(message).size() / 4) + 4;
+        current_tokens += static_cast<int>(messageText(message).size() / kCharsPerToken) + 4;
         if (message.contains("tool_calls")) {
             current_tokens += static_cast<int>(
-                message["tool_calls"].dump().size() / 4);
+                message["tool_calls"].dump().size() / kCharsPerToken);
         }
     }
 
@@ -1417,10 +1469,10 @@ void GenieOrchestrator::postTurnProcessing(
             }
             eviction_batch.push_back(message);
             const std::string content = messageText(message);
-            remaining_tokens -= static_cast<int>(content.size() / 4) + 4;
+            remaining_tokens -= static_cast<int>(content.size() / kCharsPerToken) + 4;
             if (message.contains("tool_calls")) {
                 remaining_tokens -= static_cast<int>(
-                    message["tool_calls"].dump().size() / 4);
+                    message["tool_calls"].dump().size() / kCharsPerToken);
             }
         }
         index = group_end;

@@ -9,13 +9,19 @@
 
 #include <algorithm>
 #include <cctype>
+#include <sstream>
 #include <utility>
+#include <vector>
 
 namespace TokenBudgetUtils {
 namespace {
 
 using json = TokenBudgetJson;
 
+// nlohmann::json's .value(key, default) only falls back to `default` when
+// the key is absent — if the key is present but explicitly null,
+// .value<std::string>() throws json::type_error.302. This helper treats an
+// explicit null the same as an absent key.
 std::string getStringOrDefault(const json& obj,
                                 const std::string& key,
                                 const std::string& def = "") {
@@ -46,6 +52,27 @@ std::string formatTemplate(const std::string& templ,
     result = replaceAll(result, "{cap}", std::to_string(cap));
     result = replaceAll(result, "{requested}", std::to_string(requested));
     return result;
+}
+
+std::string contentText(const json& content) {
+    if (content.is_string()) {
+        return content.get<std::string>();
+    }
+    if (!content.is_array()) {
+        return content.is_null() ? std::string() : content.dump();
+    }
+
+    std::ostringstream oss;
+    for (const auto& part : content) {
+        if (!part.is_object()) {
+            continue;
+        }
+        std::string type = part.value("type", "");
+        if (type == "text" || type == "input_text" || type == "output_text") {
+            oss << part.value("text", "");
+        }
+    }
+    return oss.str();
 }
 
 json normalizeContentParts(const json& messages) {
@@ -93,17 +120,69 @@ json normalizeContentParts(const json& messages) {
     return normalized;
 }
 
+void appendMessages(std::vector<json>& destination, const json& messages) {
+    if (!messages.is_array()) {
+        return;
+    }
+    for (const auto& message : messages) {
+        if (message.is_object()) {
+            destination.push_back(message);
+        }
+    }
+}
+
+std::vector<json> cleanMessages(const std::vector<json>& messages) {
+    std::vector<json> clean;
+    clean.reserve(messages.size());
+    for (const auto& message : messages) {
+        json clean_message = json::object();
+        for (const auto& [key, value] : message.items()) {
+            if (key.empty() || key[0] != '_') {
+                clean_message[key] = value;
+            }
+        }
+        clean.push_back(std::move(clean_message));
+    }
+    return clean;
+}
+
+int estimate_image_tokens(const json& content) {
+    if (!content.is_array()) {
+        return 0;
+    }
+
+    int total = 0;
+    for (const auto& part : content) {
+        if (!part.is_object()) {
+            continue;
+        }
+        std::string type = part.value("type", "");
+        if (type == "image_url" || type == "input_image") {
+            total += ResponsesConstants::IMAGE_TOKEN_COST;
+        }
+    }
+    return total;
+}
+
+int estimate_image_tokens_for_messages(const json& messages) {
+    if (!messages.is_array()) {
+        return 0;
+    }
+
+    int total = 0;
+    for (const auto& message : messages) {
+        if (!message.is_object() || !message.contains("content")) {
+            continue;
+        }
+        total += estimate_image_tokens(message["content"]);
+    }
+    return total;
+}
+
 int combined_tool_response_tokens(const json& ancestor_messages,
                                   const json& current_messages) {
     return estimate_tool_response_tokens(ancestor_messages)
         + estimate_tool_response_tokens(current_messages);
-}
-
-int estimate_message_content_tokens(const json& message) {
-    if (!message.is_object() || !message.contains("content")) {
-        return 0;
-    }
-    return estimate_multimodal_content_tokens(message["content"]);
 }
 
 } // namespace
@@ -160,7 +239,7 @@ int estimate_tool_response_tokens(const json& messages) {
             continue;
         }
 
-        bool is_tool = message.value("role", "") == "tool"
+        bool is_tool = getStringOrDefault(message, "role", "") == "tool"
             || message.value("type", "") == "function_call_output";
         if (!is_tool) {
             continue;
@@ -177,7 +256,7 @@ int estimate_tool_response_tokens(const json& messages) {
     return total;
 }
 
-static int estimate_prompt_tokens(
+std::string render_candidate_prompt(
     const std::string& model,
     const json& ancestor_messages,
     const json& current_messages,
@@ -191,61 +270,129 @@ static int estimate_prompt_tokens(
     }
     const auto& adapter = ModelAdapterFactory::getAdapter(model);
 
-    int total = ResponsesConstants::MESSAGE_OVERHEAD_TOKENS;
     std::string system_content =
         adapter.buildSystemPrompt(chat_template, instructions, tools);
-    if (!system_content.empty()) {
-        total += ResponsesConstants::MESSAGE_OVERHEAD_TOKENS
-            + estimate_tokens(system_content);
-    }
 
-    json normalized_ancestor_messages =
-        normalizeContentParts(ancestor_messages);
-    if (normalized_ancestor_messages.is_array()) {
-        for (const auto& message : normalized_ancestor_messages) {
-            if (!message.is_object()) {
-                continue;
-            }
-            std::string role = message.value("role", "");
-            if (role != "user" && role != "assistant") {
-                continue;
-            }
-            total += ResponsesConstants::MESSAGE_OVERHEAD_TOKENS
-                + estimate_message_content_tokens(message);
-        }
-    }
+    std::vector<json> history;
+    appendMessages(history, normalizeContentParts(ancestor_messages));
+    std::vector<json> cleaned_history = cleanMessages(history);
 
     json processed_current =
         adapter.preprocessVision(normalizeContentParts(current_messages), chat_template);
+
+    // Prefer rendering through the model's own Jinja chat template — the
+    // same path GenieOrchestrator::buildContextPrompt() uses for real
+    // generation (qai-forge "migrage prompt buiding to use jinja template
+    // for GenIE") — so this budget estimate reflects the actual prompt
+    // overhead sent to the model instead of a generic prefix/suffix guess
+    // that can drift arbitrarily far from it for jinja-template models.
+    json jinja_messages = json::array();
+    if (!system_content.empty()) {
+        jinja_messages.push_back({{"role", "system"}, {"content", system_content}});
+    }
+    for (const auto& message : cleaned_history) {
+        std::string role = getStringOrDefault(message, "role", "");
+        std::string content = message.contains("content")
+            ? contentText(message["content"])
+            : std::string();
+        if (role == "user" || role == "assistant") {
+            jinja_messages.push_back({{"role", role}, {"content", content}});
+        }
+    }
+    if (processed_current.is_array()) {
+        for (const auto& message : processed_current) {
+            if (!message.is_object()) {
+                continue;
+            }
+            std::string role = getStringOrDefault(message, "role", "");
+            std::string content = message.contains("content")
+                ? contentText(message["content"])
+                : std::string();
+            if (role == "user") {
+                jinja_messages.push_back({{"role", "user"}, {"content", content}});
+            } else if (role == "tool") {
+                jinja_messages.push_back({{"role", "user"},
+                    {"content", adapter.formatToolResponse(json::array({message}))}});
+            }
+        }
+    }
+    // For models that support thinking, include Slot 1.5 (reasoning budget
+    // notification) in the pre-flight estimation so the token count matches
+    // what GenieOrchestrator::buildContextPrompt() will actually generate.
+    bool model_supports_thinking = config_mgr.supportsThinking(model);
+    auto jinja_prompt = config_mgr.renderJinjaPromptForEstimation(
+        model, jinja_messages, tools, /*enable_thinking=*/model_supports_thinking);
+    if (jinja_prompt.has_value()) {
+        return *jinja_prompt;
+    }
+
+    // Fall back to the legacy prefix/suffix format for bundles with no
+    // usable Jinja chat template.
+    std::string system_prefix =
+        chat_template.value("system_prefix", "<|system|>\n");
+    std::string system_suffix =
+        chat_template.value("system_suffix", "\n");
+    std::string user_prefix =
+        chat_template.value("user_prefix", "<|user|>\n");
+    std::string user_suffix =
+        chat_template.value("user_suffix", "\n");
+    std::string assistant_prefix =
+        chat_template.value("assistant_prefix", "<|assistant|>\n");
+    std::string assistant_suffix =
+        chat_template.value("assistant_suffix", "\n");
+
+    std::ostringstream prompt;
+    if (!system_content.empty()) {
+        prompt << system_prefix << system_content << system_suffix;
+    }
+
+    for (const auto& message : cleaned_history) {
+        std::string role = getStringOrDefault(message, "role", "");
+        std::string content = message.contains("content")
+            ? contentText(message["content"])
+            : std::string();
+        if (role == "user") {
+            prompt << user_prefix << content << user_suffix;
+        } else if (role == "assistant") {
+            prompt << assistant_prefix << content << assistant_suffix;
+        }
+    }
+
     if (processed_current.is_array()) {
         for (const auto& message : processed_current) {
             if (!message.is_object()) {
                 continue;
             }
 
-            std::string role = message.value("role", "");
+            std::string role = getStringOrDefault(message, "role", "");
+            std::string content = message.contains("content")
+                ? contentText(message["content"])
+                : std::string();
             if (role == "user") {
-                total += ResponsesConstants::MESSAGE_OVERHEAD_TOKENS
-                    + estimate_message_content_tokens(message);
+                prompt << user_prefix << content << user_suffix;
             } else if (role == "tool") {
-                total += ResponsesConstants::MESSAGE_OVERHEAD_TOKENS
-                    + estimate_tokens(
-                        adapter.formatToolResponse(json::array({message})));
+                prompt << user_prefix
+                       << adapter.formatToolResponse(json::array({message}))
+                       << user_suffix;
             }
         }
     }
 
-    return total;
+    prompt << assistant_prefix;
+    return prompt.str();
 }
 
-static int count_input_tokens(
+int count_input_tokens(
     const std::string& model,
     const json& ancestor_messages,
     const json& current_messages,
     const std::string& instructions,
     const json& tools) {
-    return estimate_prompt_tokens(
+    std::string prompt = render_candidate_prompt(
         model, ancestor_messages, current_messages, instructions, tools);
+    return estimate_tokens(prompt)
+        + estimate_image_tokens_for_messages(ancestor_messages)
+        + estimate_image_tokens_for_messages(current_messages);
 }
 
 ContextBudgetResult resolve_context_budget(

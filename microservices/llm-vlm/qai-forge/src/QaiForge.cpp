@@ -665,12 +665,29 @@ private:
         const std::string tool_chain_id = context.tool_chain_id;
         // OrchestratorAdapter::createJob() owns beginning the
         // conversation-memory turn and aborting it if prepare() throws.
+        //
+        // createGenerativeOrchestratorForModel() returns a fresh, unpooled
+        // OrchestratorAdapter — a different instance from the one
+        // WarmModelPool::getOrCreateRuntimeLocked() attaches
+        // memory_coordinator_ to when the model's RuntimePair is built (and
+        // which ModelRuntime later uses for execute()/createPostTurnTask()).
+        // Without attaching here too, this instance's coordinator_ stays
+        // null, so OrchestratorAdapter::createJob()'s wants_memory is always
+        // false, job.memory_turn never gets set, and createPostTurnTask()
+        // then always skips post-turn summarization/eviction — for every
+        // request, not just this one. memory_coordinator_ is the same
+        // scheduler-wide ConversationMemoryCoordinator instance
+        // WarmModelPool holds (both come from
+        // InferenceScheduler::memoryCoordinator()), so beginTurn() here and
+        // beginPostTurn()/completeStructural() later against the pooled
+        // adapter operate on consistent turn bookkeeping.
         try {
-            scheduler::GenerativeJobPtr job =
+            auto orchestrator =
                 BackendFactory::createGenerativeOrchestratorForModel(
-                    model_id)
-                    ->createJob(
-                        std::move(context), std::move(callbacks));
+                    model_id);
+            orchestrator->attachMemoryCoordinator(memory_coordinator_);
+            scheduler::GenerativeJobPtr job = orchestrator->createJob(
+                std::move(context), std::move(callbacks));
             wrapCallbacks(*job);
             return job;
         } catch (...) {

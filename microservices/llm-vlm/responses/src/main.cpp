@@ -24,6 +24,11 @@ int main() {
     const char* port_env = std::getenv("RESPONSES_PORT");
     int port = port_env ? std::stoi(port_env) : 9002;
 
+    // Read max body size from env (bytes). Default 16 MB — large enough for
+    // base64-encoded image inputs on the vision-model endpoints.
+    const char* body_size_env = std::getenv("RESPONSES_MAX_BODY_SIZE");
+    size_t max_body_size = body_size_env ? std::stoull(body_size_env) : 16ULL * 1024 * 1024;
+
     std::cout << "[main] Starting GenAI Responses API server on port " << port << std::endl;
 
     // Step 3: Configure and run the Drogon HTTP server
@@ -33,6 +38,7 @@ int main() {
         .addListener("0.0.0.0", port)
         .setThreadNum(4)
         .setMaxConnectionNum(1000)
+        .setClientMaxBodySize(max_body_size)
         .registerBeginningAdvice([]() {
             // ── Step 3a: Scan model bundles ───────────────────────────────────
             // ModelConfigManager is a lazy singleton — validateModel() always

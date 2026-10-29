@@ -270,6 +270,64 @@ std::string render_candidate_prompt(
     }
     const auto& adapter = ModelAdapterFactory::getAdapter(model);
 
+    std::string system_content =
+        adapter.buildSystemPrompt(chat_template, instructions, tools);
+
+    std::vector<json> history;
+    appendMessages(history, normalizeContentParts(ancestor_messages));
+    std::vector<json> cleaned_history = cleanMessages(history);
+
+    json processed_current =
+        adapter.preprocessVision(normalizeContentParts(current_messages), chat_template);
+
+    // Prefer rendering through the model's own Jinja chat template — the
+    // same path GenieOrchestrator::buildContextPrompt() uses for real
+    // generation (qai-forge "migrage prompt buiding to use jinja template
+    // for GenIE") — so this budget estimate reflects the actual prompt
+    // overhead sent to the model instead of a generic prefix/suffix guess
+    // that can drift arbitrarily far from it for jinja-template models.
+    json jinja_messages = json::array();
+    if (!system_content.empty()) {
+        jinja_messages.push_back({{"role", "system"}, {"content", system_content}});
+    }
+    for (const auto& message : cleaned_history) {
+        std::string role = getStringOrDefault(message, "role", "");
+        std::string content = message.contains("content")
+            ? contentText(message["content"])
+            : std::string();
+        if (role == "user" || role == "assistant") {
+            jinja_messages.push_back({{"role", role}, {"content", content}});
+        }
+    }
+    if (processed_current.is_array()) {
+        for (const auto& message : processed_current) {
+            if (!message.is_object()) {
+                continue;
+            }
+            std::string role = getStringOrDefault(message, "role", "");
+            std::string content = message.contains("content")
+                ? contentText(message["content"])
+                : std::string();
+            if (role == "user") {
+                jinja_messages.push_back({{"role", "user"}, {"content", content}});
+            } else if (role == "tool") {
+                jinja_messages.push_back({{"role", "user"},
+                    {"content", adapter.formatToolResponse(json::array({message}))}});
+            }
+        }
+    }
+    // For models that support thinking, include Slot 1.5 (reasoning budget
+    // notification) in the pre-flight estimation so the token count matches
+    // what GenieOrchestrator::buildContextPrompt() will actually generate.
+    bool model_supports_thinking = config_mgr.supportsThinking(model);
+    auto jinja_prompt = config_mgr.renderJinjaPromptForEstimation(
+        model, jinja_messages, tools, /*enable_thinking=*/model_supports_thinking);
+    if (jinja_prompt.has_value()) {
+        return *jinja_prompt;
+    }
+
+    // Fall back to the legacy prefix/suffix format for bundles with no
+    // usable Jinja chat template.
     std::string system_prefix =
         chat_template.value("system_prefix", "<|system|>\n");
     std::string system_suffix =
@@ -283,17 +341,12 @@ std::string render_candidate_prompt(
     std::string assistant_suffix =
         chat_template.value("assistant_suffix", "\n");
 
-    std::string system_content =
-        adapter.buildSystemPrompt(chat_template, instructions, tools);
-
     std::ostringstream prompt;
     if (!system_content.empty()) {
         prompt << system_prefix << system_content << system_suffix;
     }
 
-    std::vector<json> history;
-    appendMessages(history, normalizeContentParts(ancestor_messages));
-    for (const auto& message : cleanMessages(history)) {
+    for (const auto& message : cleaned_history) {
         std::string role = getStringOrDefault(message, "role", "");
         std::string content = message.contains("content")
             ? contentText(message["content"])
@@ -305,8 +358,6 @@ std::string render_candidate_prompt(
         }
     }
 
-    json processed_current =
-        adapter.preprocessVision(normalizeContentParts(current_messages), chat_template);
     if (processed_current.is_array()) {
         for (const auto& message : processed_current) {
             if (!message.is_object()) {

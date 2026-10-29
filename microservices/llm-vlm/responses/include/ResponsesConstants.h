@@ -10,7 +10,7 @@ constexpr const char* DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant.";
 constexpr double TOKENS_PER_WORD = 1.3;
 constexpr int IMAGE_TOKEN_COST = 765;
 constexpr int MESSAGE_OVERHEAD_TOKENS = 4;
-constexpr int MAX_COMPLETION_SAFETY_MARGIN = 64;
+constexpr int MAX_COMPLETION_SAFETY_MARGIN = 256;
 constexpr int MIN_USEFUL_COMPLETION_TOKENS = 64;
 
 constexpr const char* ERROR_CODE_CONTEXT_LENGTH_EXCEEDED =

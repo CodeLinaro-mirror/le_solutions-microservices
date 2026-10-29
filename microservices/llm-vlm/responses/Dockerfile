@@ -8,6 +8,7 @@ ARG BUILD_LITERT_LM=true
 ARG BUILD_LLAMACPP=false
 ARG QAIRT_SDK_VERSION=2.48.0.260626
 ARG BUILD_GENIE=true
+ARG BUILD_QNN=true
 # ─────────────────────────────────────────────────────────────────────────────
 # responses/Dockerfile — builds the Responses API server image.
 #
@@ -359,6 +360,7 @@ COPY qai-forge /build/qai-forge
 
 ARG BUILD_LLAMACPP
 ARG BUILD_GENIE
+ARG BUILD_QNN
 
 # Pins to the aarch64 cross compiler; falls back to the system compiler on
 # a native arm64 build host (same BUILD_ARCH gate as QAIServe/Dockerfile).
@@ -377,6 +379,8 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
         -DSTB_SOURCE_DIR=${STB_SRC_DIR} \
         -DMINJA_SOURCE_DIR=${MINJA_SRC_DIR} \
         -DQAI_FORGE_BUILD_GENIE=${BUILD_GENIE} \
+        -DQNN_INCLUDE_PATH=/usr/include \
+        -DQAI_FORGE_BUILD_QNN=${BUILD_QNN} \
         -DQAI_FORGE_BUILD_LITERT_LM=${BUILD_LITERT_LM} \
         -DLITERT_LM_INCLUDE_PATH=/usr/include \
         -DQAI_FORGE_BUILD_LLAMACPP=${BUILD_LLAMACPP} \
@@ -394,7 +398,7 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
     if [ "${BUILD_ARCH}" = "arm64" ]; then \
         CROSS_CMAKE_ARGS=""; \
     else \
-        CROSS_CMAKE_ARGS="-DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++"; \
+        CROSS_CMAKE_ARGS="-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++"; \
     fi && \
     cmake -S /build/responses -B /build/responses/build \
         ${CROSS_CMAKE_ARGS} \

@@ -47,3 +47,14 @@ struct ImageBuffer {
 // upstream request is non-streaming.
 using TokenCallback = std::function<void(const std::string& token,
                                           const std::string& finish_reason)>;
+
+// ── Context-exceeded marker ───────────────────────────────────────────────────
+// Thrown by LlmEngine::generate()/VlmEngine::execute() (as the message of a
+// std::runtime_error) when the GenIE SDK reports
+// GENIE_STATUS_WARNING_CONTEXT_EXCEEDED. The worker subprocess forwards this
+// string verbatim as the IPC ERROR event's message; the orchestrator process
+// (a different binary, over IPC — can't share this header) matches on this
+// exact literal to distinguish a context overflow from a generic inference
+// failure and map it to a 400 context_length_exceeded response. Keep the
+// literal in sync with GenieOrchestrator.cpp if it ever changes.
+constexpr const char* kGenieContextExceededMarker = "GENAI_CONTEXT_EXCEEDED";

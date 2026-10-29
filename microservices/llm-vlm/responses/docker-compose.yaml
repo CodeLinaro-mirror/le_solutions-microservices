@@ -33,13 +33,13 @@ services:
         BUILD_LITERT_LM: "true"
         BUILD_LLAMACPP: "false"  # Set to "true" to enable llama.cpp backend
         BUILD_GENIE: "true"
+        BUILD_QNN: "true"  # Needed for real HTP topology auto-probing (see below)
     ports:
       - "${RESPONSES_PORT:-9002}:${RESPONSES_PORT:-9002}"
 
     # DSP/DMA device access — GIDs are detected dynamically at startup
     devices:
       - /dev/dma_heap/system
-      - /dev/dma_heap/qcom,system
       - /dev/fastrpc-cdsp
       - /dev/fastrpc-cdsp1
 
@@ -82,9 +82,26 @@ services:
       - DSP_RECLAIM_DELAY_MS=${DSP_RECLAIM_DELAY_MS:-2000}
       - GENAI_WORKER_ACTIVE_TIMEOUT=${GENAI_WORKER_ACTIVE_TIMEOUT:-600}
 
+      # FastRPC/Hexagon DSP access — common to any DSP-backed backend
+      # (GenIE/QNN HTP, llama.cpp/ggml-hexagon); read by the Hexagon SDK's
+      # own FastRPC runtime (libadsprpc.so/libcdsprpc.so), not by our code.
+      - ADSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
+      - CDSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
+
+      # QNN HTP backend used by GenIE for physical device placement.
+      # QAI_FORGE_PLATFORM is unset by default so the real QnnTopologyProbe
+      # (requires BUILD_QNN=true at build time, see build args above)
+      # auto-detects this board's HTP topology via the QNN API at startup —
+      # this image is meant to run on different Qualcomm boards, so no
+      # chipset name should be hardcoded here. Only set QAI_FORGE_PLATFORM
+      # to force a built-in preset (iq9|ventunoq) if auto-probing fails on
+      # a specific board.
+      - QAI_FORGE_PLATFORM=${QAI_FORGE_PLATFORM:-}
+      - QNN_BACKEND_LIB=/usr/lib/libQnnHtp.so
+      - QNN_SYS_LIB=/usr/lib/libQnnSystem.so
+
       # llama.cpp backend configuration (when BUILD_LLAMACPP=true)
       - LLAMACPP_SERVER_BINARY=/usr/bin/llama-server
-      - ADSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
       - GGML_HEXAGON_MULTI_DEVICE=1
       - GGML_LOG_LEVEL=${GGML_LOG_LEVEL:-1}
       - LLAMACPP_SOCKET_TIMEOUT_SEC=${LLAMACPP_SOCKET_TIMEOUT_SEC:-180}

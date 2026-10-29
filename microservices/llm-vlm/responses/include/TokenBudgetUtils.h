@@ -31,6 +31,20 @@ int estimate_multimodal_content_tokens(const TokenBudgetJson& content);
 
 int estimate_tool_response_tokens(const TokenBudgetJson& messages);
 
+std::string render_candidate_prompt(
+    const std::string& model,
+    const TokenBudgetJson& ancestor_messages,
+    const TokenBudgetJson& current_messages,
+    const std::string& instructions,
+    const TokenBudgetJson& tools);
+
+int count_input_tokens(
+    const std::string& model,
+    const TokenBudgetJson& ancestor_messages,
+    const TokenBudgetJson& current_messages,
+    const std::string& instructions,
+    const TokenBudgetJson& tools);
+
 ContextBudgetResult resolve_context_budget(
     const std::string& model,
     const TokenBudgetJson& ancestor_messages,

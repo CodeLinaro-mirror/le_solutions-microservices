@@ -528,8 +528,12 @@ void VlmEngine::generate(const std::string& prompt,
     GeniePipeline_reset(m_impl->pipeline_handle);
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
-    if (exec_status != GENIE_STATUS_SUCCESS &&
-        exec_status != GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+    if (exec_status == GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+        // See kGenieContextExceededMarker in genai-engine.hpp — surfaced as an
+        // IPC ERROR (not swallowed as success) so the orchestrator can map it
+        // to a proper context_length_exceeded response.
+        throw std::runtime_error(kGenieContextExceededMarker);
+    } else if (exec_status != GENIE_STATUS_SUCCESS) {
         throw std::runtime_error("[VlmEngine] Pipeline execution failed: " +
                                   std::to_string(exec_status));
     }

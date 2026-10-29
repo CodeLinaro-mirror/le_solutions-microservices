@@ -321,8 +321,12 @@ void LlmEngine::generate(const std::string& prompt,
 
     if (status == GENIE_STATUS_WARNING_ABORTED) {
         std::cout << "[LlmEngine] Query aborted\n";
-    } else if (status != GENIE_STATUS_SUCCESS &&
-               status != GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+    } else if (status == GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+        // Surfaced as an IPC ERROR (not swallowed as success) so the
+        // orchestrator can map it to a proper context_length_exceeded
+        // response instead of silently returning an empty completion.
+        throw std::runtime_error(kGenieContextExceededMarker);
+    } else if (status != GENIE_STATUS_SUCCESS) {
         throw std::runtime_error("[LlmEngine] GenieDialog_query failed: " +
                                   std::to_string(status));
     }
