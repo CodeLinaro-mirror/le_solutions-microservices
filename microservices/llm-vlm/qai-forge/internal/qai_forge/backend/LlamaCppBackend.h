@@ -114,6 +114,7 @@ public:
         int top_k,
         float presence_penalty,
         float frequency_penalty,
+        float repetition_penalty,
         std::function<void(const IPCTokenEvent&)> on_token,
         std::function<void(const IPCDoneEvent&)> on_done,
         std::function<void(const IPCErrorEvent&)> on_error,

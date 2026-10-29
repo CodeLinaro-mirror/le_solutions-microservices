@@ -118,6 +118,9 @@ struct VlmCallbackCtx {
     std::mutex          mtx;
     std::condition_variable cv;
     bool                done = false;
+    int  max_tokens           = 0;
+    int  emitted_token_count  = 0;
+    bool length_limit_reached = false;
 };
 
 static Genie_Status_t vlmTextCallback(
@@ -133,14 +136,23 @@ static Genie_Status_t vlmTextCallback(
 
     std::string token = responseStr ? responseStr : "";
 
+    if (!ctx->length_limit_reached && !is_end && !token.empty()) {
+        ctx->emitted_token_count++;
+    }
+    if (!ctx->length_limit_reached && ctx->max_tokens > 0 &&
+        ctx->emitted_token_count >= ctx->max_tokens && !is_end) {
+        ctx->length_limit_reached = true;
+    }
+
     if (is_end) {
-        (*ctx->callback)(token, "stop");
+        (*ctx->callback)(ctx->length_limit_reached ? std::string() : token,
+                          ctx->length_limit_reached ? "length" : "stop");
         {
             std::lock_guard<std::mutex> lock(ctx->mtx);
             ctx->done = true;
         }
         ctx->cv.notify_one();
-    } else if (!token.empty()) {
+    } else if (!token.empty() && !ctx->length_limit_reached) {
         (*ctx->callback)(token, "");
     }
 
@@ -502,6 +514,7 @@ void VlmEngine::generate(const std::string& prompt,
     VlmCallbackCtx ctx;
     ctx.callback = &callback;
     ctx.done = false;
+    ctx.max_tokens = config.max_tokens;
 
     Genie_Status_t exec_status = GENIE_STATUS_SUCCESS;
     try {

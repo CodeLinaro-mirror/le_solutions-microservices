@@ -114,6 +114,7 @@ struct CreateChatCompletionRequest {
     std::optional<int> top_k;
     std::optional<float> frequency_penalty;
     std::optional<float> presence_penalty;
+    std::optional<float> repetition_penalty;
     std::optional<json> tools;
     std::optional<std::string> user;
 
@@ -158,6 +159,8 @@ struct CreateChatCompletionRequest {
             req.frequency_penalty = j["frequency_penalty"].get<float>();
         if (j.contains("presence_penalty") && !j["presence_penalty"].is_null())
             req.presence_penalty = j["presence_penalty"].get<float>();
+        if (j.contains("repetition_penalty") && !j["repetition_penalty"].is_null())
+            req.repetition_penalty = j["repetition_penalty"].get<float>();
         if (j.contains("tools") && !j["tools"].is_null())
             req.tools = j["tools"];
         if (j.contains("user") && !j["user"].is_null())

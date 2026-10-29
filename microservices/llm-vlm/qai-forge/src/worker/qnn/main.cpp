@@ -361,11 +361,19 @@ int main() {
 
                 const auto runtime_id = msg.value("runtime_id", json::object());
                 if (!runtime_id.is_object() ||
-                    runtime_id.value("model_id", "") != model_id ||
+                    !runtime_id.contains("model_id") ||
+                    !runtime_id["model_id"].is_string() ||
+                    runtime_id["model_id"].get<std::string>().empty() ||
                     !runtime_id.contains("replica_id") ||
                     !runtime_id["replica_id"].is_number_unsigned()) {
+                    throw std::runtime_error("LOAD_MODEL runtime_id is malformed");
+                }
+                const std::string expected_model_id =
+                    runtime_id["model_id"].get<std::string>() + "__" +
+                    std::to_string(runtime_id["replica_id"].get<uint64_t>());
+                if (expected_model_id != model_id) {
                     throw std::runtime_error(
-                        "LOAD_MODEL runtime_id does not match model_id or is malformed");
+                        "LOAD_MODEL runtime_id does not match model_id key");
                 }
                 if (msg.value("provider", "") != "qnn") {
                     throw std::runtime_error(

@@ -175,6 +175,7 @@ public:
         int top_k = 40,
         float presence_penalty = 0.0f,
         float frequency_penalty = 0.0f,
+        float repetition_penalty = 1.1f,
         const std::string& session_id = "",
         bool enable_thinking = true) {
         return {
@@ -190,6 +191,7 @@ public:
             {"top_k", top_k},
             {"presence_penalty", presence_penalty},
             {"frequency_penalty", frequency_penalty},
+            {"repetition_penalty", repetition_penalty},
             {"enable_thinking", enable_thinking}
         };
     }

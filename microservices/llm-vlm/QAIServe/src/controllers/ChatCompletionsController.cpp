@@ -342,6 +342,9 @@ void ChatCompletionsController::createChatCompletion(
         if (body.contains("presence_penalty") && !body["presence_penalty"].is_null()) {
             forge_request.presence_penalty = body["presence_penalty"].get<float>();
         }
+        if (body.contains("repetition_penalty") && !body["repetition_penalty"].is_null()) {
+            forge_request.repetition_penalty = body["repetition_penalty"].get<float>();
+        }
         if (body.contains("reasoning_effort") && !body["reasoning_effort"].is_null()) {
             forge_request.reasoning_effort = body["reasoning_effort"].get<std::string>();
         }
@@ -483,7 +486,7 @@ void ChatCompletionsController::handleStreamingRequest(
 
                 json replay_result = {
                     {"content", *accumulated_content},
-                    {"finish_reason", *has_tool_calls ? "tool_calls" : "stop"},
+                    {"finish_reason", final_response.finish_reason},
                     {"prompt_tokens", final_response.prompt_tokens},
                     {"completion_tokens", final_response.completion_tokens},
                     {"total_tokens", final_response.total_tokens}
@@ -534,7 +537,7 @@ void ChatCompletionsController::handleStreamingRequest(
                         {
                             {"index", 0},
                             {"delta", final_delta},
-                            {"finish_reason", *has_tool_calls ? "tool_calls" : "stop"}
+                            {"finish_reason", final_response.finish_reason}
                         }
                     })}
                 };
@@ -649,7 +652,7 @@ void ChatCompletionsController::handleNonStreamingRequest(
 
         json replay_result = {
             {"content", getStringOrDefault(assistant_msg, "content")},
-            {"finish_reason", has_tool_calls ? "tool_calls" : "stop"},
+            {"finish_reason", response.finish_reason},
             {"prompt_tokens", response.prompt_tokens},
             {"completion_tokens", response.completion_tokens},
             {"total_tokens", response.total_tokens}
@@ -687,7 +690,7 @@ void ChatCompletionsController::handleNonStreamingRequest(
                 {
                     {"index", 0},
                     {"message", assistant_msg},
-                    {"finish_reason", has_tool_calls ? "tool_calls" : "stop"}
+                    {"finish_reason", response.finish_reason}
                 }
             })},
             {"usage", usage_obj}

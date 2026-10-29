@@ -280,6 +280,143 @@ void backfillModelType(const fs::path& meta_path) {
     out << patched.dump(4);
 }
 
+// After a GenieX pull, if the bundle's mmproj (CLIP/vision projector) file is
+// the F32 precision variant, fetch a lower-precision variant from the same HF
+// repo and swap it in — BF16 preferred (same dynamic range as F32, so no
+// overflow/underflow risk), falling back to F16 if the repo has no BF16
+// mmproj. Either way: same model quality for vision, smaller/faster
+// projector file.
+//
+// Best-effort only: any failure (no BF16/F16 sibling on the repo, network
+// error, manifest parse error, etc.) is logged and treated as a no-op — this
+// must never fail the fetch job itself.
+void maybeUpgradeMmprojPrecision(const std::string& repo,
+                                  const std::string& model_dir,
+                                  const std::string& current_mmproj_path) {
+    if (current_mmproj_path.empty()) return;  // not a VLM bundle
+
+    fs::path old_path(current_mmproj_path);
+    std::string old_name = old_path.filename().string();
+    std::string old_name_lower = old_name;
+    std::transform(old_name_lower.begin(), old_name_lower.end(), old_name_lower.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+
+    // Gate: only act if current filename says "f32". Also makes this
+    // naturally idempotent — once swapped, this is false on every later run.
+    if (old_name_lower.find("f32") == std::string::npos) return;
+    if (!fs::exists(old_path)) return;
+
+    std::vector<HfDirectClient::FileInfo> files;
+    try {
+        files = HfDirectClient::listFiles(repo);
+    } catch (const std::exception& e) {
+        std::cout << "[AdminController] mmproj upgrade: failed to list files for '"
+                  << repo << "': " << e.what() << " - skipping\n";
+        return;
+    }
+
+    // "bf16" is checked independently of (and before) "f16", since "bf16"
+    // contains "f16" as a substring — a name can only land in one bucket.
+    std::vector<HfDirectClient::FileInfo> bf16_candidates;
+    std::vector<HfDirectClient::FileInfo> f16_candidates;
+    for (const auto& fi : files) {
+        std::string name_lower = fi.name;
+        std::transform(name_lower.begin(), name_lower.end(), name_lower.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        if (name_lower.find("mmproj") == std::string::npos) continue;
+        if (name_lower.find("bf16") != std::string::npos) {
+            bf16_candidates.push_back(fi);
+        } else if (name_lower.find("f16") != std::string::npos) {
+            f16_candidates.push_back(fi);
+        }
+    }
+
+    const std::vector<HfDirectClient::FileInfo>* candidates = nullptr;
+    const char* precision_label = nullptr;
+    if (!bf16_candidates.empty()) {
+        candidates = &bf16_candidates;
+        precision_label = "BF16";
+    } else if (!f16_candidates.empty()) {
+        candidates = &f16_candidates;
+        precision_label = "F16";
+    }
+
+    if (!candidates) {
+        std::cout << "[AdminController] mmproj upgrade: no BF16/F16 mmproj variant found in repo '"
+                  << repo << "', keeping F32 (" << old_name << ")\n";
+        return;
+    }
+    if (candidates->size() > 1) {
+        std::cout << "[AdminController] mmproj upgrade: multiple " << precision_label
+                  << " candidates in '" << repo << "' (" << candidates->size()
+                  << "), using first: " << (*candidates)[0].name << "\n";
+    }
+    const HfDirectClient::FileInfo& chosen = (*candidates)[0];
+    if (chosen.name == old_name) return;  // defensive
+
+    fs::path final_path = old_path.parent_path() / chosen.name;
+    fs::path tmp_path = old_path.parent_path() / (chosen.name + ".tmp_mmprojdl");
+    { std::error_code ec; if (fs::exists(tmp_path, ec)) fs::remove(tmp_path, ec); }
+
+    try {
+        std::string url = std::string(HfDirectClient::HF_CDN_URL) + "/" + repo +
+                           "/resolve/main/" + chosen.name;
+        const char* hf_token_env = std::getenv("GENIEX_HFTOKEN");
+        std::cout << "[AdminController] mmproj upgrade: downloading " << precision_label
+                  << " variant " << chosen.name << " from '" << repo
+                  << "' to replace F32 mmproj " << old_name << "\n";
+        AiHubClient::download(url, tmp_path.string(), /*progress_cb=*/{},
+                               /*num_retries=*/4, hf_token_env ? hf_token_env : "");
+
+        std::error_code sz_ec;
+        auto sz = fs::file_size(tmp_path, sz_ec);
+        if (sz_ec || sz == 0) throw std::runtime_error("downloaded mmproj file is empty");
+
+        std::error_code ren_ec;
+        fs::rename(tmp_path, final_path, ren_ec);
+        if (ren_ec) throw std::runtime_error("rename failed: " + ren_ec.message());
+
+        std::error_code rm_ec;
+        fs::remove(old_path, rm_ec);  // best-effort cleanup, non-fatal if it fails
+        if (rm_ec) {
+            std::cout << "[AdminController] mmproj upgrade: warning, failed to remove old "
+                      << "F32 file " << old_path << ": " << rm_ec.message() << "\n";
+        }
+
+        // Update geniex.json: MMProjFile.Name/Size/Downloaded - same
+        // read-modify-write pattern used elsewhere in this file for manifest edits.
+        fs::path geniex_json_path = fs::path(model_dir) / "geniex.json";
+        try {
+            std::ifstream fin(geniex_json_path);
+            json manifest = json::parse(fin);
+            fin.close();
+            auto& mmproj_entry = manifest["MMProjFile"];
+            mmproj_entry["Name"] = chosen.name;
+            mmproj_entry["Size"] = static_cast<int64_t>(sz);
+            mmproj_entry["Downloaded"] = true;
+            std::ofstream fout(geniex_json_path);
+            fout << manifest.dump(2);
+        } catch (const std::exception& e) {
+            std::cout << "[AdminController] mmproj upgrade: swapped file but failed to "
+                      << "update geniex.json: " << e.what() << "\n";
+        }
+
+        std::cout << "[AdminController] mmproj upgrade: swapped " << old_name << " -> "
+                  << chosen.name << " (" << sz << " bytes) for '" << repo << "'\n";
+
+        // Refresh the in-memory registry so this process's ModelConfig
+        // reflects the new mmproj filename without a restart.
+        ModelConfigManager::getInstance().scanModelBundles();
+
+    } catch (const std::exception& e) {
+        std::error_code ec;
+        if (fs::exists(tmp_path, ec)) fs::remove(tmp_path, ec);
+        std::cout << "[AdminController] mmproj upgrade: failed to fetch/swap " << precision_label
+                  << " mmproj for '" << repo << "': " << e.what() << " - keeping F32 ("
+                  << old_name << ")\n";
+    }
+}
+
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -594,6 +731,18 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
 
                     // Resolve the installed paths from the SDK.
                     GenieXClient::ModelPaths paths = GenieXClient::getPaths(model);
+
+                    // Best-effort: upgrade F32 mmproj -> BF16 (preferred) or F16
+                    // (fallback) if a lower-precision variant exists on the same
+                    // HF repo. Defense-in-depth try/catch - never allowed to fail
+                    // the fetch job.
+                    try {
+                        maybeUpgradeMmprojPrecision(model, paths.model_dir, paths.mmproj_path);
+                    } catch (const std::exception& e) {
+                        std::cout << "[AdminController] mmproj upgrade: unexpected exception, "
+                                     "ignoring: " << e.what() << "\n";
+                    }
+
                     std::string rt = paths.plugin_id.empty() ? "qairt" : paths.plugin_id;
                     std::string mname = paths.model_name.empty() ? model : paths.model_name;
                     // Normalise mname: keep only the leaf after the last '/'

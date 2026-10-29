@@ -850,6 +850,7 @@ void InferenceWorkerManager::executeStructuredRequest(
     int top_k,
     float presence_penalty,
     float frequency_penalty,
+    float repetition_penalty,
     TokenCallback on_token,
     DoneCallback on_done,
     ErrorCallback on_error,
@@ -885,6 +886,7 @@ void InferenceWorkerManager::executeStructuredRequest(
         top_k,
         presence_penalty,
         frequency_penalty,
+        repetition_penalty,
         session_id,
         enable_thinking);
     if (!images.empty()) {
@@ -905,6 +907,7 @@ void InferenceWorkerManager::executeStructuredRequest(
     int top_k,
     float presence_penalty,
     float frequency_penalty,
+    float repetition_penalty,
     TokenCallback on_token,
     DoneCallback on_done,
     ErrorCallback on_error,
@@ -942,6 +945,7 @@ void InferenceWorkerManager::executeStructuredRequest(
         top_k,
         presence_penalty,
         frequency_penalty,
+        repetition_penalty,
         session_id,
         enable_thinking);
     if (!media_refs.empty()) {

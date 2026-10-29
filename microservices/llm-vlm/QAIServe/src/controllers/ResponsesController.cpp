@@ -1649,10 +1649,16 @@ void ResponsesController::createResponse(
                                     });
                                 }
 
+                                const bool truncated =
+                                    (result.finish_reason == "length");
                                 json response_obj = ResponsesUtils::build_response_object(
-                                    response_id, model, output, "completed",
+                                    response_id, model, output,
+                                    truncated ? "incomplete" : "completed",
                                     result.prompt_tokens, result.completion_tokens,
-                                    begin_created_at, json(nullptr), json(nullptr),
+                                    begin_created_at, json(nullptr),
+                                    truncated
+                                        ? json({{"reason", "max_output_tokens"}})
+                                        : json(nullptr),
                                     previous_response_id, metadata);
                                 attach_function_tool_response_fields(
                                     response_obj, function_tools, function_tool_policy, has_function_tools);
@@ -1809,10 +1815,15 @@ void ResponsesController::createResponse(
             json output = ResponsesUtils::build_output_array(result);
 
             // Build response object
+            const bool truncated = (result.finish_reason == "length");
             json response_obj = ResponsesUtils::build_response_object(
-                response_id, model, output, "completed",
+                response_id, model, output,
+                truncated ? "incomplete" : "completed",
                 result.prompt_tokens, result.completion_tokens,
-                begin.created_at, json(nullptr), json(nullptr),
+                begin.created_at, json(nullptr),
+                truncated
+                    ? json({{"reason", "max_output_tokens"}})
+                    : json(nullptr),
                 previous_response_id, metadata);
             attach_function_tool_response_fields(
                 response_obj,

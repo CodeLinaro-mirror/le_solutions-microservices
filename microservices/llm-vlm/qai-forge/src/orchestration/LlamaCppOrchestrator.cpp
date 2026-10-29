@@ -248,6 +248,7 @@ struct LlamaCppOrchestrator::PreparedState : qai_forge::PreparedGenerationState 
     int top_k = 40;
     float presence_penalty = 0.0f;
     float frequency_penalty = 0.0f;
+    float repetition_penalty = 1.1f;
 };
 
 // prepare() merges inline images extracted from message content, applies
@@ -315,7 +316,10 @@ std::unique_ptr<qai_forge::PreparedGenerationState> LlamaCppOrchestrator::prepar
     prepared->input_memory = memory;
     // Chat Completions sets reasoning_effort="none". Callers that do not set
     // it, including Responses, keep their existing template behavior.
-    prepared->enable_thinking = request_in.reasoning_effort.value_or("") != "none";
+    const bool model_supports_thinking =
+        ModelConfigManager::getInstance().supportsThinking(request_in.model);
+    prepared->enable_thinking = model_supports_thinking &&
+        request_in.reasoning_effort.value_or("") != "none";
     std::unordered_set<std::string> distinct_audio;
     for (std::size_t index = 0; index < prepared->media.size(); ++index) {
         const auto& item = prepared->media[index];
@@ -330,6 +334,7 @@ std::unique_ptr<qai_forge::PreparedGenerationState> LlamaCppOrchestrator::prepar
     prepared->top_k = request_in.top_k.value_or(40);
     prepared->presence_penalty = request_in.presence_penalty.value_or(0.0f);
     prepared->frequency_penalty = request_in.frequency_penalty.value_or(0.0f);
+    prepared->repetition_penalty = request_in.repetition_penalty.value_or(1.1f);
 
     return prepared;
 }
@@ -395,6 +400,7 @@ StandardResponse LlamaCppOrchestrator::execute(
         prepared->top_k,
         prepared->presence_penalty,
         prepared->frequency_penalty,
+        prepared->repetition_penalty,
         [&](const IPCTokenEvent& token) {
             const auto now = MetricsManager::now();
             if (!first_token_time.has_value()) {
@@ -550,6 +556,7 @@ LlamaCppOrchestrator::postTurn(
             1,
             0.0f,
             0.0f,
+            1.0f,
             [&](const IPCTokenEvent& token) {
                 transcript_output += token.content;
             },

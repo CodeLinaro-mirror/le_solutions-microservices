@@ -49,6 +49,7 @@
 #include <string>
 #include <vector>
 #include <stdexcept>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -545,7 +546,8 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     // the same GGUF can be used with or without an image in a given request.
     if (!sess.mmproj_path.empty()) {
         mtmd_context_params mtmd_params = mtmd_context_params_default();
-        mtmd_params.use_gpu = false;
+        mtmd_params.use_gpu = true;
+        mtmd_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
         mtmd_params.n_threads = n_threads;
         sess.mtmd_ctx = mtmd_init_from_file(sess.mmproj_path.c_str(), sess.model, mtmd_params);
         if (!sess.mtmd_ctx) {
@@ -594,6 +596,14 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     int   top_k             = cmd.value("top_k", 40);
     float presence_penalty  = cmd.value("presence_penalty", 0.0f);
     float frequency_penalty = cmd.value("frequency_penalty", 0.0f);
+    float repetition_penalty = cmd.value("repetition_penalty", 1.1f);
+    // common_sampler_init() throws if penalty_repeat isn't finite and > 0 —
+    // guard against a bad client value crashing the whole worker process.
+    if (!std::isfinite(repetition_penalty) || repetition_penalty <= 0.0f) {
+        LOG_WARN("[LlamaCppWorker] Invalid repetition_penalty=" << repetition_penalty
+            << ", falling back to 1.1");
+        repetition_penalty = 1.1f;
+    }
 
     resetKvCache(sess);
 
@@ -841,6 +851,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     sparams.temp            = temperature;
     sparams.penalty_freq    = frequency_penalty;
     sparams.penalty_present = presence_penalty;
+    sparams.penalty_repeat  = repetition_penalty;
 
     common_sampler* sampler = common_sampler_init(sess.model, sparams);
     if (!sampler) {
@@ -853,6 +864,14 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     int n_generated = 0;
     OutputChannelFilterState output_channel_filter;
     std::string pending_utf8;
+
+    // Raw (unfiltered) decoded text and a count of characters actually sent
+    // to the client -- lets us detect the case where the model opens an
+    // output channel block (e.g. "<|channel>thought") and never emits the
+    // matching close marker before running out of budget, which otherwise
+    // silently discards the entire generation (see fallback below).
+    std::string raw_text_accum;
+    size_t sent_chars = 0;
 
     while (true) {
         int n_ctx_used = (int)llama_memory_seq_pos_max(llama_get_memory(sess.ctx), 0) + 1;
@@ -893,6 +912,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         pending_utf8.append(piece_buf, piece_len);
         size_t safe_len = validateUtf8PrefixLen(pending_utf8);
         if (safe_len > 0) {
+            raw_text_accum.append(pending_utf8, 0, safe_len);
             const std::string content = filterOutputChannelBlocks(
                 pending_utf8.substr(0, safe_len), output_channel_filter);
             if (!content.empty()) {
@@ -902,6 +922,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
                     {"content", content}
                 };
                 sendMessage(token_msg);
+                sent_chars += content.size();
             }
             pending_utf8.erase(0, safe_len);
         }
@@ -922,6 +943,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     // multi-byte sequence (shouldn't normally happen) — flush it anyway via
     // the hardened sendMessage() rather than silently dropping it.
     if (!pending_utf8.empty()) {
+        raw_text_accum += pending_utf8;
         const std::string content =
             filterOutputChannelBlocks(pending_utf8, output_channel_filter);
         if (!content.empty()) {
@@ -931,6 +953,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
                 {"content", content}
             };
             sendMessage(token_msg);
+            sent_chars += content.size();
         }
         pending_utf8.clear();
     }
@@ -941,6 +964,27 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             {"type", "TOKEN"},
             {"event_id", event_id},
             {"content", final_content}
+        };
+        sendMessage(token_msg);
+        sent_chars += final_content.size();
+    }
+
+    // The model opened an output channel block (e.g. a "<|channel>thought"
+    // reasoning section) and never emitted the matching close marker before
+    // generation ended -- normally this means every token is suppressed by
+    // filterOutputChannelBlocks() and the client gets a fully empty
+    // response despite consuming the whole token budget. Fall back to the
+    // raw, unfiltered text so the client at least sees *something* instead
+    // of silence.
+    if (sent_chars == 0 && !raw_text_accum.empty()) {
+        LOG_WARN("[LlamaCppWorker] output channel never closed ("
+            << raw_text_accum.size()
+            << " chars generated, 0 sent) -- falling back to raw text"
+            << " event_id=" << event_id);
+        json token_msg = {
+            {"type", "TOKEN"},
+            {"event_id", event_id},
+            {"content", raw_text_accum}
         };
         sendMessage(token_msg);
     }

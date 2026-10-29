@@ -152,6 +152,16 @@ struct CallbackCtx {
     TokenCallback*   callback;
     bool             bypass_think_filter;
     ThinkFilterState think_state;
+
+    // max_tokens accuracy. GenieDialog_setMaxNumTokens() already gives this
+    // path a real hard cutoff (unlike the VLM/GenieNode path), so this is not
+    // needed to enforce the limit -- only to report it correctly. The
+    // callback's sentenceCode only ever distinguishes intermediate tokens
+    // from GENIE_DIALOG_SENTENCE_END; the SDK gives no separate signal for
+    // "ended because of max_tokens" vs. "ended naturally", so we track the
+    // emitted count ourselves to pick finish_reason="length" vs "stop".
+    int  max_tokens          = 0;
+    int  emitted_token_count = 0;
 };
 
 static void dialogCallback(const char* responseStr,
@@ -173,9 +183,12 @@ static void dialogCallback(const char* responseStr,
             token += ctx->think_state.carry;
             ctx->think_state.carry.clear();
         }
+        bool length_limit_reached =
+            ctx->max_tokens > 0 && ctx->emitted_token_count >= ctx->max_tokens;
         // Final call — emit with finish_reason
-        (*ctx->callback)(token, "stop");
+        (*ctx->callback)(token, length_limit_reached ? "length" : "stop");
     } else if (!token.empty()) {
+        ctx->emitted_token_count++;
         // Intermediate token — empty finish_reason
         (*ctx->callback)(token, "");
     }
@@ -311,6 +324,7 @@ void LlmEngine::generate(const std::string& prompt,
     CallbackCtx ctx;
     ctx.callback = &callback;
     ctx.bypass_think_filter = config.bypass_think_filter;
+    ctx.max_tokens = config.max_tokens;
 
     int32_t status = GenieDialog_query(
         m_impl->dialog_handle,
