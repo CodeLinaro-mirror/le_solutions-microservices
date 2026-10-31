@@ -23,7 +23,7 @@ using namespace drogon;
 //   - Output: `output[]` array with typed items (message, tool_call, etc.)
 //   - Built-in tools: web_search returns "not available on-device" gracefully
 //
-// This controller calls the model scheduler and formats
+// This controller calls ChatOrchestrator (qai-forge SDK) and formats
 // the results into the Responses API wire format.
 // ─────────────────────────────────────────────────────────────────────────────
 

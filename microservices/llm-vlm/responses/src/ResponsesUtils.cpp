@@ -11,11 +11,11 @@
 #include "ResponsesUtils.h"
 #include <algorithm>
 #include <chrono>
+#include <cctype>
 #include <sstream>
 #include <iomanip>
 #include <random>
 #include <regex>
-#include <vector>
 
 namespace ResponsesUtils {
 namespace {
@@ -142,30 +142,6 @@ std::string text_runtime_content(const json& content) {
         first = false;
     }
     return text.str();
-}
-
-bool build_text_runtime_message(const json& message, json& runtime_message) {
-    if (!message.is_object()) {
-        return false;
-    }
-
-    runtime_message = message;
-    runtime_message.erase("_thinking_content");
-    bool has_tool_calls =
-        runtime_message.contains("tool_calls")
-        && runtime_message["tool_calls"].is_array()
-        && !runtime_message["tool_calls"].empty();
-    bool is_tool_result =
-        getStringOrDefault(runtime_message, "role", "") == "tool"
-        && runtime_message.contains("tool_call_id");
-
-    if (runtime_message.contains("content")) {
-        runtime_message["content"] =
-            text_runtime_content(runtime_message["content"]);
-    }
-
-    std::string content = getStringOrDefault(runtime_message, "content", "");
-    return !content.empty() || has_tool_calls || is_tool_result;
 }
 
 void attach_image_to_message(json& message, const std::string& image_url) {
@@ -302,10 +278,30 @@ json build_text_runtime_messages(const json& messages) {
     }
 
     for (const auto& message : messages) {
-        json runtime_message;
-        if (build_text_runtime_message(message, runtime_message)) {
-            runtime_messages.push_back(std::move(runtime_message));
+        if (!message.is_object()) {
+            continue;
         }
+
+        json runtime_message = message;
+        bool has_tool_calls =
+            runtime_message.contains("tool_calls")
+            && runtime_message["tool_calls"].is_array()
+            && !runtime_message["tool_calls"].empty();
+        bool is_tool_result =
+            getStringOrDefault(runtime_message, "role", "") == "tool"
+            && runtime_message.contains("tool_call_id");
+
+        if (runtime_message.contains("content")) {
+            runtime_message["content"] =
+                text_runtime_content(runtime_message["content"]);
+        }
+
+        std::string content = getStringOrDefault(runtime_message, "content", "");
+        // Image-only text-runtime messages drop out; tool exchanges must stay paired.
+        if (content.empty() && !has_tool_calls && !is_tool_result) {
+            continue;
+        }
+        runtime_messages.push_back(std::move(runtime_message));
     }
 
     return runtime_messages;
@@ -326,22 +322,35 @@ json build_vlm_runtime_messages(const json& current_messages,
         image_url = latest_image_url_from_messages(ancestor_messages);
     }
 
+    auto append_messages = [&runtime_messages](const json& messages) {
+        if (!messages.is_array()) {
+            return;
+        }
+        for (const auto& message : messages) {
+            if (!message.is_object()) {
+                continue;
+            }
+            json runtime_message = message;
+            if (runtime_message.contains("content")) {
+                runtime_message["content"] =
+                    convert_vlm_content_text_parts(runtime_message["content"]);
+            }
+            runtime_messages.push_back(std::move(runtime_message));
+        }
+    };
+
+    // Ancestor history first, then the current turn — same ordering as the
+    // text path (build_text_runtime_messages callers merge ancestor+current
+    // the same way). Without this, multi-turn /v1/responses conversations
+    // lose all prior text turns for VLM models.
+    append_messages(ancestor_messages);
+    append_messages(current_messages);
+
     int last_user_index = -1;
-    for (const auto& message : current_messages) {
-        if (!message.is_object()) {
-            continue;
+    for (std::size_t i = 0; i < runtime_messages.size(); ++i) {
+        if (getStringOrDefault(runtime_messages[i], "role", "") == "user") {
+            last_user_index = static_cast<int>(i);
         }
-
-        json runtime_message = message;
-        if (runtime_message.contains("content")) {
-            runtime_message["content"] =
-                convert_vlm_content_text_parts(runtime_message["content"]);
-        }
-
-        if (getStringOrDefault(runtime_message, "role", "") == "user") {
-            last_user_index = static_cast<int>(runtime_messages.size());
-        }
-        runtime_messages.push_back(std::move(runtime_message));
     }
 
     if (last_user_index >= 0 && !image_url.empty()) {
@@ -405,8 +414,15 @@ std::string strip_tool_call_protocol_text(const std::string& text) {
 // ─────────────────────────────────────────────────────────────────────────────
 // build_output_array
 //
-// Reasoning summaries are not exposed in output[]; reasoning effort only
-// affects model-side thinking budget and usage accounting.
+// Per the OpenAI Responses API spec, the reasoning output item is a SEPARATE
+// top-level item in output[], not nested inside message.content[].
+//
+// Correct structure:
+//   output[0] = {"type":"reasoning", "id":"rs_...", "summary":[...]}  ← separate
+//   output[1] = {"type":"message", "content":[{"type":"output_text"}]} ← answer only
+//
+// The reasoning item always appears when reasoning_content is non-empty,
+// regardless of whether reasoning.summary was requested in the API call.
 // ─────────────────────────────────────────────────────────────────────────────
 json build_output_array(const StandardResponse& result,
                          const std::vector<McpCallRecord>& mcp_records) {
@@ -415,6 +431,20 @@ json build_output_array(const StandardResponse& result,
     // MCP call records come first (they happened before the final answer)
     for (const auto& record : mcp_records) {
         output.push_back(record.to_output_item());
+    }
+
+    // ── Reasoning output item (separate top-level item, NOT inside message) ──
+    // Emitted whenever the model produced thinking tokens, regardless of whether
+    // the client requested a summary. The full thinking text is in summary[].
+    if (result.reasoning_content.has_value() && !result.reasoning_content.value().empty()) {
+        output.push_back({
+            {"type", "reasoning"},
+            {"id",   "rs_" + result.id},
+            {"summary", json::array({{
+                {"type", "summary_text"},
+                {"text", result.reasoning_content.value()}
+            }})}
+        });
     }
 
     // ── Message output item (answer text only — no reasoning here) ────────────
@@ -579,7 +609,7 @@ json normalize_input_items(const std::string& response_id,
         json normalized = item;
         normalized["id"] = make_id(i);
         normalized["type"] = "message";
-        std::string role = item.value("role", "user");
+        std::string role = getStringOrDefault(item, "role", "user");
         normalized["role"] = role;
 
         json content = json::array();

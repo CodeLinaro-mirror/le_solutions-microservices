@@ -5,7 +5,7 @@
 // ResponsesController — Layer 1 (Drogon HTTP Adapter for Responses API)
 //
 // Implements the OpenAI Responses API (limited on-device subset).
-// Calls the model scheduler and formats results into the
+// Calls ChatOrchestrator (qai-forge SDK) and formats results into the
 // Responses API wire format.
 //
 // MCP support (Layer 1.5):
@@ -40,7 +40,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <optional>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -144,6 +143,9 @@ static bool parse_reasoning_effort(
         if (it.value().is_null()) {
             continue;
         }
+        if (it.key() == "summary" || it.key() == "max_reasoning_tokens") {
+            continue;
+        }
         if (it.key() != "effort" || !it.value().is_string()) {
             return false;
         }
@@ -158,6 +160,27 @@ static bool parse_reasoning_effort(
     return true;
 }
 
+// Reads the optional "summary" / "max_reasoning_tokens" keys from
+// body["reasoning"]. Unlike "effort" (validated above), these are passed
+// through to the SDK request body as-is for forward compatibility; qai_forge
+// does not yet read them, so no value here can trigger a request failure.
+static void parse_reasoning_summary_and_max_tokens(
+    const json& body,
+    std::string& reasoning_summary,
+    std::optional<int>& reasoning_max_tokens) {
+    reasoning_summary.clear();
+    reasoning_max_tokens.reset();
+    if (!body.contains("reasoning") || !body["reasoning"].is_object()) {
+        return;
+    }
+    const json& reasoning = body["reasoning"];
+    reasoning_summary = reasoning.value("summary", "");
+    if (reasoning.contains("max_reasoning_tokens")
+        && !reasoning["max_reasoning_tokens"].is_null()) {
+        reasoning_max_tokens = reasoning["max_reasoning_tokens"].get<int>();
+    }
+}
+
 static json make_assistant_messages(const StandardResponse& result) {
     std::string content = result.content.has_value()
         ? ResponsesUtils::strip_tool_call_protocol_text(result.content.value())
@@ -166,6 +189,10 @@ static json make_assistant_messages(const StandardResponse& result) {
         {"role", "assistant"},
         {"content", content}
     };
+    if (result.reasoning_content.has_value()
+        && !result.reasoning_content.value().empty()) {
+        message["_thinking_content"] = result.reasoning_content.value();
+    }
     if (result.tool_calls.has_value()
         && !result.tool_calls.value().empty()) {
         message["tool_calls"] = result.tool_calls.value();
@@ -206,22 +233,6 @@ static bool current_turn_has_tool_response(const json& messages) {
         }
     }
     return false;
-}
-
-struct PreparedTextRuntimeMessages {
-    json ancestor_messages = json::array();
-    json current_request_messages = json::array();
-};
-
-static PreparedTextRuntimeMessages prepare_text_runtime_messages(
-    const BuildCandidateResult& walk) {
-    PreparedTextRuntimeMessages prepared;
-    prepared.ancestor_messages =
-        ResponsesUtils::build_text_runtime_messages(walk.ancestor_messages);
-    prepared.current_request_messages =
-        ResponsesUtils::build_text_runtime_messages(
-            walk.current_request_messages);
-    return prepared;
 }
 
 static json combine_runtime_messages(const json& ancestor_messages,
@@ -639,49 +650,56 @@ static std::optional<int> parse_max_output_tokens(const json& body) {
     return std::nullopt;
 }
 
-static void apply_response_generation_params(
-    CreateChatCompletionRequest& request,
-    const json& body,
-    const std::optional<std::string>& reasoning_effort,
-    std::optional<int> max_completion_tokens) {
-    if (reasoning_effort.has_value()) {
-        request.reasoning_effort = reasoning_effort.value();
-    }
-    if (max_completion_tokens.has_value()) {
-        request.max_completion_tokens = max_completion_tokens.value();
-    }
-    if (body.contains("temperature") && !body["temperature"].is_null()) {
-        request.temperature = body["temperature"].get<float>();
-    }
-    if (body.contains("top_p") && !body["top_p"].is_null()) {
-        request.top_p = body["top_p"].get<float>();
-    }
-}
-
+// Builds the qai_forge SDK request via a JSON body + from_json(), rather
+// than setting struct fields directly, so reasoning_summary/
+// reasoning_max_tokens are included in the JSON for forward compatibility
+// even though CreateChatCompletionRequest::from_json() does not yet parse
+// them into any struct field.
 static CreateChatCompletionRequest make_forge_request(
     const json& body,
     const std::string& model,
     const json& request_messages,
     const std::string& instructions,
     const std::optional<std::string>& reasoning_effort,
+    const std::string& reasoning_summary,
+    std::optional<int> reasoning_max_tokens,
     const json& function_tools,
     bool has_function_tools,
     std::optional<int> max_completion_tokens,
     std::optional<std::string> user = std::nullopt) {
-    CreateChatCompletionRequest request;
-    request.model = model;
-    request.messages = request_messages;
-    prepend_system_message(request.messages, instructions);
-    request.stream = false;
-    apply_response_generation_params(
-        request, body, reasoning_effort, max_completion_tokens);
+    json sdk_messages = request_messages;
+    prepend_system_message(sdk_messages, instructions);
+
+    json sdk_body = {
+        {"model", model},
+        {"messages", sdk_messages},
+        {"stream", false}
+    };
+    if (reasoning_effort.has_value()) {
+        sdk_body["reasoning_effort"] = reasoning_effort.value();
+    }
+    if (max_completion_tokens.has_value()) {
+        sdk_body["max_completion_tokens"] = max_completion_tokens.value();
+    }
+    if (body.contains("temperature") && !body["temperature"].is_null()) {
+        sdk_body["temperature"] = body["temperature"];
+    }
+    if (body.contains("top_p") && !body["top_p"].is_null()) {
+        sdk_body["top_p"] = body["top_p"];
+    }
+    if (!reasoning_summary.empty()) {
+        sdk_body["reasoning_summary"] = reasoning_summary;
+    }
+    if (reasoning_max_tokens.has_value()) {
+        sdk_body["reasoning_max_tokens"] = reasoning_max_tokens.value();
+    }
     if (has_function_tools) {
-        request.tools = function_tools;
+        sdk_body["tools"] = function_tools;
     }
     if (user.has_value()) {
-        request.user = user.value();
+        sdk_body["user"] = user.value();
     }
-    return request;
+    return CreateChatCompletionRequest::from_json(sdk_body);
 }
 
 static HttpResponsePtr make_json_response(const json& body,
@@ -708,14 +726,6 @@ static HttpResponsePtr make_error_response(int status_code, const std::string& m
     return make_json_response(
         error_body,
         static_cast<HttpStatusCode>(status_code));
-}
-
-static HttpResponsePtr make_invalid_previous_response_id_response() {
-    return make_error_response(
-        400,
-        "invalid previous_response_id",
-        "invalid_request_error",
-        "previous_response_id");
 }
 
 static HttpResponsePtr make_invalid_reasoning_response() {
@@ -782,9 +792,21 @@ void ResponsesController::createResponse(
     std::string system_prompt      = body.value("instructions", "");
     std::string previous_response_id;
     if (body.contains("previous_response_id")) {
-        if (body["previous_response_id"].is_null()
-            || !body["previous_response_id"].is_string()) {
-            callback(make_invalid_previous_response_id_response());
+        if (body["previous_response_id"].is_null()) {
+            callback(make_error_response(
+                400,
+                "'previous_response_id' must be a string. For the first request, omit "
+                "'previous_response_id'; null is not supported.",
+                "invalid_request_error",
+                "previous_response_id"));
+            return;
+        }
+        if (!body["previous_response_id"].is_string()) {
+            callback(make_error_response(
+                400,
+                "invalid value for 'previous_response_id'",
+                "invalid_request_error",
+                "previous_response_id"));
             return;
         }
         previous_response_id = body["previous_response_id"].get<std::string>();
@@ -796,6 +818,10 @@ void ResponsesController::createResponse(
         callback(make_invalid_reasoning_response());
         return;
     }
+    std::string reasoning_summary;
+    std::optional<int> reasoning_max_tokens;
+    parse_reasoning_summary_and_max_tokens(
+        body, reasoning_summary, reasoning_max_tokens);
 
     // ── Tool type analysis ────────────────────────────────────────────────────
     bool has_mcp_tools      = false;
@@ -935,6 +961,8 @@ void ResponsesController::createResponse(
             request_messages,
             system_prompt,
             reasoning_effort,
+            reasoning_summary,
+            reasoning_max_tokens,
             json::array(),
             false,
             requested_max_output_tokens,
@@ -1025,14 +1053,13 @@ void ResponsesController::createResponse(
                 "previous_response_id"));
             return;
         }
-        BeginResponseResult begin = store.beginResponseFromCandidate(
+        BeginResponseResult begin = store.beginResponse(
             response_id,
             model,
             previous_response_id,
             ResponsesUtils::normalize_input_items(response_id, body["input"]),
-            request_messages,
-            metadata,
-            std::move(walk));
+            walk.current_request_messages,
+            metadata);
         if (!begin.ok) {
             callback(make_error_response(
                 begin.http_status,
@@ -1319,85 +1346,86 @@ void ResponsesController::createResponse(
         !is_vlm && config_mgr.getRuntime(model) == "genie";
     std::optional<int> resolved_max_output_tokens =
         requested_max_output_tokens;
-    PreparedTextRuntimeMessages prepared_text_messages;
-    BeginResponseResult begin;
-    {
-        BuildCandidateResult walk =
-            store.buildCandidateMessages(previous_response_id, request_messages);
-        if (!walk.ok) {
-            callback(make_error_response(
-                walk.http_status,
-                walk.error_message,
-                "invalid_request_error",
-                "previous_response_id"));
-            return;
-        }
-        std::string function_output_error;
-        if (!validate_function_call_outputs(
-                body["input"],
-                walk.ancestor_messages,
-                function_output_error)) {
-            callback(make_error_response(
-                400,
-                function_output_error,
-                "invalid_request_error",
-                "input"));
-            return;
-        }
-        effective_system_prompt = append_function_tool_policy_instructions(
-            effective_system_prompt,
-            function_tool_policy,
-            expose_function_tools);
+    BuildCandidateResult walk =
+        store.buildCandidateMessages(previous_response_id, request_messages);
+    if (!walk.ok) {
+        callback(make_error_response(
+            walk.http_status,
+            walk.error_message,
+            "invalid_request_error",
+            "previous_response_id"));
+        return;
+    }
+    std::string function_output_error;
+    if (!validate_function_call_outputs(
+            body["input"],
+            walk.ancestor_messages,
+            function_output_error)) {
+        callback(make_error_response(
+            400,
+            function_output_error,
+            "invalid_request_error",
+            "input"));
+        return;
+    }
+    effective_system_prompt = append_function_tool_policy_instructions(
+        effective_system_prompt,
+        function_tool_policy,
+        expose_function_tools);
 
-        if (!is_vlm) {
-            prepared_text_messages = prepare_text_runtime_messages(walk);
-            if (uses_private_genie_memory) {
-                if (!resolved_max_output_tokens.has_value()) {
-                    resolved_max_output_tokens =
-                        TokenBudgetUtils::default_max_output_tokens(
-                            config_mgr.getContextSize(model));
-                }
-            } else if (!resolved_max_output_tokens.has_value()
-                       || resolved_max_output_tokens ==
-                           requested_max_output_tokens) {
-                TokenBudgetUtils::ContextBudgetResult budget =
-                    TokenBudgetUtils::resolve_context_budget(
-                        model,
-                        prepared_text_messages.ancestor_messages,
-                        prepared_text_messages.current_request_messages,
-                        effective_system_prompt,
-                        tools_for_budget,
-                        requested_max_output_tokens);
-                if (!budget.ok) {
-                    callback(make_error_response(
-                        budget.http_status,
-                        budget.error_message,
-                        "invalid_request_error",
-                        budget.error_param,
-                        budget.error_code));
-                    return;
-                }
+    json budget_ancestor_messages = json::array();
+    json budget_current_messages = json::array();
+    if (!is_vlm) {
+        budget_ancestor_messages =
+            ResponsesUtils::build_text_runtime_messages(walk.ancestor_messages);
+        budget_current_messages =
+            ResponsesUtils::build_text_runtime_messages(
+                walk.current_request_messages);
+        if (uses_private_genie_memory) {
+            if (!resolved_max_output_tokens.has_value()) {
                 resolved_max_output_tokens =
-                    budget.resolved_max_output_tokens;
+                    TokenBudgetUtils::default_max_output_tokens(
+                        config_mgr.getContextSize(model));
             }
+        } else if (!resolved_max_output_tokens.has_value()
+                   || resolved_max_output_tokens ==
+                       requested_max_output_tokens) {
+            TokenBudgetUtils::ContextBudgetResult budget =
+                TokenBudgetUtils::resolve_context_budget(
+                    model,
+                    budget_ancestor_messages,
+                    budget_current_messages,
+                    effective_system_prompt,
+                    tools_for_budget,
+                    requested_max_output_tokens);
+            if (!budget.ok) {
+                callback(make_error_response(
+                    budget.http_status,
+                    budget.error_message,
+                    "invalid_request_error",
+                    budget.error_param,
+                    budget.error_code));
+                return;
+            }
+            resolved_max_output_tokens =
+                budget.resolved_max_output_tokens;
         }
+    }
 
-        begin = store.beginResponseFromCandidate(
-            response_id,
-            model,
-            previous_response_id,
-            input_items,
-            request_messages,
-            metadata,
-            std::move(walk));
-        if (!begin.ok) {
-            callback(make_error_response(
-                begin.http_status,
-                begin.error_message,
-                "invalid_request_error",
-                "previous_response_id"));
-            return;
-        }
+    BeginResponseResult begin = store.beginResponse(
+        response_id,
+        model,
+        previous_response_id,
+        input_items,
+        walk.current_request_messages,
+        metadata);
+    if (!begin.ok) {
+        callback(make_error_response(
+            begin.http_status,
+            begin.error_message,
+            "invalid_request_error",
+            "previous_response_id"));
+        return;
     }
 
     json runtime_request_messages;
@@ -1407,8 +1435,10 @@ void ResponsesController::createResponse(
             begin.ancestor_messages);
     } else {
         runtime_request_messages = combine_runtime_messages(
-            prepared_text_messages.ancestor_messages,
-            prepared_text_messages.current_request_messages);
+            ResponsesUtils::build_text_runtime_messages(
+                begin.ancestor_messages),
+            ResponsesUtils::build_text_runtime_messages(
+                begin.current_request_messages));
     }
 
     CreateChatCompletionRequest standard_request;
@@ -1419,6 +1449,8 @@ void ResponsesController::createResponse(
             runtime_request_messages,
             effective_system_prompt,
             reasoning_effort,
+            reasoning_summary,
+            reasoning_max_tokens,
             function_tools_for_request,
             expose_function_tools,
             is_vlm ? requested_max_output_tokens : resolved_max_output_tokens);
@@ -1565,6 +1597,16 @@ void ResponsesController::createResponse(
                                     }).dump() + "\n\n");
                                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                                 }
+                            }
+                            if (chunk.reasoning_content.has_value()
+                                && !chunk.reasoning_content.value().empty()) {
+                                stream_ptr->send("event: response.reasoning.delta\n");
+                                stream_ptr->send("data: " + json({
+                                    {"type",         "response.reasoning.delta"},
+                                    {"output_index", message_output_index},
+                                    {"delta",        chunk.reasoning_content.value()}
+                                }).dump() + "\n\n");
+                                std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             }
                         };
 

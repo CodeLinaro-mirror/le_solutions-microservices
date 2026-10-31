@@ -31,7 +31,7 @@ services:
       target: responses-runtime
       args:
         BUILD_LITERT_LM: "true"
-        BUILD_LLAMACPP: "false"  # Set to "true" to enable llama.cpp backend
+        BUILD_LLAMACPP: "true"
         BUILD_GENIE: "true"
         BUILD_QNN: "true"  # Needed for real HTP topology auto-probing (see below)
     ports:

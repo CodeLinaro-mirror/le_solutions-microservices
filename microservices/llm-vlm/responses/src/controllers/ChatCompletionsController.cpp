@@ -91,6 +91,75 @@ HttpResponsePtr buildReplayResponse(const BeginChatTurnResult& turn,
     return response;
 }
 
+// A retry-matched turn with replay_result skips real generation entirely
+// (see beginTurn()'s early return), so the stream/non-stream branch below
+// never runs for it — but the retried request can still ask for stream:true.
+// Without this, buildReplayResponse() above (a single application/json
+// object) was always returned regardless of the current request's `stream`
+// flag, breaking any client expecting an SSE text/event-stream reply.
+// Synthesizes the same two-chunk-plus-[DONE] shape handleStreamingRequest's
+// real streaming path produces, just emitted instantly from the cached
+// content instead of token-by-token.
+HttpResponsePtr buildReplayStreamResponse(const BeginChatTurnResult& turn,
+                                           const json& replay_result) {
+    auto stream_resp = HttpResponse::newAsyncStreamResponse(
+        [turn, replay_result](drogon::ResponseStreamPtr stream_ptr) {
+            auto stream = std::shared_ptr<drogon::ResponseStream>(
+                std::move(stream_ptr));
+
+            const bool has_tool_calls = replay_result.contains("tool_calls")
+                && replay_result["tool_calls"].is_array()
+                && !replay_result["tool_calls"].empty();
+
+            json content_delta = {
+                {"role", "assistant"},
+                {"content", getStringOrDefault(replay_result, "content")}
+            };
+            json content_chunk = {
+                {"id", turn.completion_id},
+                {"object", "chat.completion.chunk"},
+                {"created", std::time(nullptr)},
+                {"model", turn.model},
+                {"choices", json::array({
+                    {
+                        {"index", 0},
+                        {"delta", content_delta},
+                        {"finish_reason", nullptr}
+                    }
+                })}
+            };
+            stream->send("data: " + content_chunk.dump() + "\n\n");
+
+            json final_delta = json::object();
+            if (has_tool_calls) {
+                final_delta["tool_calls"] = replay_result["tool_calls"];
+            }
+            json final_chunk = {
+                {"id", turn.completion_id},
+                {"object", "chat.completion.chunk"},
+                {"created", std::time(nullptr)},
+                {"model", turn.model},
+                {"choices", json::array({
+                    {
+                        {"index", 0},
+                        {"delta", final_delta},
+                        {"finish_reason", replay_result.value(
+                            "finish_reason", has_tool_calls ? "tool_calls" : "stop")}
+                    }
+                })}
+            };
+            stream->send("data: " + final_chunk.dump() + "\n\n");
+            stream->send("data: [DONE]\n\n");
+            stream->close();
+        });
+    stream_resp->setStatusCode(k200OK);
+    stream_resp->setContentTypeString("text/event-stream");
+    stream_resp->addHeader("Cache-Control", "no-cache");
+    stream_resp->addHeader("Connection", "keep-alive");
+    stream_resp->addHeader("Access-Control-Allow-Origin", "*");
+    return stream_resp;
+}
+
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -213,7 +282,9 @@ void ChatCompletionsController::createChatCompletion(
             return;
         }
         if (turn.replay_result.has_value()) {
-            callback(buildReplayResponse(turn, turn.replay_result.value()));
+            callback(stream
+                ? buildReplayStreamResponse(turn, turn.replay_result.value())
+                : buildReplayResponse(turn, turn.replay_result.value()));
             return;
         }
         active_turn = turn;
@@ -502,7 +573,7 @@ void ChatCompletionsController::handleStreamingRequest(
 
     // Set headers
     stream_resp->setStatusCode(k200OK);
-    stream_resp->addHeader("Content-Type", "text/event-stream");
+    stream_resp->setContentTypeString("text/event-stream");
     stream_resp->addHeader("Cache-Control", "no-cache");
     stream_resp->addHeader("Connection", "keep-alive");
     stream_resp->addHeader("Access-Control-Allow-Origin", "*");

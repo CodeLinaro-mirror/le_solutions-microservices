@@ -38,7 +38,9 @@ std::string hashSpecificMessages(const json& messages, bool debug) {
         // Full content participates in the hash for every role, including
         // assistant — matches the legacy Python ConversationUtils behavior
         // (calculate_hash_for_specific_messages) exactly: role + full content
-        // + tool-call info.
+        // + tool-call info. Assistant content is NOT stripped down to a role
+        // marker; the client's replayed/continued conversation must match the
+        // server's own generated content byte-for-byte for a hash match.
         conversation_str += role + ":" + content + tool_calls_info + "|";
     }
 
