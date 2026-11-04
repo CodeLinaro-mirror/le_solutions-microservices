@@ -12,7 +12,7 @@
 #   LITERT_VERSION=2.1.6
 #   LITERT_SRC_DIR=/mnt/work/src/litert
 #   LITERT_DEPLOY_DIR=/mnt/work/deploy/usr
-#   QAIRT_LITERT_VERSION=2.48.0.260626
+#   QAIRT_LITERT_VERSION=2.51.0.260929
 #   QAIRT_LITERT_DIR=/tmp/qairt-litert
 #   LITERT_QAIRT_PIN_VERSION=2.47.0.260601
 #   HERMETIC_PYTHON_VERSION=3.10
@@ -47,7 +47,7 @@ fi
 LITERT_VERSION="${LITERT_VERSION:-2.1.6}"
 LITERT_SRC_DIR="${LITERT_SRC_DIR:-/mnt/work/src/litert}"
 LITERT_DEPLOY_DIR="${LITERT_DEPLOY_DIR:-/mnt/work/deploy/usr}"
-QAIRT_LITERT_VERSION="${QAIRT_LITERT_VERSION:-2.48.0.260626}"
+QAIRT_LITERT_VERSION="${QAIRT_LITERT_VERSION:-2.51.0.260929}"
 QAIRT_LITERT_DIR="${QAIRT_LITERT_DIR:-/tmp/qairt-litert}"
 # The qairt strip_prefix/URL version LiteRT's third_party/qairt/workspace.bzl
 # hardcodes for LITERT_VERSION=2.1.6 (bazel would otherwise auto-download this

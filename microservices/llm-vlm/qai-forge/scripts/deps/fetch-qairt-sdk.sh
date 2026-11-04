@@ -18,7 +18,7 @@ if [ "${SKIP_QAIRT:-false}" = "true" ]; then
 fi
 
 # Configuration
-QAIRT_VERSION="${QAIRT_VERSION:-2.48.0.260626}"
+QAIRT_VERSION="${QAIRT_VERSION:-2.51.0.260929}"
 QAIRT_DOWNLOAD_DIR="${QAIRT_DOWNLOAD_DIR:-/tmp/qairt-download}"
 DEPLOY_DIR="${DEPLOY_DIR:-/build/deploy}"
 
