@@ -123,7 +123,7 @@ public:
     /**
      * Resolve an image URL or base64 data URI to raw base64 bytes.
      * Handles: https://..., data:image/...;base64,..., raw base64 strings.
-     * @throws GenAIException(INVALID_REQUEST, ..., 400) on failure.
+     * @throws GenAIException(INVALID_REQUEST) on failure.
      */
     static ImageData resolveImage(const std::string& url);
 
@@ -140,7 +140,7 @@ public:
      * Download an image from an HTTP/HTTPS URL.
      * Sends a browser-like User-Agent to avoid 403 Forbidden responses.
      * Validates Content-Type and enforces the 50 MB size limit.
-     * @throws GenAIException(INVALID_REQUEST, ..., 400) on failure.
+     * @throws GenAIException(INVALID_REQUEST) on failure.
      */
     static ImageData downloadImage(const std::string& url);
 
@@ -155,13 +155,13 @@ public:
 
     /**
      * Validate that the image format is supported (JPEG/PNG/WEBP/GIF/BMP).
-     * @throws GenAIException(INVALID_REQUEST, ..., 400) for unsupported formats.
+     * @throws GenAIException(INVALID_REQUEST) for unsupported formats.
      */
     static void validateImageFormat(const std::vector<uint8_t>& data);
 
     /**
      * Validate that the image size does not exceed MAX_IMAGE_SIZE_BYTES.
-     * @throws GenAIException(INVALID_REQUEST, ..., 400) if too large.
+     * @throws GenAIException(INVALID_REQUEST) if too large.
      */
     static void validateImageSize(size_t size_bytes);
 
@@ -246,7 +246,7 @@ public:
      * @param config   Model-specific preprocessing parameters.
      * @param model_id Model identifier used to select the preprocessing adapter.
      * @return         Raw float32 pixel bytes of the (L, D) tensor.
-     * @throws GenAIException(INVALID_REQUEST, ..., 400) on failure.
+     * @throws GenAIException(INVALID_REQUEST) on failure.
      */
     static std::vector<uint8_t> preprocessImageToBuffer(
         const std::string& url,

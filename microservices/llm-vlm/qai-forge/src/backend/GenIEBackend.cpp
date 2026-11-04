@@ -187,8 +187,7 @@ void GenIEBackend::loadModel(
     if (!model_config) {
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + model_id + "' not found. Check /v1/models for available models.",
-            404);
+            "Model '" + model_id + "' not found. Check the model registry for available models.");
     }
 
     const int device_id = selectedGenieDeviceId(plan);

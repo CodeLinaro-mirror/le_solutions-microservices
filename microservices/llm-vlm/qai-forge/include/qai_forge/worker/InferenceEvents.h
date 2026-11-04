@@ -50,5 +50,4 @@ struct IPCErrorEvent {
     std::string command_id;
     std::string message;
     std::string code;
-    int http_status = 500;
 };

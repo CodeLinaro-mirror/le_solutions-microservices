@@ -171,8 +171,7 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
         !ModelConfigManager::getInstance().supportsAudio(context.request.model)) {
         throw GenAIException(
             GenAIErrorCode::UNSUPPORTED_MODALITY,
-            "Model '" + context.request.model + "' does not support audio input.",
-            400);
+            "Model '" + context.request.model + "' does not support audio input.");
     }
 
     // Begin the conversation-memory turn (if the caller opted into
@@ -193,8 +192,7 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
                 GenAIErrorCode::INVALID_REQUEST,
                 turn_result.message.empty()
                     ? "Conversation turn could not be started"
-                    : turn_result.message,
-                409);
+                    : turn_result.message);
         }
         memory_turn = turn_result.token;
         initial_memory = turn_result.memory.value_or(scheduler::GenieMemoryState{});

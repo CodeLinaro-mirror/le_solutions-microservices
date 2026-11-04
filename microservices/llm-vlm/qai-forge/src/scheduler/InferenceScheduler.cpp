@@ -114,8 +114,7 @@ void validateMetadata(const std::string& job_id,
     if (job_id.empty() || model_id.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Schedule metadata requires non-empty job_id and model_id",
-            400);
+            "Schedule metadata requires non-empty job_id and model_id");
     }
 }
 
@@ -171,8 +170,7 @@ SubmitResult GenerativeRuntimeHandle::submit(GenerativeJobPtr job) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
             "Generative job model does not match reserved runtime model '" +
-                metadata_.model_id + "'",
-            400);
+                metadata_.model_id + "'");
     }
 
     try {
@@ -251,8 +249,7 @@ SubmitResult PredictiveRuntimeHandle::submit(PredictiveJobPtr job) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
             "Predictive job model does not match reserved runtime model '" +
-                metadata_.model_id + "'",
-            400);
+                metadata_.model_id + "'");
     }
 
     try {

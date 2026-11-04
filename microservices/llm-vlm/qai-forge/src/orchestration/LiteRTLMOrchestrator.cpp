@@ -261,6 +261,7 @@ StandardResponse LiteRTLMOrchestrator::execute(
     int completion_tokens = 0;
     bool inference_error = false;
     std::string error_message;
+    std::string error_code;
 
     std::optional<std::chrono::steady_clock::time_point> first_token_time;
     std::chrono::steady_clock::time_point last_token_time{};
@@ -387,14 +388,26 @@ StandardResponse LiteRTLMOrchestrator::execute(
         [&](const IPCErrorEvent& error) {
             inference_error = true;
             error_message = error.message;
+            error_code = error.code;
         },
         prepared->kv_invalidated);
 
     if (inference_error) {
+        GenAIErrorCode code = GenAIErrorCode::INFERENCE_FAILED;
+        if (error_code == "unsupported_modality") {
+            code = GenAIErrorCode::UNSUPPORTED_MODALITY;
+        } else if (error_code == "media_too_large") {
+            code = GenAIErrorCode::MEDIA_TOO_LARGE;
+        } else if (error_code == "invalid_media") {
+            code = GenAIErrorCode::INVALID_MEDIA;
+        } else if (error_code == "context_length_exceeded") {
+            code = GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED;
+        } else if (error_code == "invalid_request") {
+            code = GenAIErrorCode::INVALID_REQUEST;
+        }
         throw GenAIException(
-            GenAIErrorCode::INFERENCE_FAILED,
-            "LiteRT-LM inference failed: " + error_message,
-            500);
+            code,
+            "LiteRT-LM inference failed: " + error_message);
     }
 
     // Extract thinking/answer content — via ReasoningRouter when the model
@@ -461,10 +474,9 @@ StandardResponse LiteRTLMOrchestrator::execute(
                   << info.model_id << " session=" << info.session_id
                   << " raw_response=\"" << content_text << "\"");
         throw GenAIException(
-            GenAIErrorCode::INFERENCE_FAILED,
+            GenAIErrorCode::TOOL_CALL_PARSE_FAILED,
             "The model attempted a tool call but produced output that "
-            "could not be parsed (tool_call_parse_failed)",
-            502);
+            "could not be parsed");
     } else {
         response.content = content_text;
     }

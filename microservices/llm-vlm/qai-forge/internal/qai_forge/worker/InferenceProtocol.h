@@ -295,8 +295,7 @@ public:
             msg.value("session_id", ""),
             msg.value("command_id", ""),
             msg.value("message", "Unknown error"),
-            msg.value("code", ""),
-            msg.value("http_status", 500)
+            msg.value("code", "")
         };
     }
 };

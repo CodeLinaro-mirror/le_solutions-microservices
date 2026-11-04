@@ -378,7 +378,6 @@ StandardResponse LlamaCppOrchestrator::execute(
     std::chrono::steady_clock::time_point last_token_time{};
     int decode_token_count = 0;
     std::string error_code;
-    int error_http_status = 500;
 
     if (streaming && on_token) {
         StreamChunk role_chunk;
@@ -434,7 +433,6 @@ StandardResponse LlamaCppOrchestrator::execute(
             inference_error = true;
             error_message = error.message;
             error_code = error.code;
-            error_http_status = error.http_status > 0 ? error.http_status : 500;
         },
         prepared->media,
         prepared->enable_thinking);
@@ -450,11 +448,12 @@ StandardResponse LlamaCppOrchestrator::execute(
             code = GenAIErrorCode::INVALID_MEDIA;
         } else if (error_code == "context_length_exceeded") {
             code = GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED;
+        } else if (error_code == "invalid_request") {
+            code = GenAIErrorCode::INVALID_REQUEST;
         }
         throw GenAIException(
             code,
-            "llama.cpp inference failed: " + error_message,
-            error_http_status);
+            "llama.cpp inference failed: " + error_message);
     }
 
     StandardResponse response;

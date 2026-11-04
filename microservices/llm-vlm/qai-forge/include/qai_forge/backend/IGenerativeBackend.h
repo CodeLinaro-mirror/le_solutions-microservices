@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "qai_forge/InternalDTOs.h"
 #include "qai_forge/backend/BackendCapabilities.h"
 #include "qai_forge/worker/InferenceEvents.h"
 #include <string>
@@ -84,7 +85,8 @@ public:
      */
     virtual void loadModel(const std::string& model_id) {
         (void)model_id;
-        throw std::runtime_error("Backend does not implement loadModel()");
+        throw GenAIException(GenAIErrorCode::NOT_IMPLEMENTED,
+                              "Backend does not implement loadModel()");
     }
 
     /**

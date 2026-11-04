@@ -928,7 +928,6 @@ void InferenceWorkerManager::executeStructuredRequest(
             error.session_id = session_id;
             error.message = e.what();
             error.code = "media_too_large";
-            error.http_status = 400;
             on_error(error);
             return;
         }

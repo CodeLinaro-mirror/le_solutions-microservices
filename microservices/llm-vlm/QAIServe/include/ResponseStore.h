@@ -11,6 +11,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "qai_forge/InternalDTOs.h"
+
 using ResponseStoreJson = nlohmann::ordered_json;
 
 /**
@@ -74,7 +76,7 @@ struct StoredSession {
  */
 struct BuildCandidateResult {
     bool ok = false;
-    int http_status = 200;
+    GenAIErrorCode error_code = GenAIErrorCode::INTERNAL_ERROR;
     std::string error_message;
     std::string session_id;
     ResponseStoreJson ancestor_messages = ResponseStoreJson::array();
@@ -86,7 +88,7 @@ struct BuildCandidateResult {
  */
 struct BeginResponseResult {
     bool ok = false;
-    int http_status = 200;
+    GenAIErrorCode error_code = GenAIErrorCode::INTERNAL_ERROR;
     std::string error_message;
     std::string response_id;
     std::string session_id;
@@ -110,7 +112,7 @@ enum class CancelOutcome {
  */
 struct CancelResponseResult {
     bool ok = false;
-    int http_status = 200;
+    GenAIErrorCode error_code = GenAIErrorCode::INTERNAL_ERROR;
     std::string error_message;
     std::string active_job_id;
     ResponseStoreJson response_object = ResponseStoreJson::object();
@@ -130,7 +132,7 @@ struct ExpiredResponse {
  */
 struct DeleteCascadeResult {
     bool ok = false;
-    int http_status = 200;
+    GenAIErrorCode error_code = GenAIErrorCode::INTERNAL_ERROR;
     std::string error_message;
 };
 
@@ -242,12 +244,12 @@ private:
         const ResponseStoreJson& incomplete_details);
 
     static BuildCandidateResult makeCandidateError(
-        int http_status,
+        GenAIErrorCode error_code,
         const std::string& error_message,
         const ResponseStoreJson& request_messages);
 
     static BeginResponseResult makeBeginError(
-        int http_status,
+        GenAIErrorCode error_code,
         const std::string& error_message);
 
     BuildCandidateResult buildCandidateMessagesLocked(

@@ -105,7 +105,7 @@ public:
      *
      * @param runtime  Runtime identifier: "qnn", "qnn_context_binary",
      *                 "snpe", "qnn_dlc", "litert", "tflite"
-     * @throws GenAIException(INVALID_REQUEST, 400) for unknown runtimes.
+     * @throws GenAIException(INVALID_REQUEST) for unknown runtimes.
      */
     static std::unique_ptr<PredictiveBackendAdapter>
     createPredictiveBackend(const std::string& runtime);
@@ -118,8 +118,8 @@ public:
      * is provided.
      *
      * @param model_id  Model identifier from ModelConfig.
-     * @throws GenAIException(MODEL_NOT_FOUND, 404) if model is unknown.
-     * @throws GenAIException(INVALID_REQUEST, 400) for unknown runtimes.
+     * @throws GenAIException(MODEL_NOT_FOUND) if model is unknown.
+     * @throws GenAIException(INVALID_REQUEST) for unknown runtimes.
      */
     static std::unique_ptr<PredictiveBackendAdapter>
     createPredictiveBackendForModel(const std::string& model_id);

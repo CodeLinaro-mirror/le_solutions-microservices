@@ -97,7 +97,7 @@ TEST(test_begin_duplicate_response_id_returns_409) {
                                       ResponseStoreJson::object());
 
     EXPECT(!result.ok);
-    EXPECT(result.http_status == 409);
+    EXPECT(result.error_code == GenAIErrorCode::REQUEST_CONFLICT);
 }
 
 TEST(test_begin_unknown_previous_response_returns_404) {
@@ -110,7 +110,7 @@ TEST(test_begin_unknown_previous_response_returns_404) {
         ResponseStoreJson::object());
 
     EXPECT(!result.ok);
-    EXPECT(result.http_status == 404);
+    EXPECT(result.error_code == GenAIErrorCode::RESPONSE_NOT_FOUND);
 }
 
 TEST(test_begin_previous_in_progress_returns_409) {
@@ -129,7 +129,7 @@ TEST(test_begin_previous_in_progress_returns_409) {
         ResponseStoreJson::object());
 
     EXPECT(!result.ok);
-    EXPECT(result.http_status == 409);
+    EXPECT(result.error_code == GenAIErrorCode::REQUEST_CONFLICT);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -293,7 +293,7 @@ TEST(test_delete_unknown_response_returns_404) {
     auto& store = ResponseStore::getInstance();
     auto result = store.deleteCascade("resp_ghost");
     EXPECT(!result.ok);
-    EXPECT(result.http_status == 404);
+    EXPECT(result.error_code == GenAIErrorCode::RESPONSE_NOT_FOUND);
 }
 
 TEST(test_delete_in_progress_response_returns_409) {
@@ -306,7 +306,7 @@ TEST(test_delete_in_progress_response_returns_409) {
 
     auto result = store.deleteCascade("resp_active");
     EXPECT(!result.ok);
-    EXPECT(result.http_status == 409);
+    EXPECT(result.error_code == GenAIErrorCode::REQUEST_CONFLICT);
 }
 
 TEST(test_delete_cascade_removes_children) {
@@ -473,7 +473,7 @@ TEST(test_build_candidate_unknown_previous_returns_404) {
         "resp_ghost", makeMessages("user", "Follow-up"));
 
     EXPECT(!result.ok);
-    EXPECT(result.http_status == 404);
+    EXPECT(result.error_code == GenAIErrorCode::RESPONSE_NOT_FOUND);
 }
 
 TEST(test_build_candidate_in_progress_previous_returns_409) {
@@ -488,7 +488,7 @@ TEST(test_build_candidate_in_progress_previous_returns_409) {
         "resp_ip", makeMessages("user", "Turn 2"));
 
     EXPECT(!result.ok);
-    EXPECT(result.http_status == 409);
+    EXPECT(result.error_code == GenAIErrorCode::REQUEST_CONFLICT);
 }
 
 TEST(test_build_candidate_multi_turn_chain) {

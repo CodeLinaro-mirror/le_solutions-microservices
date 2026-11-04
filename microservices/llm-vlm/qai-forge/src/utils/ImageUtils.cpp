@@ -250,7 +250,7 @@ ImageData ImageUtils::downloadImage(const std::string& url) {
     CURL* curl = curl_easy_init();
     if (!curl) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-            "Unable to download image from URL: " + url + " (curl init failed)", 400);
+            "Unable to download image from URL: " + url + " (curl init failed)");
     }
 
     std::vector<uint8_t> buffer;
@@ -294,7 +294,7 @@ ImageData ImageUtils::downloadImage(const std::string& url) {
             curl_slist_free_all(headers);
             curl_easy_cleanup(curl);
             throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-                "URL does not point to an image. Content-Type: " + ct, 400);
+                "URL does not point to an image. Content-Type: " + ct);
         }
     }
 
@@ -306,12 +306,12 @@ ImageData ImageUtils::downloadImage(const std::string& url) {
             ? std::string(error_buf)
             : "HTTP " + std::to_string(http_code);
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-            "Unable to download image from URL: " + url + " (" + err + ")", 400);
+            "Unable to download image from URL: " + url + " (" + err + ")");
     }
 
     if (buffer.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-            "Unable to download image from URL: " + url + " (empty response)", 400);
+            "Unable to download image from URL: " + url + " (empty response)");
     }
 
     // Validate size after download
@@ -325,7 +325,7 @@ ImageData ImageUtils::downloadImage(const std::string& url) {
     throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
         "Unable to download image from URL: " + url +
         ". Please provide the image as a base64 data URI instead "
-        "(data:image/jpeg;base64,...). URL download requires libcurl.", 400);
+        "(data:image/jpeg;base64,...). URL download requires libcurl.");
 #endif
 }
 
@@ -369,7 +369,7 @@ void ImageUtils::validateImageFormat(const std::vector<uint8_t>& data) {
     std::string fmt = detectImageFormat(data);
     if (fmt.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-            "Unsupported image format. Supported formats: JPEG, PNG, WEBP, GIF, BMP.", 400);
+            "Unsupported image format. Supported formats: JPEG, PNG, WEBP, GIF, BMP.");
     }
     // Reject animated GIFs (stb_image only loads the first frame anyway, but
     // we match the Python behaviour of explicitly rejecting them)
@@ -385,7 +385,7 @@ void ImageUtils::validateImageSize(size_t size_bytes) {
         float size_mb = static_cast<float>(size_bytes) / (1024.0f * 1024.0f);
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
             "Image exceeds size limit. Size: " + std::to_string(size_mb) +
-            " MB, Limit: " + std::to_string(MAX_IMAGE_SIZE_MB) + " MB.", 400);
+            " MB, Limit: " + std::to_string(MAX_IMAGE_SIZE_MB) + " MB.");
     }
 }
 
@@ -395,7 +395,7 @@ void ImageUtils::validateImageSize(size_t size_bytes) {
 ImageData ImageUtils::resolveImage(const std::string& url) {
     if (url.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-            "Image URL is empty.", 400);
+            "Image URL is empty.");
     }
 
     if (isBase64DataUri(url)) {
@@ -419,7 +419,7 @@ ImageData ImageUtils::resolveImage(const std::string& url) {
 
     throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
         "Unsupported image format. Provide a URL (https://...) or "
-        "base64 data URI (data:image/...;base64,...)", 400);
+        "base64 data URI (data:image/...;base64,...)");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -527,7 +527,7 @@ std::string ImageUtils::resolveToTempFile(const std::string& url) {
     std::vector<uint8_t> binary = base64Decode(img.base64_data);
     if (binary.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-            "Image decoded to empty binary data — check that the base64 payload is valid.", 400);
+            "Image decoded to empty binary data — check that the base64 payload is valid.");
     }
     validateImageSize(binary.size());
     validateImageFormat(binary);
@@ -701,7 +701,7 @@ std::vector<uint8_t> ImageUtils::preprocessImageToBuffer(
     std::vector<uint8_t> compressed = base64Decode(img.base64_data);
     if (compressed.empty()) {
         throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-            "Image decoded to empty binary data — check that the base64 payload is valid.", 400);
+            "Image decoded to empty binary data — check that the base64 payload is valid.");
     }
 
     // 2. Preprocess to float32 (L, D) tensor using model-specific adapter

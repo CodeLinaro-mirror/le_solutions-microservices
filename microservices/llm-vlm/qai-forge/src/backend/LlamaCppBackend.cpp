@@ -147,8 +147,7 @@ void LlamaCppBackend::loadModel(const std::string& model_id) {
     if (!model_config) {
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + model_id + "' not found. Check /v1/models for available models.",
-            404);
+            "Model '" + model_id + "' not found. Check the model registry for available models.");
     }
 
     // model_config->config_file is the raw .gguf path for llamacpp models
@@ -302,7 +301,6 @@ void LlamaCppBackend::generateStructured(
         error.session_id = session_id;
         error.message = "Loaded llama.cpp worker does not support audio input.";
         error.code = "unsupported_modality";
-        error.http_status = 400;
         on_error(error);
         return;
     }

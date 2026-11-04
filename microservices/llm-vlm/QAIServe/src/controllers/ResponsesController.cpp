@@ -30,7 +30,9 @@
 #include "mcp/McpAgenticLoop.h"
 #include "mcp/McpClientRegistry.h"
 #include "mcp/NativeToolRegistry.h"
+#include "errors/HttpErrorFormatter.h"
 #include "qai_forge/InternalDTOs.h"
+#include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/QaiForge.h"
@@ -674,21 +676,6 @@ static HttpResponsePtr make_error_response(int status_code, const std::string& m
         static_cast<HttpStatusCode>(status_code));
 }
 
-// Maps a GenAIException's GenAIErrorCode to the string the OpenAI-compatible
-// error envelope's "error.code" field expects. Mirrors grpc_util::MapErrorCode
-// (GrpcErrorMapping.cpp), which does the equivalent switch for the gRPC side.
-// Only context_length_exceeded has a client-recognized string today; every
-// other category leaves "code" null, same as the rest of this file already
-// does for errors raised outside TokenBudgetUtils.
-static std::string genai_error_code_to_string(GenAIErrorCode code) {
-    switch (code) {
-        case GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED:
-            return ResponsesConstants::ERROR_CODE_CONTEXT_LENGTH_EXCEEDED;
-        default:
-            return "";
-    }
-}
-
 static std::optional<json> get_stored_cancelled_response_object(
     const std::string& response_id) {
     std::optional<StoredResponse> stored =
@@ -989,11 +976,10 @@ void ResponsesController::createResponse(
         BuildCandidateResult walk =
             store.buildCandidateMessages(previous_response_id, request_messages);
         if (!walk.ok) {
-            callback(make_error_response(
-                walk.http_status,
+            callback(common::errors::makeErrorResponse(GenAIException(
+                walk.error_code,
                 walk.error_message,
-                "invalid_request_error",
-                "previous_response_id"));
+                std::string("previous_response_id"))));
             return;
         }
         BeginResponseResult begin = store.beginResponse(
@@ -1004,11 +990,10 @@ void ResponsesController::createResponse(
             walk.current_request_messages,
             metadata);
         if (!begin.ok) {
-            callback(make_error_response(
-                begin.http_status,
+            callback(common::errors::makeErrorResponse(GenAIException(
+                begin.error_code,
                 begin.error_message,
-                "invalid_request_error",
-                "previous_response_id"));
+                std::string("previous_response_id"))));
             return;
         }
 
@@ -1179,14 +1164,9 @@ void ResponsesController::createResponse(
                                 response_id,
                                 make_store_error_object(
                                     "server_error", error_msg));
-                            json code_value = "server_error";
-                            if (error_code.has_value()) {
-                                const std::string mapped_code =
-                                    genai_error_code_to_string(error_code.value());
-                                code_value = mapped_code.empty()
-                                    ? json(nullptr)
-                                    : json(mapped_code);
-                            }
+                            json code_value = error_code.has_value()
+                                ? json(qai_forge::errors::wireCodeFor(error_code.value()))
+                                : json("server_error");
                             emit_event("error", {
                                 {"type",    "error"},
                                 {"code",    code_value},
@@ -1254,17 +1234,14 @@ void ResponsesController::createResponse(
 
         } catch (const GenAIException& e) {
             qai_forge::QaiForge::getInstance().cancel(response_id);
+            const bool is_server_error =
+                qai_forge::errors::httpStatusFor(e.code) >= 500;
             store.failResponse(
                 response_id,
                 make_store_error_object(
-                    e.http_status >= 500
-                        ? "server_error"
-                        : "invalid_request_error",
+                    is_server_error ? "server_error" : "invalid_request_error",
                     e.message));
-            std::string error_type = (e.http_status >= 500) ? "server_error"
-                                                             : "invalid_request_error";
-            callback(make_error_response(e.http_status, e.message, error_type,
-                                          "", genai_error_code_to_string(e.code)));
+            callback(common::errors::makeErrorResponse(e));
         } catch (const std::exception& e) {
             qai_forge::QaiForge::getInstance().cancel(response_id);
             store.failResponse(
@@ -1291,11 +1268,10 @@ void ResponsesController::createResponse(
     BuildCandidateResult walk =
         store.buildCandidateMessages(previous_response_id, request_messages);
     if (!walk.ok) {
-        callback(make_error_response(
-            walk.http_status,
+        callback(common::errors::makeErrorResponse(GenAIException(
+            walk.error_code,
             walk.error_message,
-            "invalid_request_error",
-            "previous_response_id"));
+            std::string("previous_response_id"))));
         return;
     }
     std::string function_output_error;
@@ -1348,12 +1324,10 @@ void ResponsesController::createResponse(
                     tools_for_budget,
                     requested_max_output_tokens);
             if (!budget.ok) {
-                callback(make_error_response(
-                    budget.http_status,
+                callback(common::errors::makeErrorResponse(GenAIException(
+                    budget.error_code,
                     budget.error_message,
-                    "invalid_request_error",
-                    budget.error_param,
-                    budget.error_code));
+                    budget.error_param)));
                 return;
             }
             resolved_max_output_tokens =
@@ -1369,11 +1343,10 @@ void ResponsesController::createResponse(
         walk.current_request_messages,
         metadata);
     if (!begin.ok) {
-        callback(make_error_response(
-            begin.http_status,
+        callback(common::errors::makeErrorResponse(GenAIException(
+            begin.error_code,
             begin.error_message,
-            "invalid_request_error",
-            "previous_response_id"));
+            std::string("previous_response_id"))));
         return;
     }
 
@@ -1719,19 +1692,16 @@ void ResponsesController::createResponse(
                             bool failed = ResponseStore::getInstance().failResponse(
                                 response_id,
                                 make_store_error_object(
-                                    error.http_status >= 500 ? "server_error" : "invalid_request_error",
+                                    qai_forge::errors::httpStatusFor(error.code) >= 500
+                                        ? "server_error" : "invalid_request_error",
                                     error.message));
 
                             if (!failed && emit_cancelled_if_stored()) {
                                 // Already cancelled, don't emit error
                             } else {
-                                const std::string mapped_code =
-                                    genai_error_code_to_string(error.code);
                                 emit_event("error", {
                                     {"type",    "error"},
-                                    {"code",    mapped_code.empty()
-                                                    ? json(nullptr)
-                                                    : json(mapped_code)},
+                                    {"code",    qai_forge::errors::wireCodeFor(error.code)},
                                     {"message", error.message}
                                 });
                             }
@@ -1773,13 +1743,9 @@ void ResponsesController::createResponse(
 
                     } catch (const GenAIException& e) {
                         LOG_ERROR("[ResponsesController] Exception in generateStream setup: " << e.message);
-                        const std::string mapped_code =
-                            genai_error_code_to_string(e.code);
                         emit_event("error", {
                             {"type",    "error"},
-                            {"code",    mapped_code.empty()
-                                            ? json(nullptr)
-                                            : json(mapped_code)},
+                            {"code",    qai_forge::errors::wireCodeFor(e.code)},
                             {"message", e.message}
                         });
                         stream->send("data: [DONE]\n\n");
@@ -1853,11 +1819,12 @@ void ResponsesController::createResponse(
         }
 
     } catch (const GenAIException& e) {
-        std::string error_type = (e.http_status >= 500) ? "server_error"
-                                                         : "invalid_request_error";
         bool failed = store.failResponse(
             response_id,
-            make_store_error_object(error_type, e.message));
+            make_store_error_object(
+                qai_forge::errors::httpStatusFor(e.code) >= 500
+                    ? "server_error" : "invalid_request_error",
+                e.message));
         if (!failed) {
             std::optional<json> cancelled_response =
                 get_stored_cancelled_response_object(response_id);
@@ -1866,8 +1833,7 @@ void ResponsesController::createResponse(
                 return;
             }
         }
-        callback(make_error_response(e.http_status, e.message, error_type,
-                                      "", genai_error_code_to_string(e.code)));
+        callback(common::errors::makeErrorResponse(e));
     } catch (const std::exception& e) {
         bool failed = store.failResponse(
             response_id,
@@ -1965,12 +1931,12 @@ void ResponsesController::deleteResponse(
         ResponseStore::getInstance().deleteCascade(response_id);
 
     if (!result.ok) {
-        std::string param =
-            result.http_status == 409 ? "response_id" : "";
-        callback(make_error_response(result.http_status,
-                                     result.error_message,
-                                     "invalid_request_error",
-                                     param));
+        std::optional<std::string> param =
+            result.error_code == GenAIErrorCode::REQUEST_CONFLICT
+                ? std::make_optional<std::string>("response_id")
+                : std::nullopt;
+        callback(common::errors::makeErrorResponse(
+            GenAIException(result.error_code, result.error_message, param)));
         return;
     }
 
@@ -2004,10 +1970,8 @@ void ResponsesController::cancelResponse(
         ResponseStore::getInstance().cancelResponseDetailed(response_id);
 
     if (!result.ok) {
-        callback(make_error_response(
-            result.http_status,
-            result.error_message,
-            "invalid_request_error"));
+        callback(common::errors::makeErrorResponse(
+            GenAIException(result.error_code, result.error_message)));
         return;
     }
 

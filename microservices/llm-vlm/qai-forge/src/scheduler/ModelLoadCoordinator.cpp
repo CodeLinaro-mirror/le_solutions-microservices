@@ -133,8 +133,7 @@ ModelLoadCoordinator::LoadReservation ModelLoadCoordinator::acquire(
                     "MB, required=" +
                     std::to_string(required_memory_mb) +
                     "MB, headroom=" +
-                    std::to_string(memory_headroom_mb_) + "MB",
-                503);
+                    std::to_string(memory_headroom_mb_) + "MB");
         }
 
         cv_.wait_for(lock, std::chrono::milliseconds(100));
@@ -142,8 +141,7 @@ ModelLoadCoordinator::LoadReservation ModelLoadCoordinator::acquire(
 
     throw GenAIException(
         GenAIErrorCode::HARDWARE_UNAVAILABLE,
-        "Model load cancelled while the inference scheduler is shutting down",
-        503);
+        "Model load cancelled while the inference scheduler is shutting down");
 }
 
 ModelLoadCoordinator::LoadReservation ModelLoadCoordinator::tryAcquire(

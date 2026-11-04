@@ -84,16 +84,30 @@ enum class GenAIErrorCode {
     INSUFFICIENT_MEMORY,
     HARDWARE_UNAVAILABLE,
     INVALID_REQUEST,
-    INTERNAL_ERROR
+    INTERNAL_ERROR,
+    // Split out of INFERENCE_FAILED: upstream tool-call output failed to parse.
+    TOOL_CALL_PARSE_FAILED,
+    // Split out of INVALID_REQUEST: lease/resumption conflicts (same response
+    // already has a different active operation).
+    REQUEST_CONFLICT,
+    // Split out of TOOL_RESPONSE_TIMEOUT: the referenced response/operation
+    // does not exist (as opposed to timing out waiting on it).
+    RESPONSE_NOT_FOUND,
+    // Backend does not implement an optional capability.
+    NOT_IMPLEMENTED
 };
 
 struct GenAIException : std::exception {
     GenAIErrorCode code;
     std::string message;
-    int http_status;
+    std::optional<std::string> param;
+    json detail = json::object();
 
-    GenAIException(GenAIErrorCode code, std::string message, int http_status)
-        : code(code), message(std::move(message)), http_status(http_status) {}
+    GenAIException(GenAIErrorCode code, std::string message,
+                    std::optional<std::string> param = std::nullopt,
+                    json detail = json::object())
+        : code(code), message(std::move(message)),
+          param(std::move(param)), detail(std::move(detail)) {}
 
     const char* what() const noexcept override {
         return message.c_str();
