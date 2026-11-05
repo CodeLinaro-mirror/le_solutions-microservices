@@ -65,7 +65,10 @@ public:
     QNNEngine(const std::string& model_file,
               const std::string& backend_lib,
               const std::string& sys_lib,
-              std::optional<uint32_t> selected_device_id = std::nullopt);
+              std::optional<uint32_t> selected_device_id = std::nullopt,
+              // Raw Qnn_Priority_t value (e.g. 100 = QNN_PRIORITY_NORMAL).
+              // Avoids leaking QNN SDK types into this public header.
+              int priority_value = 100);
 
     ~QNNEngine();
 

@@ -101,19 +101,30 @@ std::optional<uint32_t> QnnLaunchOptions::selectedDeviceId(
     return selected;
 }
 
+int32_t QnnLaunchOptions::qnnPriorityValue(RuntimePriority priority) {
+    // Mirrors QNN_PRIORITY_* enum values from QnnTypes.h.
+    switch (priority) {
+        case RuntimePriority::LOW:      return 0;   // QNN_PRIORITY_LOW
+        case RuntimePriority::NORMAL:   return 100; // QNN_PRIORITY_NORMAL
+        case RuntimePriority::HIGH:     return 200; // QNN_PRIORITY_HIGH
+        case RuntimePriority::CRITICAL: return 400; // QNN_PRIORITY_CRITICAL
+    }
+    return 100;
+}
+
 nlohmann::ordered_json QnnLaunchOptions::toInitOptions(
     const ExecutionPlan& plan) {
     const auto selected = selectedDeviceId(plan);
-    if (!selected.has_value()) {
-        return nlohmann::ordered_json::object();
+
+    nlohmann::ordered_json qnn_options = {
+        {"qnn_priority", qnnPriorityValue(plan.priority)}
+    };
+    if (selected.has_value()) {
+        qnn_options["device_id"] = *selected;
+        qnn_options["require_exact"] = true;
     }
 
-    return {
-        {"qnn", {
-            {"device_id", *selected},
-            {"require_exact", true}
-        }}
-    };
+    return {{"qnn", qnn_options}};
 }
 
 }  // namespace execution

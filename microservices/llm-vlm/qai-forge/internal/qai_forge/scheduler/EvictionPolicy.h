@@ -69,6 +69,12 @@ private:
         long model_memory_mb = 0;
     };
 
+    // Secondary eviction-ranking signal (plan section 7): among equally
+    // idle candidates, prefer evicting LOW/NORMAL replicas over HIGH/
+    // CRITICAL ones — avoids reclaiming the sole high-priority replica
+    // when a lower-priority one has been idle for the same duration.
+    static int priorityEvictionRank(qai_forge::RuntimePriority priority);
+
     static bool isActiveReservedState(ModelRuntimeState state);
     static bool isColdWaitingState(ModelRuntimeState state);
     static bool isIdleTimeoutExpired(

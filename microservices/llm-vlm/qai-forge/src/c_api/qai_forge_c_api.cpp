@@ -270,6 +270,8 @@ int qai_forge_infer(const char*  request_json,
         TensorInferenceRequest req;
         req.model      = j.value("model", "");
         req.request_id = j.value("id", "");
+        if (j.contains("priority") && j["priority"].is_string())
+            req.priority = qai_forge::runtimePriorityFromString(j["priority"].get<std::string>());
 
         if (j.contains("inputs") && j["inputs"].is_array()) {
             for (const auto& inp : j["inputs"]) {

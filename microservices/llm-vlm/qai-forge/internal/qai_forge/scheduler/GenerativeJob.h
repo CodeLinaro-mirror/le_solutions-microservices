@@ -34,6 +34,9 @@ struct GenerativeJob {
     std::string response_id;
     std::string session_id;
     std::string tool_chain_id;
+    // Retained so a queued turn can be prepared for a replacement replica.
+    CreateChatCompletionRequest original_request;
+    std::atomic<bool> needs_reprepare{false};
     std::optional<MemoryTurnCommitToken> memory_turn;
     // The memory snapshot this job's prepare() call was given, carried
     // forward so OrchestratorAdapter::createPostTurnTask() can copy it into
@@ -43,6 +46,11 @@ struct GenerativeJob {
 
     JobKind kind = JobKind::HTTP_NON_STREAMING;
     JobPriority priority = JobPriority::ANY_REQUEST;
+    // RuntimePriority tier the caller requested. Lets WarmModelPool detect
+    // a mismatch between the reserved runtime's tier and this and redirect
+    // to the priority backlog instead.
+    qai_forge::RuntimePriority requested_runtime_priority =
+        qai_forge::RuntimePriority::NORMAL;
     // Opaque state produced by IGenerativeOrchestrator::prepare(). Replaces
     // the old closed std::variant<GeniePreparedRequest, LlamaCppPreparedRequest,
     // LiteRTLMPreparedRequest> — see PreparedGenerationState's doc comment.

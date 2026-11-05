@@ -85,15 +85,29 @@ std::string SnpeLaunchOptions::runtimeOrder(const ExecutionPlan& plan) {
     return extractRuntimeOrder(preference->target.target_id);
 }
 
+int32_t SnpeLaunchOptions::snpePriorityValue(RuntimePriority priority) {
+    // Mirrors Snpe_ExecutionPriorityHint_t enum values from DlEnums.h.
+    switch (priority) {
+        case RuntimePriority::LOW:      return 2; // SNPE_EXECUTION_PRIORITY_LOW
+        case RuntimePriority::NORMAL:   return 0; // SNPE_EXECUTION_PRIORITY_NORMAL
+        case RuntimePriority::HIGH:     return 1; // SNPE_EXECUTION_PRIORITY_HIGH
+        case RuntimePriority::CRITICAL: return 6; // SNPE_EXECUTION_PRIORITY_CRITICAL
+    }
+    return 0;
+}
+
 nlohmann::ordered_json SnpeLaunchOptions::toInitOptions(
     const ExecutionPlan& plan) {
     const std::string order = runtimeOrder(plan);
-    if (order.empty()) {
-        return nlohmann::ordered_json::object();
+
+    nlohmann::ordered_json snpe_options = {
+        {"snpe_priority", snpePriorityValue(plan.priority)}
+    };
+    if (!order.empty()) {
+        snpe_options["runtime_order"] = order;
     }
 
-    return nlohmann::ordered_json{
-        {"snpe", {{"runtime_order", order}}}};
+    return {{"snpe", snpe_options}};
 }
 
 }  // namespace execution

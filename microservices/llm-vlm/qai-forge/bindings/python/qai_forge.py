@@ -197,6 +197,7 @@ class QaiForge:
         top_p: float = 1.0,
         top_k: int = 40,
         user: Optional[str] = None,
+        priority: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Blocking chat completion.
@@ -218,6 +219,10 @@ class QaiForge:
         user : str, optional
             Scope for private Genie runtime memory. The complete message
             history must still be supplied on every request.
+        priority : str, optional
+            One of ``"low"``, ``"normal"``, ``"high"``, ``"critical"``.
+            Baked into the replica at model-load time (not a per-turn
+            override). Defaults to ``"normal"`` when omitted.
 
         Returns
         -------
@@ -232,7 +237,7 @@ class QaiForge:
             If the C API returns a non-zero error code.
         """
         req_bytes = self._build_request_bytes(
-            model, messages, max_tokens, temperature, top_p, top_k, user
+            model, messages, max_tokens, temperature, top_p, top_k, user, priority
         )
         resp_ptr = ctypes.c_char_p(None)
         err_ptr  = ctypes.c_char_p(None)
@@ -363,6 +368,7 @@ class QaiForge:
         top_p: float,
         top_k: int,
         user: Optional[str],
+        priority: Optional[str] = None,
     ) -> bytes:
         req: Dict[str, Any] = {
             "model":                 model,
@@ -374,4 +380,6 @@ class QaiForge:
         }
         if user:
             req["user"] = user
+        if priority:
+            req["priority"] = priority
         return json.dumps(req).encode("utf-8")

@@ -106,6 +106,18 @@ InferenceSchedulerConfig configFromEnvironment() {
     config.predictive_pool_config.max_replicas_per_model =
         max_replicas_per_model;
 
+    // Max replicas created solely for priority diversity (vs. load).
+    // Default 1 (see WarmModelPoolConfig::max_priority_driven_replicas_per_model);
+    // 0 disables priority-driven replica creation and promotion/backlog
+    // behavior entirely.
+    const size_t max_priority_driven_replicas_per_model = parseSizeEnv(
+        "MAX_PRIORITY_DRIVEN_REPLICAS_PER_MODEL",
+        config.generative_pool_config.max_priority_driven_replicas_per_model);
+    config.generative_pool_config.max_priority_driven_replicas_per_model =
+        max_priority_driven_replicas_per_model;
+    config.predictive_pool_config.max_priority_driven_replicas_per_model =
+        max_priority_driven_replicas_per_model;
+
     return config;
 }
 
@@ -326,6 +338,7 @@ void InferenceScheduler::start() {
     });
     model_load_coordinator_->start();
     generative_pool_.start();
+    predictive_pool_.start();
     started_ = true;
     LOG_INFO("[InferenceScheduler] Started");
 }
@@ -335,7 +348,7 @@ GenerativeRuntimeHandle InferenceScheduler::reserve(
     validateMetadata(metadata.job_id, metadata.model_id);
     GenerativeScheduleMetadata stored_metadata = metadata;
     ModelRuntime* runtime = generative_pool_.reserve(
-        metadata.model_id, metadata.session_id);
+        metadata.model_id, metadata.session_id, metadata.runtime_priority);
     return GenerativeRuntimeHandle(
         &generative_pool_,
         runtime,
@@ -346,7 +359,8 @@ PredictiveRuntimeHandle InferenceScheduler::reserve(
     const PredictiveScheduleMetadata& metadata) {
     validateMetadata(metadata.job_id, metadata.model_id);
     PredictiveScheduleMetadata stored_metadata = metadata;
-    PredictiveModelRuntime* runtime = predictive_pool_.reserve(metadata.model_id);
+    PredictiveModelRuntime* runtime = predictive_pool_.reserve(
+        metadata.model_id, metadata.runtime_priority);
     return PredictiveRuntimeHandle(
         &predictive_pool_,
         runtime,

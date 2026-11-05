@@ -9,6 +9,7 @@
 #include "qai_forge/scheduler/ModelLoadCoordinator.h"
 #include "qai_forge/scheduler/PredictiveModelPool.h"
 #include "qai_forge/scheduler/WarmModelPool.h"
+#include "qai_forge/RuntimePriority.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -25,11 +26,18 @@ struct GenerativeScheduleMetadata {
     std::string model_id;
     std::string session_id;
     JobPriority priority = JobPriority::ANY_REQUEST;
+    // Native runtime priority (QNN/SNPE/GenIE/LiteRT), distinct from the
+    // above software-queue priority. Selects/creates a replica at this
+    // tier — see WarmModelPool::reserve().
+    qai_forge::RuntimePriority runtime_priority =
+        qai_forge::RuntimePriority::NORMAL;
 };
 
 struct PredictiveScheduleMetadata {
     std::string job_id;
     std::string model_id;
+    qai_forge::RuntimePriority runtime_priority =
+        qai_forge::RuntimePriority::NORMAL;
 };
 
 inline WarmModelPoolConfig defaultPredictivePoolConfig() {

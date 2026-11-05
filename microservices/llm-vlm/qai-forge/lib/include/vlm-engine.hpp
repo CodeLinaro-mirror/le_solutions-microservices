@@ -25,9 +25,11 @@
 class VlmEngine {
 public:
     // Loads the model. Throws std::runtime_error on failure.
+    // priority_value: raw GeniePipeline_Priority_t value (100 = NORMAL default).
     VlmEngine(const std::string& model_id,
               const std::string& config_path,
-              const std::string& sampler_config_path = "sampler.json");
+              const std::string& sampler_config_path = "sampler.json",
+              int priority_value = 100);
     ~VlmEngine();
 
     // Non-copyable, non-movable (owns GenIE handles)

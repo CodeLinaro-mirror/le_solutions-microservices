@@ -5,6 +5,8 @@
 
 #include "qai_forge/execution/ExecutionPlan.h"
 
+#include <cstdint>
+
 #include <nlohmann/json.hpp>
 
 namespace qai_forge {
@@ -18,8 +20,13 @@ public:
     // for malformed or non-SNPE plans.
     static std::string runtimeOrder(const ExecutionPlan& plan);
 
-    // Automatic plans return an empty object.
+    // "snpe_priority" is always included (maps RuntimePriority ->
+    // Snpe_ExecutionPriorityHint_t int value); "runtime_order" only when
+    // the plan specifies one.
     static nlohmann::ordered_json toInitOptions(const ExecutionPlan& plan);
+
+    // RuntimePriority -> Snpe_ExecutionPriorityHint_t integer value.
+    static int32_t snpePriorityValue(RuntimePriority priority);
 };
 
 }  // namespace execution

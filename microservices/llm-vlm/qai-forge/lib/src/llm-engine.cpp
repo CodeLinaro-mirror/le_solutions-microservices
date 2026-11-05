@@ -219,7 +219,8 @@ struct LlmEngine::Impl {
 // ─────────────────────────────────────────────────────────────────────────────
 LlmEngine::LlmEngine(const std::string& model_id,
                      const std::string& config_path,
-                     const std::string& sampler_config_path)
+                     const std::string& sampler_config_path,
+                     int priority_value)
     : m_impl(std::make_unique<Impl>()) {
     m_impl->model_id = model_id;
     m_impl->sampler_config_path = sampler_config_path.empty() ? "sampler.json" : sampler_config_path;
@@ -262,6 +263,14 @@ LlmEngine::LlmEngine(const std::string& model_id,
         GenieDialogConfig_free(dialog_config);
         if (status != GENIE_STATUS_SUCCESS || !m_impl->dialog_handle)
             throw std::runtime_error("[LlmEngine] Failed to create dialog");
+
+        // NORMAL_HIGH/HIGH may be silently downgraded by the backend — not
+        // an error, so no throw on a non-success/non-general-error status.
+        status = GenieDialog_setPriority(
+            m_impl->dialog_handle, "primary",
+            static_cast<GenieDialog_Priority_t>(priority_value));
+        if (status == GENIE_STATUS_ERROR_GENERAL)
+            throw std::runtime_error("[LlmEngine] Failed to set dialog priority");
     }
 
     std::cout << "[LlmEngine] Model loaded: " << model_id << std::endl;

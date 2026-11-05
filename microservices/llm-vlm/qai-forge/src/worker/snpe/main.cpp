@@ -15,11 +15,12 @@
 // LOAD_MODEL). INIT parameters differ:
 //   {"type":"LOAD_MODEL","model_id":"...","model_file":"...","delegate":"dsp",
 //    "output_tensors":["..."],"shm_dir_bytes":<uint>,
-//    "snpe":{"runtime_order":"DSP,GPU,CPU"}}
-//   ("snpe" is present only when the resolved ExecutionPlan specifies a
-//    runtime order; the worker derives "delegate" from it via
-//    delegateFromRuntimeOrder(). When absent, the worker's own "delegate"
-//    field/default applies — automatic binding.)
+//    "snpe":{"runtime_order":"DSP,GPU,CPU","snpe_priority":<int>}}
+//   ("snpe" is always present — "snpe_priority" maps RuntimePriority to
+//    Snpe_ExecutionPriorityHint_t; "runtime_order" is present only when
+//    the resolved ExecutionPlan specifies one, from which the worker
+//    derives "delegate" via delegateFromRuntimeOrder(). Without it, the
+//    worker's own "delegate" field/default applies — automatic binding.)
 //
 // Post-LOAD_MODEL READY reports the achieved binding:
 //   {"type":"READY","model_id":"...","provider":"snpe",
@@ -345,12 +346,15 @@ int main() {
                 std::string model_file = msg.value("model_file", "");
                 std::string delegate = msg.value("delegate", "dsp");
                 std::string runtime_order;
+                int priority_value = 0; // SNPE_EXECUTION_PRIORITY_NORMAL default
 
-                if (msg.contains("snpe") && msg["snpe"].is_object() &&
-                    msg["snpe"].contains("runtime_order")) {
-                    runtime_order =
-                        msg["snpe"]["runtime_order"].get<std::string>();
-                    delegate = delegateFromRuntimeOrder(runtime_order);
+                if (msg.contains("snpe") && msg["snpe"].is_object()) {
+                    priority_value = msg["snpe"].value("snpe_priority", 0);
+                    if (msg["snpe"].contains("runtime_order")) {
+                        runtime_order =
+                            msg["snpe"]["runtime_order"].get<std::string>();
+                        delegate = delegateFromRuntimeOrder(runtime_order);
+                    }
                 }
 
                 std::vector<std::string> output_tensors;
@@ -365,7 +369,7 @@ int main() {
                 slot->shm_dir_bytes = shm_dir_bytes;
                 slot->shm_fd = fd;
                 slot->engine = std::make_unique<SNPEEngine>(
-                    model_file, delegate, output_tensors);
+                    model_file, delegate, output_tensors, priority_value);
 
                 json ready = {
                     {"type", "READY"},

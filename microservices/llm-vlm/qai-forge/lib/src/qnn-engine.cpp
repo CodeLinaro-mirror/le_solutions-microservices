@@ -276,7 +276,8 @@ static std::string qnnDtypeToString(Qnn_DataType_t dt) {
 QNNEngine::QNNEngine(const std::string& model_file,
                      const std::string& backend_lib,
                      const std::string& sys_lib,
-                     std::optional<uint32_t> selected_device_id)
+                     std::optional<uint32_t> selected_device_id,
+                     int priority_value)
     : impl_(std::make_unique<Impl>())
 {
     auto& m = *impl_;
@@ -448,7 +449,12 @@ QNNEngine::QNNEngine(const std::string& model_file,
     }
 
     // ── 7. Create context from binary ─────────────────────────────────────────
-    const QnnContext_Config_t** ctx_cfg = nullptr;
+    // Priority sets the default for all graphs in this context.
+    QnnContext_Config_t priority_cfg = QNN_CONTEXT_CONFIG_INIT;
+    priority_cfg.option = QNN_CONTEXT_CONFIG_OPTION_PRIORITY;
+    priority_cfg.priority = static_cast<Qnn_Priority_t>(priority_value);
+    const QnnContext_Config_t* ctx_cfg_list[] = {&priority_cfg, nullptr};
+    const QnnContext_Config_t** ctx_cfg = ctx_cfg_list;
     if (m.interface.contextCreateFromBinary(
             m.backend, m.device, ctx_cfg,
             static_cast<void*>(m.binary_buf.data()),

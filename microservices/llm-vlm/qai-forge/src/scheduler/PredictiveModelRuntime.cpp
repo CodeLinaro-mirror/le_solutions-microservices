@@ -37,18 +37,11 @@ GenAIException executionError(const std::string& model_id,
         "Inference failed for model '" + model_id + "': " + error.what());
 }
 
-size_t requestBatchSize(const TensorInferenceRequest& request) {
-    if (request.inputs.empty() || request.inputs.front().shape.empty() ||
-        request.inputs.front().shape.front() <= 0) {
-        return 0;
-    }
-    return static_cast<size_t>(request.inputs.front().shape.front());
-}
-
 bool canAppend(const TensorInferenceRequest& candidate,
                size_t used,
                size_t capacity) {
-    const size_t candidate_batch = requestBatchSize(candidate);
+    const size_t candidate_batch =
+        PredictiveModelRuntime::requestBatchSize(candidate);
     return candidate_batch > 0 && candidate_batch <= capacity - used;
 }
 
@@ -106,7 +99,8 @@ PredictiveModelRuntime::PredictiveModelRuntime(
     long model_memory_mb,
     std::shared_ptr<PlacementAdmissionGateway> placement,
     ModelRuntimeEvents events,
-    uint64_t replica_id)
+    uint64_t replica_id,
+    qai_forge::RuntimePriority native_priority)
     : model_id_(model_id),
       runtime_id_{model_id, replica_id},
       backend_(std::move(backend)),
@@ -114,6 +108,7 @@ PredictiveModelRuntime::PredictiveModelRuntime(
       load_coordinator_(std::move(load_coordinator)),
       placement_(std::move(placement)),
       model_memory_mb_(model_memory_mb > 0 ? model_memory_mb : 512),
+      native_priority_(native_priority),
       events_(std::move(events)) {
     if (model_id_.empty()) {
         throw std::invalid_argument(
@@ -158,9 +153,78 @@ void PredictiveModelRuntime::start() {
             throw;
         }
     }
-    notifyStateChanged(ModelRuntimeState::NotResident);
+    ensureBatchCapacityComputed();
     LOG_INFO("[PredictiveModelRuntime] Started executor: model=" << model_id_
              << " replica=" << runtime_id_.replica_id);
+}
+
+size_t PredictiveModelRuntime::requestBatchSize(
+    const TensorInferenceRequest& request) {
+    if (request.inputs.empty() || request.inputs.front().shape.empty() ||
+        request.inputs.front().shape.front() <= 0) {
+        return 0;
+    }
+    return static_cast<size_t>(request.inputs.front().shape.front());
+}
+
+void PredictiveModelRuntime::ensureBatchCapacityComputed() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (batch_capacity_.has_value()) {
+            return;
+        }
+    }
+    const auto stored_config =
+        ModelConfigManager::getInstance().getModelConfig(model_id_);
+    const std::optional<ModelConfig> config =
+        stored_config ? std::optional<ModelConfig>(*stored_config)
+                      : std::nullopt;
+    size_t computed = 1;
+    if (config && !config->input_specs.empty() &&
+        !config->input_specs.front().shape.empty() &&
+        config->input_specs.front().shape.front() > 1) {
+        computed = static_cast<size_t>(
+            config->input_specs.front().shape.front());
+        for (const auto& spec : config->input_specs) {
+            if (spec.shape.empty() || spec.shape.front() <= 0 ||
+                static_cast<size_t>(spec.shape.front()) != computed) {
+                computed = 1;
+                break;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!batch_capacity_.has_value()) {
+            batch_capacity_ = computed;
+        }
+    }
+    cached_batch_capacity_.store(computed, std::memory_order_relaxed);
+}
+
+std::vector<PredictiveJobPtr> PredictiveModelRuntime::drainQueuedJobs() {
+    std::vector<PredictiveJobPtr> drained;
+    std::lock_guard<std::mutex> lock(mutex_);
+    drained.reserve(queue_.size());
+    for (auto& queued : queue_) {
+        drained.push_back(std::move(queued.job));
+    }
+    queue_.clear();
+    queue_depth_relaxed_.store(0, std::memory_order_relaxed);
+    return drained;
+}
+
+PredictiveAdmissionSnapshot PredictiveModelRuntime::admissionSnapshot() const {
+    PredictiveAdmissionSnapshot snapshot;
+    size_t cached = cached_batch_capacity_.load(std::memory_order_relaxed);
+    snapshot.batch_capacity = cached > 0 ? cached : 1;
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t total = 0;
+    for (const auto& queued : queue_) {
+        total += requestBatchSize(queued.job->prepared);
+    }
+    snapshot.queued_samples = total;
+    return snapshot;
 }
 
 bool PredictiveModelRuntime::enqueue(PredictiveJobPtr job,
@@ -267,28 +331,13 @@ void PredictiveModelRuntime::executorLoop() {
         std::vector<scheduler::PredictiveBatchEntry> batch;
         size_t used = 0;
         if (!batch_capacity_.has_value()) {
-            const auto stored_config =
-                ModelConfigManager::getInstance().getModelConfig(model_id_);
-			const std::optional<ModelConfig> config =
-            stored_config ? std::optional<ModelConfig>(*stored_config)
-                          : std::nullopt;
-            size_t computed = 1;
-            if (config && !config->input_specs.empty() &&
-                !config->input_specs.front().shape.empty() &&
-                config->input_specs.front().shape.front() > 1) {
-                computed = static_cast<size_t>(
-                    config->input_specs.front().shape.front());
-                for (const auto& spec : config->input_specs) {
-                    if (spec.shape.empty() || spec.shape.front() <= 0 ||
-                        static_cast<size_t>(spec.shape.front()) != computed) {
-                        computed = 1;
-                        break;
-                    }
-                }
-            }
-            batch_capacity_ = computed;
+            // Normally already computed by start() before this thread runs
+            // its first iteration; this is a defensive fallback in case the
+            // thread reaches here first (benign race — both paths compute
+            // and cache the identical value).
+            ensureBatchCapacityComputed();
         }
-        size_t capacity = *batch_capacity_;
+        size_t capacity = batch_capacity_.has_value() ? *batch_capacity_ : 1;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -632,8 +681,12 @@ void PredictiveModelRuntime::ensureModelLoaded() {
                     "Placement admission denied for model '" + model_id_ +
                         "': " + placement_admission.denial_reason);
             }
+            // Placement is priority-agnostic; patch in the replica's priority.
+            qai_forge::execution::ExecutionPlan plan =
+                placement_admission.reservation.plan();
+            plan.priority = native_priority_;
             qai_forge::execution::RuntimeLaunchRequest launch_request{
-                runtime_id_, model_id_, placement_admission.reservation.plan()};
+                runtime_id_, model_id_, plan};
             backend_->initialize(launch_request);
             // (unchanged call site — PredictiveBackendAdapter::initialize()
             // takes the same RuntimeLaunchRequest signature)

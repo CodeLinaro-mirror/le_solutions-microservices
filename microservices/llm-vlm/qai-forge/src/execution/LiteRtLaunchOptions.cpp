@@ -136,6 +136,18 @@ int LiteRtLaunchOptions::hwAccelerators(const ExecutionPlan& plan) {
                                 : parseAccelerators(class_set->target.target_id);
 }
 
+int LiteRtLaunchOptions::litertPriorityValue(RuntimePriority priority) {
+    // Mirrors LrtQualcommOptionsGraphPriority enum from
+    // litert_qualcomm_options.h.
+    switch (priority) {
+        case RuntimePriority::LOW:      return 1; // kLiteRTQualcommGraphPriorityLow
+        case RuntimePriority::NORMAL:   return 2; // kLiteRTQualcommGraphPriorityNormal
+        case RuntimePriority::HIGH:     return 3; // kLiteRTQualcommGraphPriorityNormalHigh
+        case RuntimePriority::CRITICAL: return 4; // kLiteRTQualcommGraphPriorityHigh
+    }
+    return 2;
+}
+
 nlohmann::ordered_json LiteRtLaunchOptions::toInitOptions(
     const ExecutionPlan& plan) {
     if (plan.provider != "litert") {
@@ -144,13 +156,15 @@ nlohmann::ordered_json LiteRtLaunchOptions::toInitOptions(
     }
 
     const auto* class_set = findClassSet(plan);
-    if (class_set == nullptr) {
-        return nlohmann::ordered_json::object();
+
+    nlohmann::ordered_json litert_options = {
+        {"litert_priority", litertPriorityValue(plan.priority)}
+    };
+    if (class_set != nullptr) {
+        litert_options["hw_accelerators"] = hwAccelerators(plan);
     }
 
-    return nlohmann::ordered_json{
-        {"litert",
-         {{"hw_accelerators", hwAccelerators(plan)}}}};
+    return {{"litert", litert_options}};
 }
 
 }  // namespace execution

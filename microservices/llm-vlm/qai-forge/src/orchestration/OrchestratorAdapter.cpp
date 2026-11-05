@@ -220,10 +220,12 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
     job->job_id = std::move(context.job_id);
     job->model_id = std::move(context.model_id);
     job->tool_chain_id = std::move(context.tool_chain_id);
+    job->original_request = context.request;
     job->memory_turn = memory_turn;
     job->initial_memory_state = initial_memory;
     job->kind = context.kind;
     job->priority = context.priority;
+    job->requested_runtime_priority = context.runtime_priority;
     job->prepared_state = std::move(prepared_state);
     job->skip_post_turn_summarization =
         context.skip_post_turn_summarization;
@@ -258,6 +260,25 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
     }
 
     return job;
+}
+
+void OrchestratorAdapter::prepareMigratedJob(
+    scheduler::GenerativeJob& job) const {
+    if (!job.needs_reprepare.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    auto prepared = impl_->prepare(
+        job.original_request,
+        toPublicSnapshot(job.initial_memory_state),
+        job.session_id);
+    if (!prepared) {
+        throw std::runtime_error(
+            "Orchestrator returned no prepared state for migrated job");
+    }
+
+    job.prepared_state = std::move(prepared);
+    job.needs_reprepare.store(false, std::memory_order_release);
 }
 
 StandardResponse OrchestratorAdapter::execute(

@@ -67,7 +67,10 @@ public:
     LiteRTEngine(const std::string& model_file,
                  const std::string& dispatch_lib_dir,
                  const std::string& compiler_plugin_dir,
-                 int hw_accelerators = (1 << 2) | (1 << 0)); // kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorCpu
+                 int hw_accelerators = (1 << 2) | (1 << 0), // kLiteRtHwAcceleratorNpu | kLiteRtHwAcceleratorCpu
+                 // Raw LrtQualcommOptionsGraphPriority value (2 = Normal).
+                 // Avoids leaking LiteRT/Qualcomm SDK types into this header.
+                 int priority_value = 2);
 
     ~LiteRTEngine();
 

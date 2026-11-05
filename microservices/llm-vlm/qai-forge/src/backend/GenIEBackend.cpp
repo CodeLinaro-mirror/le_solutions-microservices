@@ -90,6 +90,17 @@ int selectedGenieDeviceId(const qai_forge::execution::ExecutionPlan& plan) {
     return *selected;
 }
 
+// RuntimePriority -> GenieDialog_Priority_t integer value.
+int genieDialogPriorityValue(qai_forge::RuntimePriority priority) {
+    switch (priority) {
+        case qai_forge::RuntimePriority::LOW:      return 0;   // GENIE_DIALOG_PRIORITY_LOW
+        case qai_forge::RuntimePriority::NORMAL:   return 100; // GENIE_DIALOG_PRIORITY_NORMAL
+        case qai_forge::RuntimePriority::HIGH:     return 150; // GENIE_DIALOG_PRIORITY_NORMAL_HIGH
+        case qai_forge::RuntimePriority::CRITICAL: return 200; // GENIE_DIALOG_PRIORITY_HIGH
+    }
+    return 100;
+}
+
 }  // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -198,6 +209,16 @@ void GenIEBackend::loadModel(
         runtime_id,
         device_id,
         model_config.generationToken());
+
+    // Threaded into the worker's INIT command via setInitOptions(); the
+    // worker's Lane/LlmEngine applies it via GenieDialog_setPriority.
+    const bool is_vlm = ModelConfigManager::getInstance().supportsVision(model_id);
+    const json priority_option = {{"priority", genieDialogPriorityValue(plan.priority)}};
+    if (is_vlm) {
+        vlmWorker().setInitOptions(priority_option);
+    } else {
+        llmWorker().setInitOptions(priority_option);
+    }
 
     ensureWorkerRunning(
         model_id,

@@ -330,6 +330,10 @@ int main() {
                 std::string dispatch_lib_dir    = msg.value("dispatch_lib_dir",    "/usr/lib");
                 std::string compiler_plugin_dir = msg.value("compiler_plugin_dir", "/usr/lib");
                 int hw_accelerators             = msg.value("hw_accelerators",     5);
+                int priority_value              = 2; // kLiteRTQualcommGraphPriorityNormal
+                if (msg.contains("litert") && msg["litert"].is_object()) {
+                    priority_value = msg["litert"].value("litert_priority", 2);
+                }
 
                 auto slot = std::make_unique<ModelSlot>();
                 slot->model_id = model_id;
@@ -337,14 +341,16 @@ int main() {
                 slot->shm_dir_bytes = shm_dir_bytes;
                 slot->shm_fd = fd;
                 slot->engine = std::make_unique<LiteRTEngine>(
-                    model_file, dispatch_lib_dir, compiler_plugin_dir, hw_accelerators);
+                    model_file, dispatch_lib_dir, compiler_plugin_dir,
+                    hw_accelerators, priority_value);
 
                 json ready = {
                     {"type", "READY"},
                     {"model_id", model_id},
                     {"provider", "litert"},
                     {"binding_strength", "automatic"},
-                    {"litert", {{"hw_accelerators", hw_accelerators}}}
+                    {"litert", {{"hw_accelerators", hw_accelerators},
+                                {"litert_priority", priority_value}}}
                 };
 
                 ModelSlot* slot_ptr = slot.get();

@@ -121,6 +121,8 @@ void LiteRTLMBackend::loadModel(
     // loadModel(), falling back to the existing env/default otherwise.
     const auto launch_options =
         qai_forge::execution::LiteRtLmLaunchOptions::toInitOptions(plan);
+    // plan.priority intentionally unused — LiteRT-LM has no native priority
+    // primitive to map to.
     worker().setInitOptions(launch_options);
     // ready_validator runs on the worker's post-INIT READY and confirms
     // provider=="litert_lm" and binding_strength=="automatic" — LiteRT-LM

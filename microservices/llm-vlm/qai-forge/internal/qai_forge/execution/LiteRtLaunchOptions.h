@@ -22,9 +22,13 @@ public:
     // malformed, conflicting, or non-LiteRT plans.
     static int hwAccelerators(const ExecutionPlan& plan);
 
-    // Automatic plans return an empty object so the worker preserves its
-    // legacy defaults.
+    // "litert_priority" is always included (maps RuntimePriority ->
+    // LrtQualcommOptionsGraphPriority int value); "hw_accelerators" only
+    // when the plan specifies an explicit accelerator class set.
     static nlohmann::ordered_json toInitOptions(const ExecutionPlan& plan);
+
+    // RuntimePriority -> LrtQualcommOptionsGraphPriority integer value.
+    static int litertPriorityValue(RuntimePriority priority);
 };
 
 }  // namespace execution

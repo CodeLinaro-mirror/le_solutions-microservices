@@ -89,6 +89,10 @@ pub struct ChatRequest {
     /// every request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// One of "low", "normal", "high", "critical". Baked into the replica
+    /// at model-load time (not a per-turn override).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
 }
 
 impl Default for ChatRequest {
@@ -101,6 +105,7 @@ impl Default for ChatRequest {
             top_p: None,
             top_k: None,
             user: None,
+            priority: None,
         }
     }
 }

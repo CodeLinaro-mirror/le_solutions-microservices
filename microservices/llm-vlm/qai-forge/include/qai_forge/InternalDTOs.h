@@ -10,6 +10,8 @@
 #include <map>
 #include <nlohmann/json.hpp>
 
+#include "qai_forge/RuntimePriority.h"
+
 using json = nlohmann::ordered_json;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -132,6 +134,11 @@ struct CreateChatCompletionRequest {
     std::optional<json> tools;
     std::optional<std::string> user;
 
+    // ── Scheduling priority ───────────────────────────────────────────────────
+    // Native SDK-level priority, baked into the replica at model-load time
+    // (not a per-turn override). Defaults to NORMAL.
+    qai_forge::RuntimePriority priority = qai_forge::RuntimePriority::NORMAL;
+
     // ── Reasoning model parameters ────────────────────────────────────────────
     // reasoning_effort: "none"/"minimal"/"low"/"medium"/"high"/"xhigh"/"max"
     // Controls the thinking budget via ReasoningBudgetCalculator.
@@ -181,6 +188,8 @@ struct CreateChatCompletionRequest {
             req.user = j["user"].get<std::string>();
         if (j.contains("reasoning_effort") && !j["reasoning_effort"].is_null())
             req.reasoning_effort = j["reasoning_effort"].get<std::string>();
+        if (j.contains("priority") && !j["priority"].is_null() && j["priority"].is_string())
+            req.priority = qai_forge::runtimePriorityFromString(j["priority"].get<std::string>());
         return req;
     }
 };

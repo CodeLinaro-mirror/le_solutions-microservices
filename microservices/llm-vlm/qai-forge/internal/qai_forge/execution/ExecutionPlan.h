@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "qai_forge/resources/ResourceTypes.h"
+#include "qai_forge/RuntimePriority.h"
 
 namespace qai_forge {
 namespace execution {
@@ -139,6 +140,10 @@ struct ComponentPlacement {
 struct ExecutionPlan {
     std::string provider;
     std::vector<ComponentPlacement> components;
+
+    // Priority baked into this replica at load time. Backends without a
+    // native priority primitive ignore it (no-op).
+    RuntimePriority priority = RuntimePriority::NORMAL;
 
     // Free-form native option bag threaded through to materialize(), e.g.
     // {"htp_pd_session": "signed"} - providers may ignore keys they do not

@@ -32,6 +32,8 @@ struct PredictiveJob {
     std::string model_id;
     TensorInferenceRequest prepared;
     PredictiveCallbacks callbacks;
+    // Sourced from TensorInferenceRequest::priority at job creation.
+    qai_forge::RuntimePriority runtime_priority = qai_forge::RuntimePriority::NORMAL;
 
     PredictiveJob() = default;
     ~PredictiveJob() = default;

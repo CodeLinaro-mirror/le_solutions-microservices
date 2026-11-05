@@ -93,6 +93,8 @@ public:
         scheduler::GenerativeJobContext context,
         scheduler::GenerativeCallbacks callbacks) const;
 
+    void prepareMigratedJob(scheduler::GenerativeJob& job) const;
+
     StandardResponse execute(
         scheduler::GenerativeJob& job,
         BackendAdapter& backend) const;

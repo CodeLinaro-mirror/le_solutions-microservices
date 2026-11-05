@@ -69,6 +69,8 @@ const char* actionToString(int type) {
             return "drain";
         case 2:
             return "reject";
+        case 3:
+            return "retire";
     }
     return "unknown";
 }
@@ -175,7 +177,8 @@ void WarmModelPool::start() {
 }
 
 ModelRuntime* WarmModelPool::reserve(const std::string& model_id,
-                                     const std::string& session_id) {
+                                     const std::string& session_id,
+                                     qai_forge::RuntimePriority priority) {
     if (model_id.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
@@ -202,7 +205,7 @@ ModelRuntime* WarmModelPool::reserve(const std::string& model_id,
 
     RuntimeRecord& record = affine
         ? *affine
-        : routeOrCreateRuntimeLocked(model_id, now);
+        : routeOrCreateRuntimeLocked(model_id, now, priority);
 
     if (!session_id.empty()) {
         session_affinity_[sessionAffinityKey(model_id, session_id)] =
@@ -257,29 +260,65 @@ SubmitResult WarmModelPool::submit(ModelRuntime* runtime,
         const auto now = std::chrono::steady_clock::now();
         RuntimeRecord& record = it->second;
 
-        if (config_.max_queue_depth_per_model > 0) {
-            const ModelRuntimeSnapshot runtime_snapshot = record.runtime->snapshot();
-            if (runtime_snapshot.queue.total() >=
-                config_.max_queue_depth_per_model) {
+        // reserve() may have resolved a runtime whose tier does not match
+        // what the caller requested (fallback/closest-match routing, or a
+        // stale affinity pointing at a retiring_for_priority record).
+        // Route those to the priority backlog instead of enqueuing on a
+        // mismatched runtime.
+        if (record.native_priority != job->requested_runtime_priority) {
+            PriorityModelQueue& backlog =
+                priority_backlogs_[job->model_id][job->requested_runtime_priority];
+            if (config_.max_queue_depth_per_model > 0 &&
+                backlog.size() >= config_.max_queue_depth_per_model) {
                 return rejected(
                     SubmitStatus::REJECTED_QUEUE_FULL,
                     job->job_id,
-                    "Model queue is full for model '" + job->model_id + "'");
+                    "Priority backlog is full for model '" + job->model_id + "'");
             }
-        }
+            if (config_.queue_admission_timeout.count() > 0) {
+                job->enqueue_deadline = now + config_.queue_admission_timeout;
+            }
+            backlog.push(job);
+            event_pending_ = true;
+            LOG_INFO("[WarmModelPool] Backlogged job: job=" << job->job_id
+                     << " model=" << job->model_id
+                     << " requested_tier="
+                     << static_cast<int>(job->requested_runtime_priority)
+                     << " reserved_replica="
+                     << record.runtime->runtimeId().replica_id
+                     << " reserved_tier="
+                     << static_cast<int>(record.native_priority));
+        } else {
+            if (config_.max_queue_depth_per_model > 0) {
+                const ModelRuntimeSnapshot runtime_snapshot =
+                    record.runtime->snapshot();
+                if (runtime_snapshot.queue.total() >=
+                    config_.max_queue_depth_per_model) {
+                    return rejected(
+                        SubmitStatus::REJECTED_QUEUE_FULL,
+                        job->job_id,
+                        "Model queue is full for model '" + job->model_id + "'");
+                }
+            }
 
-        record.last_used_at = now;
-        if (config_.queue_admission_timeout.count() > 0) {
-            job->enqueue_deadline = now + config_.queue_admission_timeout;
+            if (!job->session_id.empty()) {
+                session_affinity_[sessionAffinityKey(job->model_id, job->session_id)] =
+                    SessionAffinity{record.runtime->runtimeId(), now};
+            }
+
+            record.last_used_at = now;
+            if (config_.queue_admission_timeout.count() > 0) {
+                job->enqueue_deadline = now + config_.queue_admission_timeout;
+            }
+            record.runtime->enqueue(job);
+            event_pending_ = true;
+            LOG_INFO("[WarmModelPool] Enqueued job: job=" << job->job_id
+                     << " model=" << job->model_id
+                     << " replica=" << record.runtime->runtimeId().replica_id
+                     << " runtime_state=" << stateToString(record.state)
+                     << " active_reserved="
+                     << (record.active_reserved ? "true" : "false"));
         }
-        record.runtime->enqueue(job);
-        event_pending_ = true;
-        LOG_INFO("[WarmModelPool] Enqueued job: job=" << job->job_id
-                 << " model=" << job->model_id
-                 << " replica=" << runtime->runtimeId().replica_id
-                 << " runtime_state=" << stateToString(record.state)
-                 << " active_reserved="
-                 << (record.active_reserved ? "true" : "false"));
     }
 
     cv_.notify_one();
@@ -585,6 +624,7 @@ ModelPoolSnapshot WarmModelPool::snapshotLocked() const {
             record.tool_lease.lease_until,
             record.last_used_at,
             record.idle_since,
+            record.native_priority,
         });
     }
 
@@ -688,6 +728,45 @@ std::vector<WarmModelPool::PoolAction> WarmModelPool::planActionsLocked(
 
     refreshTimedStateLocked(now);
 
+    // Retire watch: a record marked retiring_for_priority naturally drains
+    // (no new tier-matching submissions land on it — see submit()'s
+    // tier-mismatch redirect) and gets stopped/erased once it reaches a
+    // terminal-ish state. No queue transfer is needed here — the victim's
+    // queue was already flushed once into the backlog at promotion-selection
+    // time (see routeOrCreateRuntimeLocked()).
+    for (auto& entry : runtimes_) {
+        RuntimeRecord& record = entry.second;
+        if (!record.retiring_for_priority) {
+            continue;
+        }
+        if (record.state == ModelRuntimeState::NotResident ||
+            record.state == ModelRuntimeState::Failed) {
+            actions.push_back(PoolAction{
+                PoolActionType::Retire,
+                record.runtime->runtimeId(),
+                record.runtime.get(),
+                {},
+            });
+        } else if (!record.eviction_requested &&
+                   record.state != ModelRuntimeState::Loading) {
+            record.eviction_requested = true;
+            actions.push_back(PoolAction{
+                PoolActionType::Drain,
+                record.runtime->runtimeId(),
+                record.runtime.get(),
+                {},
+            });
+        }
+    }
+
+    if (!actions.empty()) {
+        return actions;
+    }
+
+    // Backlog promotion: drain at most one job per model_id into the
+    // nearest resident tier above its highest non-empty backlog tier.
+    promoteBacklogsLocked(now);
+
     EvictionPolicyInput input;
     input.snapshot = snapshotLocked();
     input.config = EvictionPolicyConfig{
@@ -784,6 +863,30 @@ void WarmModelPool::applyActions(std::vector<PoolAction> actions) {
             continue;
         }
 
+        if (action.type == PoolActionType::Retire) {
+            action.runtime->stop(false);
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto victim_it = runtimes_.find(action.runtime_id);
+            if (victim_it != runtimes_.end()) {
+                const std::string model_id = action.runtime_id.model_id;
+                runtimes_.erase(victim_it);
+                auto replicas_it = replicas_by_model_.find(model_id);
+                if (replicas_it != replicas_by_model_.end()) {
+                    auto& replicas = replicas_it->second;
+                    replicas.erase(
+                        std::remove(replicas.begin(), replicas.end(),
+                                    action.runtime_id),
+                        replicas.end());
+                    if (replicas.empty()) {
+                        replicas_by_model_.erase(replicas_it);
+                    }
+                }
+            }
+            event_pending_ = true;
+            cv_.notify_one();
+            continue;
+        }
+
         if (action.type == PoolActionType::Reject) {
             LOG_WARN("[WarmModelPool] Applying action: reject model="
                      << action.runtime_id.model_id);
@@ -842,6 +945,42 @@ void WarmModelPool::handleRuntimeStateChanged(
                 record.idle_since = now;
                 record.last_used_at = now;
                 record.eviction_requested = false;
+                // First time this replica becomes resident (Loading ->
+                // Idle): if its own tier already has a backlog (built up
+                // while this replica was still loading — e.g. the
+                // backlog-reclaim path in routeOrCreateRuntimeLocked()),
+                // drain it in one shot. Same-tier backlog -> newly-resident
+                // same-tier replica is not a cross-tier promotion, just the
+                // queue these jobs always belonged in becoming available.
+                if (old_state == ModelRuntimeState::Loading) {
+                    auto model_it = priority_backlogs_.find(runtime_id.model_id);
+                    if (model_it != priority_backlogs_.end()) {
+                        auto tier_it = model_it->second.find(record.native_priority);
+                        if (tier_it != model_it->second.end() &&
+                            !tier_it->second.empty()) {
+                            PriorityModelQueue& backlog = tier_it->second;
+                            size_t drained = 0;
+                            while (GenerativeJobPtr job = backlog.pop()) {
+                                job->needs_reprepare.store(
+                                    true, std::memory_order_release);
+                                record.runtime->enqueue(job);
+                                if (!job->session_id.empty()) {
+                                    session_affinity_[sessionAffinityKey(
+                                        job->model_id, job->session_id)] =
+                                        SessionAffinity{runtime_id, now};
+                                }
+                                ++drained;
+                            }
+                            if (drained > 0) {
+                                LOG_INFO("[WarmModelPool] Drained same-tier backlog into newly-resident replica: model="
+                                         << runtime_id.model_id
+                                         << " replica=" << runtime_id.replica_id
+                                         << " tier=" << static_cast<int>(record.native_priority)
+                                         << " jobs=" << drained);
+                            }
+                        }
+                    }
+                }
                 break;
             case ModelRuntimeState::Draining:
             case ModelRuntimeState::Evicting:
@@ -877,13 +1016,14 @@ void WarmModelPool::handleRuntimeStateChanged(
 
 WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
     const std::string& model_id,
-    std::chrono::steady_clock::time_point now) {
+    std::chrono::steady_clock::time_point now,
+    qai_forge::RuntimePriority priority) {
     auto replicas_it = replicas_by_model_.find(model_id);
     if (replicas_it == replicas_by_model_.end() ||
         replicas_it->second.empty()) {
         // No resident replica yet — create replica_id=0 unconditionally.
         return getOrCreateRuntimeLocked(
-            qai_forge::execution::RuntimeId{model_id, 0}, now);
+            qai_forge::execution::RuntimeId{model_id, 0}, now, priority, false);
     }
 
     std::vector<RuntimeCandidate> candidates;
@@ -894,6 +1034,9 @@ WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
             continue;
         }
         const RuntimeRecord& record = it->second;
+        if (record.retiring_for_priority) {
+            continue;
+        }
         const ModelRuntimeAdmissionSnapshot admission =
             record.runtime->admissionSnapshot();
         candidates.push_back(RuntimeCandidate{
@@ -902,30 +1045,159 @@ WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
             admission.queue.total(),
             admission.has_running_job,
             admission.healthy,
+            record.native_priority,
         });
     }
 
-    const auto chosen = routing_policy_->choose(candidates);
-    if (chosen) {
-        auto it = runtimes_.find(*chosen);
+    // 1. Exact priority match among accepting candidates.
+    PriorityAwareRoutingPolicy exact_policy(priority);
+    const auto exact_chosen = exact_policy.choose(candidates);
+    if (exact_chosen) {
+        auto it = runtimes_.find(*exact_chosen);
         if (it != runtimes_.end()) {
             return it->second;
         }
     }
 
-    // No candidate can currently accept dispatch. Grow a new replica if
-    // under the configured cap; otherwise fall back to the first
-    // (lowest replica_id) existing replica so the request still queues
-    // rather than being silently dropped — identical to single-replica
-    // behavior when max_replicas_per_model == 1 (growth never triggers).
+    // Backlog-reclaim: if this exact tier already has a non-empty backlog
+    // (a prior victim's queue, or jobs redirected by submit()'s
+    // tier-mismatch check), prefer creating/claiming a dedicated replica
+    // for it now rather than falling through to victim-selection or
+    // closest-match.
+    auto backlog_model_it = priority_backlogs_.find(model_id);
+    const bool has_own_backlog =
+        backlog_model_it != priority_backlogs_.end() &&
+        backlog_model_it->second.count(priority) > 0 &&
+        !backlog_model_it->second.at(priority).empty();
+
+    // 2. No exact match — grow a priority-driven replica if both the
+    // overall replica cap and the priority-driven sub-budget allow it.
+    size_t priority_driven_count = 0;
+    for (const auto& runtime_id : replicas_it->second) {
+        auto it = runtimes_.find(runtime_id);
+        if (it != runtimes_.end() && it->second.priority_driven) {
+            ++priority_driven_count;
+        }
+    }
+    if (replicas_it->second.size() < config_.max_replicas_per_model &&
+        (has_own_backlog ||
+         priority_driven_count < config_.max_priority_driven_replicas_per_model)) {
+        const uint64_t next_replica_id =
+            replicas_it->second.back().replica_id + 1;
+        return getOrCreateRuntimeLocked(
+            qai_forge::execution::RuntimeId{model_id, next_replica_id}, now,
+            priority, true);
+    }
+
+    // A higher tier can promote by retiring one lower-priority replica of
+    // this model. The running turn finishes naturally; the victim's
+    // queued work is flushed once into the priority backlog rather than
+    // handed off pairwise to a specific replacement. Gated behind an
+    // explicit opt-in (max_priority_driven_replicas_per_model > 0) so
+    // deployments that never touch priority-driven replicas see no
+    // victim/eviction behavior at all, even at the single-replica
+    // default cap.
+    if (config_.max_priority_driven_replicas_per_model > 0 &&
+        (priority_driven_count >=
+             config_.max_priority_driven_replicas_per_model ||
+         replicas_it->second.size() >= config_.max_replicas_per_model)) {
+        RuntimeRecord* victim = nullptr;
+        for (const auto& runtime_id : replicas_it->second) {
+            auto it = runtimes_.find(runtime_id);
+            if (it == runtimes_.end()) {
+                continue;
+            }
+            RuntimeRecord& record = it->second;
+            if (static_cast<int>(record.native_priority) >=
+                    static_cast<int>(priority) ||
+                record.retiring_for_priority ||
+                record.reservation_count != 0 ||
+                record.tool_lease.active() ||
+                record.state == ModelRuntimeState::Loading ||
+                record.state == ModelRuntimeState::Draining ||
+                record.state == ModelRuntimeState::Evicting ||
+                record.state == ModelRuntimeState::Failed ||
+                record.state == ModelRuntimeState::Stopped) {
+                continue;
+            }
+            if (!victim ||
+                static_cast<int>(record.native_priority) <
+                    static_cast<int>(victim->native_priority) ||
+                (record.native_priority == victim->native_priority &&
+                 record.last_used_at < victim->last_used_at)) {
+                victim = &record;
+            }
+        }
+
+        if (victim) {
+            // Flush the victim's queue once into the backlog for its own
+            // tier. New tier-matching submissions no longer land on a
+            // retiring_for_priority record (submit()'s tier-mismatch
+            // check redirects them to the backlog too), so no further
+            // transfer is needed at retirement time.
+            const qai_forge::RuntimePriority victim_tier =
+                victim->native_priority;
+            std::vector<GenerativeJobPtr> drained =
+                victim->runtime->drainQueuedJobs();
+            if (!drained.empty()) {
+                PriorityModelQueue& backlog =
+                    priority_backlogs_[model_id][victim_tier];
+                for (GenerativeJobPtr& job : drained) {
+                    if (!job) {
+                        continue;
+                    }
+                    job->needs_reprepare.store(true, std::memory_order_release);
+                    backlog.push(job);
+                }
+                LOG_INFO("[WarmModelPool] Flushed victim queue to backlog: model="
+                         << model_id
+                         << " victim_replica=" << victim->runtime->runtimeId().replica_id
+                         << " victim_tier=" << static_cast<int>(victim_tier)
+                         << " jobs=" << drained.size());
+            }
+            victim->retiring_for_priority = true;
+
+            const uint64_t next_replica_id =
+                replicas_it->second.back().replica_id + 1;
+            RuntimeRecord& target = getOrCreateRuntimeLocked(
+                qai_forge::execution::RuntimeId{model_id, next_replica_id},
+                now, priority, true);
+            event_pending_ = true;
+            cv_.notify_one();
+            return target;
+        }
+    }
+
+    // 3. Priority-driven budget exhausted — closest-priority-match fallback
+    // among existing accepting candidates.
+    ClosestPriorityRoutingPolicy closest_policy(priority);
+    const auto closest_chosen = closest_policy.choose(candidates);
+    if (closest_chosen) {
+        auto it = runtimes_.find(*closest_chosen);
+        if (it != runtimes_.end()) {
+            return it->second;
+        }
+    }
+
+    // 4. No candidate can accept at all — fall back to today's load-driven
+    // replica growth (orthogonal to the priority budget).
     if (replicas_it->second.size() < config_.max_replicas_per_model) {
         const uint64_t next_replica_id =
             replicas_it->second.back().replica_id + 1;
         return getOrCreateRuntimeLocked(
-            qai_forge::execution::RuntimeId{model_id, next_replica_id}, now);
+            qai_forge::execution::RuntimeId{model_id, next_replica_id}, now,
+            priority, false);
     }
 
-    RuntimeRecord* fallback = firstReplicaRecordLocked(model_id);
+    RuntimeRecord* fallback = nullptr;
+    for (const auto& runtime_id : replicas_it->second) {
+        auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end() || it->second.retiring_for_priority) {
+            continue;
+        }
+        fallback = &it->second;
+        break;
+    }
     if (fallback) {
         return *fallback;
     }
@@ -933,12 +1205,14 @@ WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
     // Unreachable in practice (replicas_by_model_ was non-empty above),
     // but keep the function total: fall through to replica_id=0 creation.
     return getOrCreateRuntimeLocked(
-        qai_forge::execution::RuntimeId{model_id, 0}, now);
+        qai_forge::execution::RuntimeId{model_id, 0}, now, priority, false);
 }
 
 WarmModelPool::RuntimeRecord& WarmModelPool::getOrCreateRuntimeLocked(
     const qai_forge::execution::RuntimeId& runtime_id,
-    std::chrono::steady_clock::time_point now) {
+    std::chrono::steady_clock::time_point now,
+    qai_forge::RuntimePriority priority,
+    bool priority_driven) {
     auto existing = runtimes_.find(runtime_id);
     if (existing != runtimes_.end()) {
         return existing->second;
@@ -971,7 +1245,8 @@ WarmModelPool::RuntimeRecord& WarmModelPool::getOrCreateRuntimeLocked(
         modelMemoryMb(runtime_id.model_id),
         placement_,
         std::move(events),
-        runtime_id.replica_id);
+        runtime_id.replica_id,
+        priority);
     runtime->start();
 
     RuntimeRecord record;
@@ -981,6 +1256,8 @@ WarmModelPool::RuntimeRecord& WarmModelPool::getOrCreateRuntimeLocked(
     record.reservation_count = 0;
     record.eviction_requested = false;
     record.last_used_at = now;
+    record.native_priority = priority;
+    record.priority_driven = priority_driven;
 
     auto inserted = runtimes_.emplace(runtime_id, std::move(record));
     auto& bucket = replicas_by_model_[runtime_id.model_id];
@@ -1021,7 +1298,8 @@ WarmModelPool::RuntimeRecord* WarmModelPool::sessionAffinityTargetLocked(
 
     auto runtime_it = runtimes_.find(it->second.runtime_id);
     if (runtime_it == runtimes_.end() ||
-        isTerminalState(runtime_it->second.state)) {
+        isTerminalState(runtime_it->second.state) ||
+        runtime_it->second.retiring_for_priority) {
         // Stale mapping — target replica is gone or dead. The caller's
         // next request will cold-start on whatever replica routing_policy_
         // picks; ConversationMemoryCoordinator reconstructs context on
@@ -1159,6 +1437,28 @@ WarmModelPool::nextPolicyDeadlineLocked(
         }
     }
 
+    // Any model_id with a non-empty priority backlog needs a wakeup at its
+    // next periodic-promotion deadline so backlogged work isn't starved
+    // when the destination tier's queue never empties on its own.
+    for (const auto& model_entry : priority_backlogs_) {
+        bool has_backlog = false;
+        for (const auto& tier_entry : model_entry.second) {
+            if (!tier_entry.second.empty()) {
+                has_backlog = true;
+                break;
+            }
+        }
+        if (!has_backlog) {
+            continue;
+        }
+        auto last_it = last_promotion_time_.find(model_entry.first);
+        const auto base = last_it != last_promotion_time_.end()
+            ? last_it->second
+            : now;
+        next_deadline = std::min(
+            next_deadline, base + config_.priority_backlog_promotion_interval);
+    }
+
     return next_deadline;
 }
 
@@ -1174,6 +1474,139 @@ bool WarmModelPool::isTerminalState(ModelRuntimeState state) {
     return state == ModelRuntimeState::NotResident ||
            state == ModelRuntimeState::Failed ||
            state == ModelRuntimeState::Stopped;
+}
+
+WarmModelPool::RuntimeRecord* WarmModelPool::nearestResidentAboveLocked(
+    const std::string& model_id,
+    qai_forge::RuntimePriority tier) {
+    const auto* replicas = replicasForModelLocked(model_id);
+    if (!replicas) {
+        return nullptr;
+    }
+
+    RuntimeRecord* best = nullptr;
+    for (const auto& runtime_id : *replicas) {
+        auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end()) {
+            continue;
+        }
+        RuntimeRecord& record = it->second;
+        if (record.retiring_for_priority ||
+            static_cast<int>(record.native_priority) <=
+                static_cast<int>(tier) ||
+            (record.state != ModelRuntimeState::Idle &&
+             record.state != ModelRuntimeState::Running)) {
+            continue;
+        }
+        if (!best ||
+            static_cast<int>(record.native_priority) <
+                static_cast<int>(best->native_priority)) {
+            best = &record;
+        }
+    }
+    return best;
+}
+
+void WarmModelPool::promoteBacklogsLocked(
+    std::chrono::steady_clock::time_point now) {
+    for (auto& model_entry : priority_backlogs_) {
+        const std::string& model_id = model_entry.first;
+        auto& tiers = model_entry.second;
+
+        // Tiers are ordered high->low (std::greater<>) so they're visited
+        // highest-backlogged-tier-first for this model_id — never promote
+        // a lower tier ahead of a higher one waiting on the same model.
+        // Unlike before, we no longer stop after the first successful
+        // promotion: each tier may have a different destination replica,
+        // and each destination may have independent open batch capacity,
+        // so draining tier N's backlog fully before moving to tier N-1 lets
+        // one promotion pass fill multiple destinations' open room without
+        // waiting for extra ticks.
+        for (auto& tier_entry : tiers) {
+            const qai_forge::RuntimePriority source_tier = tier_entry.first;
+            PriorityModelQueue& backlog = tier_entry.second;
+            if (backlog.empty()) {
+                continue;
+            }
+
+            RuntimeRecord* destination =
+                nearestResidentAboveLocked(model_id, source_tier);
+            if (!destination) {
+                // No resident tier above this backlog exists yet (e.g.
+                // the destination replica hasn't finished loading). Wait
+                // for the next tick — no destination exists for any lower
+                // tier either in the typical case, so stop scanning this
+                // model_id's remaining tiers this pass.
+                break;
+            }
+
+            const auto admission = destination->runtime->admissionSnapshot();
+            const size_t queued = admission.queue.total();
+            // How many jobs could start running on the destination right
+            // now, net of what's already waiting there. This generalizes
+            // the old "is the queue empty" binary check to real batch
+            // capacity (admission.available_capacity, from
+            // ModelRuntime::max_concurrent_) — a destination with batch
+            // room open gets backfilled in one pass instead of trickling
+            // one job per tick.
+            const size_t room = admission.available_capacity > queued
+                ? admission.available_capacity - queued
+                : 0;
+
+            auto last_it = last_promotion_time_.find(model_id);
+            const bool interval_elapsed =
+                last_it == last_promotion_time_.end() ||
+                now - last_it->second >=
+                    config_.priority_backlog_promotion_interval;
+
+            size_t to_promote = 0;
+            if (room > 0) {
+                to_promote = room;
+            } else if (interval_elapsed) {
+                // Fairness floor: destination is fully batched right now,
+                // but don't let the backlog starve indefinitely — trickle
+                // exactly one job on the timer, same as the pre-capacity-
+                // aware behavior (and the natural outcome when
+                // max_concurrent_ == 1).
+                to_promote = 1;
+            }
+            to_promote = std::min(to_promote, backlog.size());
+            if (to_promote == 0) {
+                continue;
+            }
+
+            size_t promoted = 0;
+            for (size_t i = 0; i < to_promote; ++i) {
+                GenerativeJobPtr job = backlog.pop();
+                if (!job) {
+                    break;
+                }
+                job->needs_reprepare.store(true, std::memory_order_release);
+                destination->runtime->enqueue(job);
+                ++promoted;
+
+                if (!job->session_id.empty()) {
+                    session_affinity_[sessionAffinityKey(
+                        job->model_id, job->session_id)] =
+                        SessionAffinity{destination->runtime->runtimeId(), now};
+                }
+
+                LOG_INFO("[WarmModelPool] Promoted backlogged job: job="
+                         << job->job_id
+                         << " model=" << model_id
+                         << " source_tier=" << static_cast<int>(source_tier)
+                         << " destination_replica="
+                         << destination->runtime->runtimeId().replica_id
+                         << " destination_tier="
+                         << static_cast<int>(destination->native_priority));
+            }
+
+            if (promoted > 0) {
+                last_promotion_time_[model_id] = now;
+                event_pending_ = true;
+            }
+        }
+    }
 }
 
 } // namespace scheduler

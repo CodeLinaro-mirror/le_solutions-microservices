@@ -11,6 +11,7 @@
 #include "qai_forge/scheduler/PriorityModelQueue.h"
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
 #include "qai_forge/utils/ThreadPool.h"
+#include "qai_forge/RuntimePriority.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -62,6 +63,12 @@ struct ModelRuntimeAdmissionSnapshot {
     // event loop wake up exactly when the next expiration is due.
     std::chrono::steady_clock::time_point earliest_queue_deadline =
         std::chrono::steady_clock::time_point::max();
+    // How many more jobs could be admitted into this replica's batch right
+    // now (max_concurrent_ minus currently running/post-turn jobs). Lets
+    // WarmModelPool::promoteBacklogsLocked() fill open batch room on a
+    // promotion destination instead of promoting a fixed one job per tick
+    // regardless of real batch capacity.
+    size_t available_capacity = 0;
 };
 
 struct ModelRuntimeEvents {
@@ -88,7 +95,9 @@ public:
                  long model_memory_mb,
                  std::shared_ptr<PlacementAdmissionGateway> placement,
                  ModelRuntimeEvents events = {},
-                 uint64_t replica_id = 0);
+                 uint64_t replica_id = 0,
+                 qai_forge::RuntimePriority native_priority =
+                     qai_forge::RuntimePriority::NORMAL);
     ~ModelRuntime();
 
     ModelRuntime(const ModelRuntime&) = delete;
@@ -98,6 +107,11 @@ public:
 
     void start();
     void enqueue(GenerativeJobPtr job);
+    // Pops and returns every currently-queued job (highest-priority-lane
+    // first, FIFO within each lane), leaving the queue empty. Used by
+    // WarmModelPool to flush a victim replica's queue into the priority
+    // backlog once, at priority-promotion time. Does not notify callbacks.
+    std::vector<GenerativeJobPtr> drainQueuedJobs();
     bool activate();
     bool activate(ModelLoadCoordinator::LoadReservation reservation);
     CancelResult cancel(const std::string& job_id);
@@ -172,6 +186,12 @@ private:
     std::unique_ptr<PostTurnWorker> post_turn_worker_;
     ModelRuntimeEvents events_;
     long model_memory_mb_ = 4096;
+    // Priority baked in at construction time (WarmModelPool::reserve()'s
+    // caller-requested RuntimePriority). Patched into the resolved
+    // ExecutionPlan before calling backend_->loadModel() so provider
+    // adapters (QnnLaunchOptions/SnpeLaunchOptions/GenieConfigMaterializer/
+    // etc.) can map it to a native priority primitive.
+    const qai_forge::RuntimePriority native_priority_;
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
