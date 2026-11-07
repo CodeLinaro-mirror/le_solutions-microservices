@@ -1279,6 +1279,24 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
     config.model_type = "generative";
     config.supports_streaming = true;
 
+    // ClipNpu/FlashAttnType only apply to the mmproj context, so they
+    // live under MMProjFile; GpuLayers/TensorSplit are main-model-level.
+    if (has_mmproj) {
+        const auto& mmproj_obj = manifest["MMProjFile"];
+        if (mmproj_obj.contains("ClipNpu") && mmproj_obj["ClipNpu"].is_boolean()) {
+            config.clip_npu = mmproj_obj["ClipNpu"].get<bool>();
+        }
+        config.flash_attn_type = mmproj_obj.value("FlashAttnType", std::string());
+    }
+    if (manifest.contains("GpuLayers") && manifest["GpuLayers"].is_number_integer()) {
+        config.gpu_layers = manifest["GpuLayers"].get<int>();
+    }
+    if (manifest.contains("TensorSplit") && manifest["TensorSplit"].is_array()) {
+        for (const auto& v : manifest["TensorSplit"]) {
+            if (v.is_number()) config.tensor_split.push_back(v.get<float>());
+        }
+    }
+
     // ── Config / entry file ───────────────────────────────────────────────────
     // qairt bundles carry a Genie-style config. The manifest doesn't name it
     // directly, but ExtraFiles lists it; if genie_config.json exists in the

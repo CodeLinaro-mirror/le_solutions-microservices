@@ -57,6 +57,7 @@
 #include <fstream>
 #include <thread>
 #include <algorithm>
+#include <iterator>
 #include <unordered_set>
 #include <utility>
 
@@ -428,6 +429,9 @@ struct LlamaCppSession {
     std::string mmproj_path;
     int         context_size = 4096;
     int         n_gpu_layers = 0;
+    bool        clip_npu = false;
+    std::string flash_attn_type = "disabled";
+    std::vector<float> tensor_split;
 
     llama_model*        model = nullptr;
     llama_context*      ctx   = nullptr;
@@ -483,6 +487,13 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     sess.mmproj_path  = cfg.value("mmproj_path", "");
     sess.context_size = cfg.value("context_size", 4096);
     sess.n_gpu_layers  = cfg.value("n_gpu_layers", 0);
+    sess.clip_npu        = cfg.value("clip_npu", false);
+    sess.flash_attn_type = cfg.value("flash_attn_type", std::string("disabled"));
+    if (cfg.contains("tensor_split") && cfg["tensor_split"].is_array()) {
+        for (const auto& v : cfg["tensor_split"]) {
+            if (v.is_number()) sess.tensor_split.push_back(v.get<float>());
+        }
+    }
 
     if (sess.model_path.empty()) {
         LOG_ERROR("[LlamaCppWorker] config_file missing model_path: " << config_file);
@@ -493,6 +504,20 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
 
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = sess.n_gpu_layers;
+    // tensor_split is a caller-owned const float*, size llama_max_devices().
+    std::vector<float> tensor_split_buf;
+    if (!sess.tensor_split.empty()) {
+        const size_t max_devices = llama_max_devices();
+        const size_t n = std::min(sess.tensor_split.size(), max_devices);
+        if (sess.tensor_split.size() > max_devices) {
+            LOG_WARN("[LlamaCppWorker] tensor_split has " << sess.tensor_split.size()
+                     << " entries, truncating to " << max_devices);
+        }
+        tensor_split_buf.assign(max_devices, 0.0f);
+        std::copy(sess.tensor_split.begin(), sess.tensor_split.begin() + n,
+                  tensor_split_buf.begin());
+        model_params.tensor_split = tensor_split_buf.data();
+    }
 
     sess.model = llama_model_load_from_file(sess.model_path.c_str(), model_params);
     if (!sess.model) {
@@ -544,8 +569,20 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     // the same GGUF can be used with or without an image in a given request.
     if (!sess.mmproj_path.empty()) {
         mtmd_context_params mtmd_params = mtmd_context_params_default();
-        mtmd_params.use_gpu = true;
-        mtmd_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        mtmd_params.use_gpu = sess.clip_npu;
+        if (sess.flash_attn_type == "auto") {
+            mtmd_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        } else if (sess.flash_attn_type == "enabled" || sess.flash_attn_type == "on") {
+            mtmd_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        } else if (sess.flash_attn_type == "disabled" || sess.flash_attn_type == "off") {
+            mtmd_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        } else {
+            // Bad string in geniex.json shouldn't fail model load —
+            // default to DISABLED instead.
+            LOG_WARN("[LlamaCppWorker] Unrecognized flash_attn_type '" << sess.flash_attn_type
+                     << "', defaulting to DISABLED");
+            mtmd_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        }
         mtmd_params.n_threads = n_threads;
         sess.mtmd_ctx = mtmd_init_from_file(sess.mmproj_path.c_str(), sess.model, mtmd_params);
         if (!sess.mtmd_ctx) {
