@@ -89,16 +89,14 @@ size_t expectedByteCount(const InputTensor& input) {
                            static_cast<size_t>(dimension)) {
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
-                "Input tensor '" + input.name + "' has an invalid shape",
-                400);
+                "Input tensor '" + input.name + "' has an invalid shape");
         }
         elements *= static_cast<size_t>(dimension);
     }
     if (elements > std::numeric_limits<size_t>::max() / width) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Input tensor '" + input.name + "' byte count overflows",
-            400);
+            "Input tensor '" + input.name + "' byte count overflows");
     }
     return elements * width;
 }
@@ -124,15 +122,13 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
     if (!stored_config) {
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + context.model_id + "' not found",
-            404);
+            "Model '" + context.model_id + "' not found");
     }
     const ModelConfig config = *stored_config;
     if (config.model_type != "predictive") {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Model '" + context.model_id + "' is not predictive",
-            400);
+            "Model '" + context.model_id + "' is not predictive");
     }
 
     if (context.request.inputs.size() != config.input_specs.size()) {
@@ -141,8 +137,7 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
             "Model '" + context.model_id + "' expects " +
                 std::to_string(config.input_specs.size()) +
                 " input tensors but received " +
-                std::to_string(context.request.inputs.size()),
-            400);
+                std::to_string(context.request.inputs.size()));
     }
 
     std::optional<int64_t> request_batch_size;
@@ -152,14 +147,12 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
         if (!input) {
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
-                "Missing input tensor '" + spec.name + "'",
-                400);
+                "Missing input tensor '" + spec.name + "'");
         }
         if (!shapeMatches(spec.shape, input->shape)) {
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
-                "Input tensor '" + input->name + "' has the wrong shape",
-                400);
+                "Input tensor '" + input->name + "' has the wrong shape");
         }
         if (!input->shape.empty()) {
             const int64_t batch_size = input->shape.front();
@@ -170,8 +163,7 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
                     "Input tensor '" + input->name + "' has batch size " +
                         std::to_string(batch_size) +
                         " but previous inputs use batch size " +
-                        std::to_string(request_batch_size.value()),
-                    400);
+                        std::to_string(request_batch_size.value()));
             }
             request_batch_size = batch_size;
         }
@@ -180,8 +172,7 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
                 "Input tensor '" + input->name + "' has dtype '" +
-                    actual_dtype + "' but model expects '" + spec.dtype + "'",
-                400);
+                    actual_dtype + "' but model expects '" + spec.dtype + "'");
         }
         const size_t expected_bytes = expectedByteCount(*input);
         if (input->size() != expected_bytes) {
@@ -190,8 +181,7 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
                 "Input tensor '" + input->name + "' has " +
                     std::to_string(input->size()) +
                     " bytes but its shape requires " +
-                    std::to_string(expected_bytes),
-                400);
+                    std::to_string(expected_bytes));
         }
     }
 
@@ -200,8 +190,7 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
                 "Model '" + context.model_id +
-                    "' does not declare output specs for named output selection",
-                400);
+                    "' does not declare output specs for named output selection");
         }
         std::unordered_set<std::string> known_outputs;
         for (const ModelTensorSpec& spec : config.output_specs) {
@@ -212,8 +201,7 @@ void validateRequest(const scheduler::PredictiveJobContext& context) {
                 throw GenAIException(
                     GenAIErrorCode::INVALID_REQUEST,
                     "Unknown output tensor '" + output_name + "' for model '" +
-                        context.model_id + "'",
-                    400);
+                        context.model_id + "'");
             }
         }
     }
@@ -262,12 +250,12 @@ TensorInferenceResponse PredictiveOrchestrator::executeBatch(
     if (batch.entries.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Cannot execute an empty predictive batch", 400);
+            "Cannot execute an empty predictive batch");
     }
     if (batch.capacity == 0) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Predictive batch capacity must be greater than zero", 400);
+            "Predictive batch capacity must be greater than zero");
     }
 
     const auto& first_job = batch.entries.front().job;

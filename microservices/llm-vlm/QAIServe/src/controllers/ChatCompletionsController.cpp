@@ -7,6 +7,7 @@
 #include "ResponsesUtils.h"
 #include <qai_forge/QaiForge.h>
 #include <qai_forge/InternalDTOs.h>
+#include <qai_forge/errors/ErrorCodeMapping.h>
 #include <qai_forge/managers/ModelConfigManager.h>
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
@@ -55,17 +56,6 @@ GenerateOptions makeChatGenerateOptions(const BeginChatTurnResult& turn,
         }
     }
     return options;
-}
-
-std::string genAIErrorCodeToWire(GenAIErrorCode code) {
-    switch (code) {
-        case GenAIErrorCode::UNSUPPORTED_MODALITY: return "unsupported_modality";
-        case GenAIErrorCode::MEDIA_TOO_LARGE: return "media_too_large";
-        case GenAIErrorCode::INVALID_MEDIA: return "invalid_media";
-        case GenAIErrorCode::AUDIO_DURATION_EXCEEDED: return "audio_duration_exceeded";
-        case GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED: return "context_length_exceeded";
-        default: return "";
-    }
 }
 
 json buildUsage(int prompt_tokens, int completion_tokens, int total_tokens,
@@ -558,13 +548,13 @@ void ChatCompletionsController::handleStreamingRequest(
                 LOG_ERROR << "Streaming error for session " << turn.completion_id
                           << ": " << error.message;
 
-                const std::string code = genAIErrorCodeToWire(error.code);
                 json error_chunk = {
                     {"error", {
                         {"message", error.message},
-                        {"type", error.http_status >= 500
-                            ? "server_error" : "invalid_request_error"},
-                        {"code", code.empty() ? json(nullptr) : json(code)}
+                        {"type", qai_forge::errors::httpStatusFor(error.code) >= 500
+                            ? "server_error"
+                            : "invalid_request_error"},
+                        {"code", qai_forge::errors::wireCodeFor(error.code)}
                     }}
                 };
 
@@ -596,8 +586,7 @@ void ChatCompletionsController::handleStreamingRequest(
             } catch (const std::exception& e) {
                 GenAIException error(
                     GenAIErrorCode::INTERNAL_ERROR,
-                    e.what(),
-                    500
+                    e.what()
                 );
                 callbacks.onError(error);
             }
@@ -712,9 +701,10 @@ void ChatCompletionsController::handleNonStreamingRequest(
 
         callback(formatErrorResponse(
             e.message,
-            e.http_status >= 500 ? "server_error" : "invalid_request_error",
-            static_cast<HttpStatusCode>(e.http_status),
-            genAIErrorCodeToWire(e.code)
+            qai_forge::errors::httpStatusFor(e.code) >= 500
+                ? "server_error" : "invalid_request_error",
+            static_cast<HttpStatusCode>(qai_forge::errors::httpStatusFor(e.code)),
+            qai_forge::errors::wireCodeFor(e.code)
         ));
 
     } catch (const std::exception& e) {

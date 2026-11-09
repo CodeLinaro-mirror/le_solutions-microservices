@@ -7,16 +7,17 @@
 #include <optional>
 #include <string>
 
+#include "qai_forge/InternalDTOs.h"
+
 using TokenBudgetJson = nlohmann::ordered_json;
 
 namespace TokenBudgetUtils {
 
 struct ContextBudgetResult {
     bool ok = true;
-    int http_status = 200;
+    GenAIErrorCode error_code = GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED;
     std::string error_message;
     std::string error_param;
-    std::string error_code;
 
     int context_size = 0;
     int input_tokens = 0;

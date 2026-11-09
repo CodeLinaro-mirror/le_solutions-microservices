@@ -89,6 +89,7 @@ if(BUILD_TESTS)
 
     target_include_directories(response-store-unit-tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../qai-forge/include
     )
 
     target_link_libraries(response-store-unit-tests PRIVATE

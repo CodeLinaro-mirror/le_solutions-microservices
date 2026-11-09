@@ -4,6 +4,7 @@
 #include "qai_forge/scheduler/ModelRuntime.h"
 
 #include "qai_forge/backend/BackendAdapter.h"
+#include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
 #include "qai_forge/scheduler/PostTurnWorker.h"
@@ -54,16 +55,14 @@ std::optional<float> computeTokensPerSecond(
 GenAIException stoppedError(const std::string& model_id) {
     return GenAIException(
         GenAIErrorCode::INTERNAL_ERROR,
-        "ModelRuntime for model '" + model_id + "' stopped before execution",
-        500);
+        "ModelRuntime for model '" + model_id + "' stopped before execution");
 }
 
 GenAIException loadFailureError(const std::string& model_id,
                                 const std::exception& error) {
     return GenAIException(
         GenAIErrorCode::INTERNAL_ERROR,
-        "Failed to load model runtime '" + model_id + "': " + error.what(),
-        500);
+        "Failed to load model runtime '" + model_id + "': " + error.what());
 }
 
 const char* stateToString(ModelRuntimeState state) {
@@ -89,7 +88,7 @@ const char* stateToString(ModelRuntimeState state) {
 }
 
 bool shouldRecoverBackend(const GenAIException& error) {
-    return error.http_status >= 500;
+    return qai_forge::errors::isServerFault(error.code);
 }
 
 // After any worker subprocess teardown (load failure or eviction), the DSP
@@ -391,8 +390,7 @@ void ModelRuntime::expireStaleQueuedJobs() {
 
     static const GenAIException kAdmissionTimeoutError(
         GenAIErrorCode::INSUFFICIENT_MEMORY,
-        "Request exceeded maximum queue admission wait time",
-        503);
+        "Request exceeded maximum queue admission wait time");
 
     for (const GenerativeJobPtr& job : expired) {
         LOG_WARN("[ModelRuntime] Queued job exceeded admission timeout: model="
@@ -722,8 +720,7 @@ void ModelRuntime::executorLoop() {
                             GenAIErrorCode::HARDWARE_UNAVAILABLE,
                             "Placement admission denied for model '" +
                                 model_id_ + "': " +
-                                placement_admission.denial_reason,
-                            503);
+                                placement_admission.denial_reason);
                     }
                     qai_forge::execution::RuntimeLaunchRequest launch_request{
                         runtime_id_, model_id_,
@@ -767,7 +764,7 @@ void ModelRuntime::executorLoop() {
                     LOG_ERROR("[ModelRuntime] Backend load failed: model="
                               << model_id_ << " attempt=" << attempt
                               << "/" << kMaxLoadAttempts
-                              << " status=" << error.http_status
+                              << " status=" << qai_forge::errors::httpStatusFor(error.code)
                               << " message=\"" << error.message << "\"");
                     if (!handle_load_failure(error)) {
                         break;
@@ -925,7 +922,7 @@ void ModelRuntime::runJobEntry(GenerativeJobPtr job) {
         recover_backend = shouldRecoverBackend(error);
         LOG_WARN("[ModelRuntime] Job failed: model=" << model_id_
                  << " job=" << job->job_id
-                 << " status=" << error.http_status
+                 << " status=" << qai_forge::errors::httpStatusFor(error.code)
                  << " recover_backend="
                  << (recover_backend ? "true" : "false")
                  << " cancelled="
@@ -949,8 +946,7 @@ void ModelRuntime::runJobEntry(GenerativeJobPtr job) {
                 GenAIException(
                     GenAIErrorCode::INTERNAL_ERROR,
                     "Model runtime execution failed for job '" + job->job_id +
-                        "': " + error.what(),
-                    500));
+                        "': " + error.what()));
         }
     }
 
@@ -1022,16 +1018,14 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
     if (!backend_healthy_ || !backend_ || !backend_->isHealthy()) {
         throw GenAIException(
             GenAIErrorCode::HARDWARE_UNAVAILABLE,
-            "ModelRuntime backend is not loaded for scheduled execution.",
-            503);
+            "ModelRuntime backend is not loaded for scheduled execution.");
     }
 
     if (!job.model_id.empty() && job.model_id != model_id_) {
         throw GenAIException(
             GenAIErrorCode::INTERNAL_ERROR,
             "ModelRuntime loaded model '" + model_id_ +
-                "' cannot execute job for model '" + job.model_id + "'.",
-            500);
+                "' cannot execute job for model '" + job.model_id + "'.");
     }
 
     auto notify_cancelled = [&job]() {

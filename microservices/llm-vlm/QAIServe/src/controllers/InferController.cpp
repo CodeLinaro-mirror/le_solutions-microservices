@@ -19,6 +19,7 @@
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/QaiForge.h"
 #include "qai_forge/InternalDTOs.h"
+#include "errors/HttpErrorFormatter.h"
 #include "postproc/PostprocRegistry.h"
 #include "postproc/PostprocConfig.h"
 #include "shm/SharedMemoryManager.h"
@@ -51,6 +52,20 @@ HttpResponsePtr makeError(int status, const std::string& message) {
     resp->setStatusCode(static_cast<HttpStatusCode>(status));
     resp->setContentTypeCode(CT_APPLICATION_JSON);
     resp->setBody(body.dump());
+    return resp;
+}
+
+// OipBinaryParseError is a distinct wire-protocol parse error, not a
+// GenAIException — but still routes through the canonical formatter so its
+// envelope shape (type/code/param) matches every other error on this
+// endpoint instead of the legacy numeric-"code" shape makeError() produces.
+HttpResponsePtr makeParseErrorResponse(const std::string& message) {
+    qai_forge::errors::ErrorEnvelope envelope{
+        400, "invalid_request_error", "invalid_request", message, std::nullopt};
+    auto resp = HttpResponse::newHttpResponse();
+    resp->setStatusCode(k400BadRequest);
+    resp->setContentTypeCode(CT_APPLICATION_JSON);
+    resp->setBody(common::errors::makeErrorBody(envelope).dump());
     return resp;
 }
 
@@ -403,7 +418,7 @@ void InferController::infer(
     try {
         request = buildInferRequest(req, model_name, &requested_outputs);
     } catch (const OipBinaryParseError& e) {
-        callback(makeError(400, std::string("Request parse error: ") + e.what()));
+        callback(makeParseErrorResponse(std::string("Request parse error: ") + e.what()));
         return;
     }
 
@@ -428,9 +443,9 @@ void InferController::infer(
             });
 
         } catch (const OipBinaryParseError& e) {
-            response = makeError(400, std::string("Output shared memory error: ") + e.what());
+            response = makeParseErrorResponse(std::string("Output shared memory error: ") + e.what());
         } catch (const GenAIException& e) {
-            response = makeError(e.http_status, e.message);
+            response = common::errors::makeErrorResponse(e);
         } catch (const std::exception& e) {
             response = makeError(500, std::string("Internal error: ") + e.what());
         }
@@ -465,7 +480,7 @@ void InferController::inferPostprocess(
     try {
         infer_req = buildInferRequest(req, model_name);
     } catch (const OipBinaryParseError& e) {
-        callback(makeError(400, std::string("Request parse error: ") + e.what()));
+        callback(makeParseErrorResponse(std::string("Request parse error: ") + e.what()));
         return;
     }
 
@@ -539,7 +554,7 @@ void InferController::inferPostprocess(
             response = makeJson(result);
 
         } catch (const GenAIException& e) {
-            response = makeError(e.http_status, e.message);
+            response = common::errors::makeErrorResponse(e);
         } catch (const std::exception& e) {
             response = makeError(500, std::string("Internal error: ") + e.what());
         }
@@ -653,7 +668,7 @@ void InferController::generate(
             response = makeJson(oip_resp.toJson());
 
         } catch (const GenAIException& e) {
-            response = makeError(e.http_status, e.message);
+            response = common::errors::makeErrorResponse(e);
         } catch (const std::exception& e) {
             response = makeError(500, std::string("Internal error: ") + e.what());
         }

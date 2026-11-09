@@ -17,6 +17,7 @@
 #include "qai_forge/c_api/qai_forge_c_api.h"
 #include "qai_forge/QaiForge.h"
 #include "qai_forge/InternalDTOs.h"
+#include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include <nlohmann/json.hpp>
 #include <atomic>
@@ -162,7 +163,7 @@ int qai_forge_generate(const char*  request_json,
 
     } catch (const GenAIException& e) {
         if (error_out) *error_out = alloc_str(e.message);
-        return e.http_status;
+        return qai_forge::errors::httpStatusFor(e.code);
     } catch (const std::exception& e) {
         if (error_out) *error_out = alloc_str(e.what());
         return -1;
@@ -210,7 +211,7 @@ int qai_forge_generate_stream(const char*           request_json,
         };
         callbacks.onError = [completion](const GenAIException& error) {
             std::lock_guard<std::mutex> lock(completion->mutex);
-            completion->status = error.http_status;
+            completion->status = qai_forge::errors::httpStatusFor(error.code);
             completion->error = error.message;
             completion->done = true;
             completion->cv.notify_one();
@@ -240,7 +241,7 @@ int qai_forge_generate_stream(const char*           request_json,
 
     } catch (const GenAIException& e) {
         if (error_out) *error_out = alloc_str(e.message);
-        return e.http_status;
+        return qai_forge::errors::httpStatusFor(e.code);
     } catch (const std::exception& e) {
         if (error_out) *error_out = alloc_str(e.what());
         return -1;
@@ -300,7 +301,7 @@ int qai_forge_infer(const char*  request_json,
 
     } catch (const GenAIException& e) {
         if (error_out) *error_out = alloc_str(e.message);
-        return e.http_status;
+        return qai_forge::errors::httpStatusFor(e.code);
     } catch (const std::exception& e) {
         if (error_out) *error_out = alloc_str(e.what());
         return -1;

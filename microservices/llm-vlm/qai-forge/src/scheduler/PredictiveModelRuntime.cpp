@@ -4,6 +4,7 @@
 #include "qai_forge/scheduler/PredictiveModelRuntime.h"
 
 #include "qai_forge/backend/PredictiveBackendAdapter.h"
+#include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/utils/UseLock.h"
@@ -26,16 +27,14 @@ namespace {
 GenAIException stoppedError(const std::string& model_id) {
     return GenAIException(
         GenAIErrorCode::HARDWARE_UNAVAILABLE,
-        "Predictive runtime for model '" + model_id + "' is shutting down",
-        503);
+        "Predictive runtime for model '" + model_id + "' is shutting down");
 }
 
 GenAIException executionError(const std::string& model_id,
                               const std::exception& error) {
     return GenAIException(
         GenAIErrorCode::INFERENCE_FAILED,
-        "Inference failed for model '" + model_id + "': " + error.what(),
-        500);
+        "Inference failed for model '" + model_id + "': " + error.what());
 }
 
 size_t requestBatchSize(const TensorInferenceRequest& request) {
@@ -490,8 +489,7 @@ void PredictiveModelRuntime::executorLoop() {
                     if (!returned.count(name)) {
                         throw GenAIException(
                             GenAIErrorCode::INFERENCE_FAILED,
-                            "Backend did not return requested output tensor: " + name,
-                            500);
+                            "Backend did not return requested output tensor: " + name);
                     }
                 }
                 LOG_INFO("[PredictiveModelRuntime] Demultiplexed response: model="
@@ -520,10 +518,10 @@ void PredictiveModelRuntime::executorLoop() {
             LOG_ERROR("[PredictiveModelRuntime] Inference failed: model="
                       << model_id_ << " replica=" << runtime_id_.replica_id
                       << " requests=" << batch.size()
-                      << " status=" << error.http_status
+                      << " status=" << qai_forge::errors::httpStatusFor(error.code)
                       << " error=" << error.message);
             if (state() != ModelRuntimeState::Failed) {
-                if (error.http_status >= 500) recoverBackend();
+                if (qai_forge::errors::isServerFault(error.code)) recoverBackend();
                 else setState(ModelRuntimeState::Idle);
             }
             clear_running();
@@ -545,7 +543,7 @@ void PredictiveModelRuntime::executorLoop() {
             clear_running();
             const GenAIException converted(
                 GenAIErrorCode::INFERENCE_FAILED,
-                "Inference failed for model '" + model_id_ + "'", 500);
+                "Inference failed for model '" + model_id_ + "'");
             for (const auto& entry : batch) notifyError(entry.job, converted);
         }
     }
@@ -579,8 +577,7 @@ void PredictiveModelRuntime::ensureModelLoaded() {
         setState(ModelRuntimeState::Failed);
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + model_id_ + "' not found in ModelConfigManager",
-            404);
+            "Model '" + model_id_ + "' not found in ModelConfigManager");
     }
 
     constexpr size_t kMaxLoadAttempts = 2;
@@ -633,8 +630,7 @@ void PredictiveModelRuntime::ensureModelLoaded() {
                 throw GenAIException(
                     GenAIErrorCode::HARDWARE_UNAVAILABLE,
                     "Placement admission denied for model '" + model_id_ +
-                        "': " + placement_admission.denial_reason,
-                    503);
+                        "': " + placement_admission.denial_reason);
             }
             qai_forge::execution::RuntimeLaunchRequest launch_request{
                 runtime_id_, model_id_, placement_admission.reservation.plan()};
@@ -673,8 +669,7 @@ void PredictiveModelRuntime::ensureModelLoaded() {
                 setState(ModelRuntimeState::Failed);
                 throw GenAIException(
                     GenAIErrorCode::INTERNAL_ERROR,
-                    "Failed to load model '" + model_id_ + "': " + error.what(),
-                    500);
+                    "Failed to load model '" + model_id_ + "': " + error.what());
             }
         }
     }

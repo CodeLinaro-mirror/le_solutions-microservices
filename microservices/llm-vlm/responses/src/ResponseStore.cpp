@@ -46,7 +46,7 @@ BeginResponseResult ResponseStore::beginResponse(
 
     if (responses_by_id_.find(response_id) != responses_by_id_.end()) {
         return makeBeginError(
-            409,
+            GenAIErrorCode::REQUEST_CONFLICT,
             "Response " + response_id + " already exists");
     }
 
@@ -55,20 +55,20 @@ BeginResponseResult ResponseStore::beginResponse(
         auto parent_it = responses_by_id_.find(previous_response_id);
         if (parent_it == responses_by_id_.end()) {
             return makeBeginError(
-                404,
+                GenAIErrorCode::RESPONSE_NOT_FOUND,
                 "Previous response " + previous_response_id + " not found");
         }
 
         const StoredResponse& parent = parent_it->second;
         if (parent.status == StoredResponseStatus::InProgress) {
             return makeBeginError(
-                409,
+                GenAIErrorCode::REQUEST_CONFLICT,
                 "Previous response " + previous_response_id
                     + " is still in progress");
         }
         if (parent.status != StoredResponseStatus::Completed) {
             return makeBeginError(
-                404,
+                GenAIErrorCode::RESPONSE_NOT_FOUND,
                 "Previous response " + previous_response_id
                     + " is not continuable");
         }
@@ -127,7 +127,7 @@ BeginResponseResult ResponseStore::beginResponse(
                 }
             }
         }
-        return makeBeginError(walk.http_status, walk.error_message);
+        return makeBeginError(walk.error_code, walk.error_message);
     }
 
     BeginResponseResult result;
@@ -211,7 +211,7 @@ CancelResponseResult ResponseStore::cancelResponseDetailed(
     auto it = responses_by_id_.find(response_id);
     if (it == responses_by_id_.end()) {
         result.ok = false;
-        result.http_status = 404;
+        result.error_code = GenAIErrorCode::RESPONSE_NOT_FOUND;
         result.error_message = "Response " + response_id + " not found";
         result.outcome = CancelOutcome::NotFound;
         return result;
@@ -227,7 +227,7 @@ CancelResponseResult ResponseStore::cancelResponseDetailed(
 
     if (response.status != StoredResponseStatus::InProgress) {
         result.ok = false;
-        result.http_status = 409;
+        result.error_code = GenAIErrorCode::REQUEST_CONFLICT;
         result.error_message =
             "Response " + response_id + " is already "
             + publicStatusFor(response.status) + " and cannot be cancelled";
@@ -265,7 +265,7 @@ DeleteCascadeResult ResponseStore::deleteCascade(
     if (responses_by_id_.find(response_id) == responses_by_id_.end()) {
         DeleteCascadeResult result;
         result.ok = false;
-        result.http_status = 404;
+        result.error_code = GenAIErrorCode::RESPONSE_NOT_FOUND;
         result.error_message = "Response " + response_id + " not found";
         return result;
     }
@@ -291,7 +291,7 @@ DeleteCascadeResult ResponseStore::deleteCascade(
             && it->second.status == StoredResponseStatus::InProgress) {
             DeleteCascadeResult result;
             result.ok = false;
-            result.http_status = 409;
+            result.error_code = GenAIErrorCode::REQUEST_CONFLICT;
             result.error_message =
                 "Cancel response " + id + " before deleting this subtree";
             return result;
@@ -343,7 +343,6 @@ DeleteCascadeResult ResponseStore::deleteCascade(
 
     DeleteCascadeResult result;
     result.ok = true;
-    result.http_status = 200;
     return result;
 }
 
@@ -447,7 +446,7 @@ BuildCandidateResult ResponseStore::buildCandidateMessagesLocked(
         auto it = responses_by_id_.find(cursor);
         if (it == responses_by_id_.end()) {
             return makeCandidateError(
-                404,
+                GenAIErrorCode::RESPONSE_NOT_FOUND,
                 "Previous response " + cursor + " not found",
                 request_messages);
         }
@@ -455,13 +454,13 @@ BuildCandidateResult ResponseStore::buildCandidateMessagesLocked(
         const StoredResponse& response = it->second;
         if (response.status == StoredResponseStatus::InProgress) {
             return makeCandidateError(
-                409,
+                GenAIErrorCode::REQUEST_CONFLICT,
                 "Previous response " + cursor + " is still in progress",
                 request_messages);
         }
         if (response.status != StoredResponseStatus::Completed) {
             return makeCandidateError(
-                404,
+                GenAIErrorCode::RESPONSE_NOT_FOUND,
                 "Previous response " + cursor + " is not continuable",
                 request_messages);
         }
@@ -540,23 +539,23 @@ ResponseStoreJson ResponseStore::makeResponseObject(
 }
 
 BuildCandidateResult ResponseStore::makeCandidateError(
-    int http_status,
+    GenAIErrorCode error_code,
     const std::string& error_message,
     const ResponseStoreJson& request_messages) {
     BuildCandidateResult result;
     result.ok = false;
-    result.http_status = http_status;
+    result.error_code = error_code;
     result.error_message = error_message;
     result.current_request_messages = request_messages;
     return result;
 }
 
 BeginResponseResult ResponseStore::makeBeginError(
-    int http_status,
+    GenAIErrorCode error_code,
     const std::string& error_message) {
     BeginResponseResult result;
     result.ok = false;
-    result.http_status = http_status;
+    result.error_code = error_code;
     result.error_message = error_message;
     return result;
 }

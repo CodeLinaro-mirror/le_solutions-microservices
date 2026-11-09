@@ -409,15 +409,13 @@ static void sendReady(const std::string& command_id = "",
 
 static void sendError(const std::string& event_id,
                       const std::string& message,
-                      const std::string& code = "",
-                      int http_status = 500) {
+                      const std::string& code = "") {
     json msg = {
         {"type", "ERROR"},
         {"event_id", event_id},
         {"message", message}
     };
     if (!code.empty()) msg["code"] = code;
-    if (http_status > 0) msg["http_status"] = http_status;
     sendMessage(msg);
 }
 
@@ -610,7 +608,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     std::vector<MediaRefView> media_refs;
     if (cmd.contains("media_refs")) {
         if (!cmd["media_refs"].is_array()) {
-            sendError(event_id, "media_refs must be an array", "invalid_request", 400);
+            sendError(event_id, "media_refs must be an array", "invalid_request");
             sendReady();
             return;
         }
@@ -621,7 +619,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
                 g_image_shm_bytes,
                 media_refs,
                 media_error)) {
-            sendError(event_id, media_error, "invalid_request", 400);
+            sendError(event_id, media_error, "invalid_request");
             sendReady();
             return;
         }
@@ -640,8 +638,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     if (has_audio_media && !sess.mtmd_supports_audio) {
         sendError(event_id,
                   "Loaded llama.cpp worker does not support audio input.",
-                  "unsupported_modality",
-                  400);
+                  "unsupported_modality");
         sendReady();
         return;
     }
@@ -649,8 +646,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     if (has_audio_media) {
         sendError(event_id,
                   "llama.cpp worker was built without MTMD audio support.",
-                  "unsupported_modality",
-                  400);
+                  "unsupported_modality");
         sendReady();
         return;
     }
@@ -664,7 +660,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     if (use_mtmd) {
         if (!buildMarkerPlan(
                 messages_json, media_refs, mtmd_default_marker(), marker_plan, marker_error)) {
-            sendError(event_id, marker_error, "invalid_request", 400);
+            sendError(event_id, marker_error, "invalid_request");
             sendReady();
             return;
         }
@@ -676,7 +672,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
                  "rendering the text-only prompt");
         if (!buildMarkerPlan(
                 messages_json, media_refs, "", marker_plan, marker_error)) {
-            sendError(event_id, marker_error, "invalid_request", 400);
+            sendError(event_id, marker_error, "invalid_request");
             sendReady();
             return;
         }
@@ -689,7 +685,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
                  "rendering the text-only prompt");
         if (!buildMarkerPlan(
                 messages_json, media_refs, "", marker_plan, marker_error)) {
-            sendError(event_id, marker_error, "invalid_request", 400);
+            sendError(event_id, marker_error, "invalid_request");
             sendReady();
             return;
         }
@@ -741,7 +737,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
                 sess.mtmd_ctx, view.data, view.len, /*placeholder=*/false,
                 mtmd_helper_init_opt_default());
             if (!wrapper.bitmap) {
-                sendError(event_id, "Failed to decode media item", "invalid_media", 400);
+                sendError(event_id, "Failed to decode media item", "invalid_media");
                 sendReady();
                 return;
             }
@@ -760,8 +756,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         if (tok_res != 0) {
             sendError(event_id,
                       "mtmd_tokenize failed (code " + std::to_string(tok_res) + ")",
-                      "invalid_media",
-                      400);
+                      "invalid_media");
             sendReady();
             return;
         }
@@ -790,7 +785,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         prompt_positions = text_positions + image_positions + audio_positions;
 
         if (prompt_positions + std::max(0, max_tokens) > n_ctx) {
-            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded", 400);
+            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded");
             sendReady();
             return;
         }
@@ -806,7 +801,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             return;
         }
         if ((int)new_n_past >= n_ctx) {
-            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded", 400);
+            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded");
             sendReady();
             return;
         }
@@ -835,7 +830,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         prompt_positions = static_cast<int>(prompt_tokens.size());
         text_positions = prompt_positions;
         if (prompt_positions + std::max(0, max_tokens) > n_ctx) {
-            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded", 400);
+            sendError(event_id, "Prompt exceeds context size", "context_length_exceeded");
             sendReady();
             return;
         }

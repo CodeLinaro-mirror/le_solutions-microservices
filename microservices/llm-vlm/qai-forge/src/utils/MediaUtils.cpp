@@ -40,12 +40,12 @@ MediaItem parseAudioPart(const json& part,
     if (role != "user") {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio is only supported in user messages.", 400);
+            "input_audio is only supported in user messages.");
     }
     if (!part.contains("input_audio") || !part["input_audio"].is_object()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio content must contain an input_audio object.", 400);
+            "input_audio content must contain an input_audio object.");
     }
 
     const json& audio = part["input_audio"];
@@ -53,14 +53,14 @@ MediaItem parseAudioPart(const json& part,
         !audio.contains("format") || !audio["format"].is_string()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio requires string data and format fields.", 400);
+            "input_audio requires string data and format fields.");
     }
 
     const std::string format = audio["format"].get<std::string>();
     if (format != "wav" && format != "mp3") {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio.format must be either wav or mp3.", 400);
+            "input_audio.format must be either wav or mp3.");
     }
 
     MediaItem item;
@@ -258,7 +258,7 @@ void MediaUtils::applyMultimodalRuntimeOrder(
             if (index.value() >= media.size()) {
                 throw GenAIException(
                     GenAIErrorCode::INVALID_REQUEST,
-                    "Invalid media reference while applying runtime order.", 400);
+                    "Invalid media reference while applying runtime order.");
             }
             json& destination = media[index.value()].kind == MediaKind::Image
                 ? images
@@ -297,12 +297,12 @@ void MediaUtils::retainReferencedMedia(
             if (old_index.value() >= media.size()) {
                 throw GenAIException(
                     GenAIErrorCode::INVALID_REQUEST,
-                    "Invalid media reference in prepared messages.", 400);
+                    "Invalid media reference in prepared messages.");
             }
             if (!seen.insert(old_index.value()).second) {
                 throw GenAIException(
                     GenAIErrorCode::INVALID_REQUEST,
-                    "Duplicate media reference in prepared messages.", 400);
+                    "Duplicate media reference in prepared messages.");
             }
             const std::size_t new_index = retained.size();
             retained.push_back(std::move(media[old_index.value()]));

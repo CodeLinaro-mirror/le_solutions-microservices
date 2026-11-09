@@ -4,6 +4,7 @@
 #include "qai_forge/QaiForge.h"
 
 #include "qai_forge/backend/BackendFactory.h"
+#include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/plugin/PluginLoader.h"
 #include "qai_forge/plugin/PluginRegistry.h"
 #include "qai_forge/managers/MetricsManager.h"
@@ -152,25 +153,6 @@ const char* cancelStatusToString(scheduler::CancelStatus status) {
     return "unknown";
 }
 
-int httpStatusForSubmitStatus(scheduler::SubmitStatus status) {
-    switch (status) {
-        case scheduler::SubmitStatus::QUEUED:
-            return 202;
-        case scheduler::SubmitStatus::REJECTED_PREVIOUS_RESPONSE_NOT_FOUND:
-            return 404;
-        case scheduler::SubmitStatus::REJECTED_TOOL_RESPONSE_TIMEOUT:
-            return 408;
-        case scheduler::SubmitStatus::REJECTED_QUEUE_FULL:
-            return 503;
-        case scheduler::SubmitStatus::REJECTED_ADMISSION_TIMEOUT:
-        case scheduler::SubmitStatus::REJECTED_SHUTTING_DOWN:
-            return 503;
-        case scheduler::SubmitStatus::REJECTED_MODEL_NOT_FOUND:
-            return 404;
-    }
-    return 500;
-}
-
 scheduler::SubmitResult rejected(scheduler::SubmitStatus status,
                                  const std::string& job_id,
                                  std::string message) {
@@ -188,6 +170,8 @@ GenAIException submitErrorToException(const scheduler::SubmitResult& result) {
             code = GenAIErrorCode::MODEL_NOT_FOUND;
             break;
         case scheduler::SubmitStatus::REJECTED_PREVIOUS_RESPONSE_NOT_FOUND:
+            code = GenAIErrorCode::RESPONSE_NOT_FOUND;
+            break;
         case scheduler::SubmitStatus::REJECTED_TOOL_RESPONSE_TIMEOUT:
             code = GenAIErrorCode::TOOL_RESPONSE_TIMEOUT;
             break;
@@ -205,7 +189,7 @@ GenAIException submitErrorToException(const scheduler::SubmitResult& result) {
     const std::string message = result.message.empty()
         ? "Inference scheduler rejected request"
         : result.message;
-    return GenAIException(code, message, httpStatusForSubmitStatus(result.status));
+    return GenAIException(code, message);
 }
 
 void validateSchedulableOrThrow(const CreateChatCompletionRequest& request,
@@ -213,8 +197,7 @@ void validateSchedulableOrThrow(const CreateChatCompletionRequest& request,
     if (request.model.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Request cannot be scheduled: request model is empty",
-            400);
+            "Request cannot be scheduled: request model is empty");
     }
 
     auto& config_manager = ModelConfigManager::getInstance();
@@ -225,8 +208,7 @@ void validateSchedulableOrThrow(const CreateChatCompletionRequest& request,
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
             "Model '" + request.model +
-                "' not found. Check /v1/models for available models.",
-            404);
+                "' not found. Check the model registry for available models.");
     }
 
     const std::string runtime = config_manager.getRuntime(request.model);
@@ -245,8 +227,7 @@ void validateSchedulableOrThrow(const CreateChatCompletionRequest& request,
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
             "Request cannot be scheduled: runtime '" + runtime +
-                "' is not supported by the scheduler",
-            400);
+                "' is not supported by the scheduler");
     }
 }
 
@@ -316,7 +297,7 @@ struct QaiForge::Impl {
             [promise, callback_mutex, completed, job_id = context.job_id](
                 const GenAIException& error) {
                 LOG_WARN("[QaiForge] Blocking request failed: job=" << job_id
-                         << " status=" << error.http_status
+                         << " status=" << qai_forge::errors::httpStatusFor(error.code)
                          << " message=\"" << error.message << "\"");
                 setPromiseOnce(
                     promise,
@@ -337,8 +318,7 @@ struct QaiForge::Impl {
                         value.set_exception(std::make_exception_ptr(
                             GenAIException(
                                 GenAIErrorCode::INTERNAL_ERROR,
-                                "Scheduled inference request was cancelled",
-                                499)));
+                                "Scheduled inference request was cancelled")));
                     });
             };
 
@@ -377,7 +357,7 @@ struct QaiForge::Impl {
             [user_callback = std::move(callbacks.onError),
              job_id = context.job_id](const GenAIException& error) {
                 LOG_WARN("[QaiForge] Streaming request failed: job=" << job_id
-                         << " status=" << error.http_status
+                         << " status=" << qai_forge::errors::httpStatusFor(error.code)
                          << " message=\"" << error.message << "\"");
                 if (user_callback) {
                     user_callback(error);

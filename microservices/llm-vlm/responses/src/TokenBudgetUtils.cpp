@@ -420,10 +420,8 @@ ContextBudgetResult resolve_context_budget(
     if (result.available_completion_tokens
         < ResponsesConstants::MIN_USEFUL_COMPLETION_TOKENS) {
         result.ok = false;
-        result.http_status = 400;
+        result.error_code = GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED;
         result.error_param = "input";
-        result.error_code =
-            ResponsesConstants::ERROR_CODE_CONTEXT_LENGTH_EXCEEDED;
         result.error_message = formatTemplate(
             result.tool_response_dominates
                 ? ResponsesConstants::PROMPT_TOO_LONG_TOOL_RESPONSE
@@ -437,10 +435,8 @@ ContextBudgetResult resolve_context_budget(
         && requested_max_output_tokens.value()
             > result.available_completion_tokens) {
         result.ok = false;
-        result.http_status = 400;
+        result.error_code = GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED;
         result.error_param = "max_output_tokens";
-        result.error_code =
-            ResponsesConstants::ERROR_CODE_CONTEXT_LENGTH_EXCEEDED;
         result.error_message = formatTemplate(
             result.tool_response_dominates
                 ? ResponsesConstants::CONTEXT_LENGTH_EXCEEDED_TOOL_RESPONSE

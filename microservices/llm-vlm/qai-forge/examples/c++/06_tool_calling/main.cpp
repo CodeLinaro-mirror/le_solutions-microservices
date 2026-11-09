@@ -291,7 +291,7 @@ int main(int argc, char* argv[]) {
         }
 
     } catch (const GenAIException& e) {
-        std::cerr << "GenAI error (HTTP " << e.http_status << "): " << e.message << "\n";
+        std::cerr << "GenAI error (code " << static_cast<int>(e.code) << "): " << e.message << "\n";
         exit_code = 1;
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << "\n";

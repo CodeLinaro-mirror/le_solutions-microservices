@@ -264,6 +264,10 @@ set(QAI_FORGE_SOURCES
     # Public facade — unified entry point for all inference
     src/QaiForge.cpp
 
+    # Canonical GenAIErrorCode -> http_status/wire-code mapping (the single
+    # source of truth consumed by REST/gRPC/WS transport boundaries).
+    src/errors/ErrorCodeMapping.cpp
+
     # C API — Flat C FFI bridge to Layer 2 (Python/Go/Rust/C bindings)
     src/c_api/qai_forge_c_api.cpp
 

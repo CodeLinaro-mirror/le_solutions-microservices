@@ -16,16 +16,14 @@ void ActiveOperationRegistry::registerOperation(const GenerativeJob& job) {
     if (found != operations_.end()) {
         if (found->second.cancelled) {
             throw GenAIException(
-                GenAIErrorCode::INVALID_REQUEST,
-                "Request was cancelled and cannot be resumed",
-                409);
+                GenAIErrorCode::REQUEST_CONFLICT,
+                "Request was cancelled and cannot be resumed");
         }
         if (!found->second.job_id.empty() &&
             found->second.job_id != job.job_id) {
             throw GenAIException(
-                GenAIErrorCode::INVALID_REQUEST,
-                "Another scheduler job is already active for this request",
-                409);
+                GenAIErrorCode::REQUEST_CONFLICT,
+                "Another scheduler job is already active for this request");
         }
     }
 

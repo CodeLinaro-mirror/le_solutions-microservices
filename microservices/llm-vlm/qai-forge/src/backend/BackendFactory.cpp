@@ -35,8 +35,7 @@ BackendFactory::createGenerativeBackend(const std::string& runtime) {
     if (!backend) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Unsupported generative backend runtime '" + runtime + "'.",
-            400);
+            "Unsupported generative backend runtime '" + runtime + "'.");
     }
     return backend;
 }
@@ -48,8 +47,7 @@ BackendFactory::createGenerativeBackendForModel(const std::string& model_id) {
     if (!model_config) {
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + model_id + "' not found. Check /v1/models for available models.",
-            404);
+            "Model '" + model_id + "' not found. Check the model registry for available models.");
     }
 
     return createGenerativeBackend(model_config->runtime);
@@ -62,8 +60,7 @@ BackendFactory::createGenerativeOrchestrator(const std::string& runtime) {
     if (!orchestrator) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Unsupported generative orchestrator runtime '" + runtime + "'.",
-            400);
+            "Unsupported generative orchestrator runtime '" + runtime + "'.");
     }
     return orchestrator;
 }
@@ -77,8 +74,7 @@ BackendFactory::createGenerativeOrchestratorForModel(
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
             "Model '" + model_id +
-                "' not found. Check /v1/models for available models.",
-            404);
+                "' not found. Check the model registry for available models.");
     }
 
     return createGenerativeOrchestrator(model_config->runtime);
@@ -91,8 +87,7 @@ RuntimePair BackendFactory::createRuntimePair(const std::string& model_id) {
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
             "Model '" + model_id +
-                "' not found. Check /v1/models for available models.",
-            404);
+                "' not found. Check the model registry for available models.");
     }
 
     RuntimePair pair;
@@ -114,8 +109,7 @@ BackendFactory::createPredictiveBackend(const std::string& runtime) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
             "Unknown predictive AI runtime '" + runtime + "'. "
-            "Supported runtimes: qnn, qnn_context_binary, snpe, qnn_dlc, litert, tflite.",
-            400);
+            "Supported runtimes: qnn, qnn_context_binary, snpe, qnn_dlc, litert, tflite.");
     }
     return backend;
 }
@@ -127,8 +121,7 @@ BackendFactory::createPredictiveBackendForModel(const std::string& model_id) {
     if (!model_config) {
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + model_id + "' not found. Check /v1/models for available models.",
-            404);
+            "Model '" + model_id + "' not found. Check the model registry for available models.");
     }
 
     return createPredictiveBackend(model_config->runtime);

@@ -93,7 +93,7 @@ int main(int argc, char* argv[]) {
     bool done = false;
     bool had_error = false;
     std::string error_message;
-    int error_status = 0;
+    GenAIErrorCode error_code = GenAIErrorCode::INTERNAL_ERROR;
 
     qai_forge::StreamCallbacks callbacks;
     callbacks.onToken = [&](const StreamChunk& chunk) {
@@ -128,7 +128,7 @@ int main(int argc, char* argv[]) {
         std::lock_guard<std::mutex> lock(done_mutex);
         had_error = true;
         error_message = e.message;
-        error_status = e.http_status;
+        error_code = e.code;
         done = true;
         done_cv.notify_one();
     };
@@ -150,11 +150,11 @@ int main(int argc, char* argv[]) {
         done_cv.wait(lock, [&] { return done; });
 
         if (had_error) {
-            std::cerr << "\nGenAI error (HTTP " << error_status << "): " << error_message << "\n";
+            std::cerr << "\nGenAI error (code " << static_cast<int>(error_code) << "): " << error_message << "\n";
             exit_code = 1;
         }
     } catch (const GenAIException& e) {
-        std::cerr << "\nGenAI error (HTTP " << e.http_status << "): " << e.message << "\n";
+        std::cerr << "\nGenAI error (code " << static_cast<int>(e.code) << "): " << e.message << "\n";
         exit_code = 1;
     } catch (const std::exception& e) {
         std::cerr << "\nError: " << e.what() << "\n";

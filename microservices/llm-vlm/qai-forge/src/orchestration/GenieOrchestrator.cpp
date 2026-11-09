@@ -209,8 +209,7 @@ std::vector<std::vector<uint8_t>> preprocessImagesToBuffers(
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
                 std::string("Failed to preprocess image ") +
-                    std::to_string(i + 1) + ": " + e.what(),
-                400);
+                    std::to_string(i + 1) + ": " + e.what());
         }
     }
 
@@ -231,8 +230,7 @@ std::vector<std::vector<uint8_t>> preprocessImagesToBuffers(
             throw GenAIException(
                 GenAIErrorCode::INVALID_REQUEST,
                 std::string("Failed to preprocess raw image ") +
-                    std::to_string(i + 1) + ": " + e.what(),
-                400);
+                    std::to_string(i + 1) + ": " + e.what());
         }
     }
 
@@ -388,16 +386,12 @@ void GenieOrchestrator::validateRequest(
     if (!config_mgr.validateModel(request.model)) {
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + request.model + "' not found. Check /v1/models for available models.",
-            404
-        );
+            "Model '" + request.model + "' not found. Check the model registry for available models.");
     }
     if (request.messages.empty() || !request.messages.is_array()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "messages array is required and must not be empty.",
-            400
-        );
+            "messages array is required and must not be empty.");
     }
 }
 
@@ -457,8 +451,7 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
             GenAIErrorCode::INFERENCE_FAILED,
             "Model " + request.model + " has no usable Jinja chat template "
             "(missing tokenizer_config.json chat_template, or it failed to "
-            "compile) and no legacy chat_template config either",
-            500);
+            "compile) and no legacy chat_template config either");
     }
 
     // answer_budget has no equivalent in this template (see the free-text
@@ -566,8 +559,7 @@ std::string GenieOrchestrator::buildContextPrompt(const ConversationSession& ses
         throw GenAIException(
             GenAIErrorCode::INFERENCE_FAILED,
             "Jinja prompt rendering failed for model=" + request.model +
-                ": " + e.what(),
-            500);
+                ": " + e.what());
     }
 }
 
@@ -806,8 +798,7 @@ std::unique_ptr<qai_forge::PreparedGenerationState> GenieOrchestrator::prepare(
             throw GenAIException(
                 GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED,
                 "Context window is too small for this request. Reduce the "
-                "conversation history or use a model with a larger context window.",
-                400);
+                "conversation history or use a model with a larger context window.");
         }
         if (budget.suppress_thinking) {
             use_reasoning = false;
@@ -951,13 +942,12 @@ StandardResponse GenieOrchestrator::executeBlockingPrepared(
                 "The conversation has exceeded this model's " +
                     std::to_string(context_size) + "-token context window. "
                     "Reduce the conversation history or start a new "
-                    "conversation.",
-                400);
+                    "conversation.");
         }
         LOG_ERROR("[GenieOrchestrator] Blocking inference failed: model="
                   << info.model_id << " session=" << info.session_id
                   << " message=\"" << error_msg << "\"");
-        throw GenAIException(GenAIErrorCode::INFERENCE_FAILED, error_msg, 500);
+        throw GenAIException(GenAIErrorCode::INFERENCE_FAILED, error_msg);
     }
 
     std::string thinking_content;
@@ -994,10 +984,9 @@ StandardResponse GenieOrchestrator::executeBlockingPrepared(
                       << info.model_id << " session=" << info.session_id
                       << " raw_response=\"" << answer_content << "\"");
             throw GenAIException(
-                GenAIErrorCode::INFERENCE_FAILED,
+                GenAIErrorCode::TOOL_CALL_PARSE_FAILED,
                 "The model attempted a tool call but produced output that "
-                "could not be parsed (tool_call_parse_failed)",
-                502);
+                "could not be parsed");
         }
     }
 
@@ -1184,13 +1173,12 @@ StandardResponse GenieOrchestrator::executeStreamingPrepared(
                 "The conversation has exceeded this model's " +
                     std::to_string(context_size) + "-token context window. "
                     "Reduce the conversation history or start a new "
-                    "conversation.",
-                400);
+                    "conversation.");
         }
         LOG_ERROR("[GenieOrchestrator] Streaming inference failed: model="
                   << info.model_id << " session=" << info.session_id
                   << " message=\"" << error_msg << "\"");
-        throw GenAIException(GenAIErrorCode::INFERENCE_FAILED, error_msg, 500);
+        throw GenAIException(GenAIErrorCode::INFERENCE_FAILED, error_msg);
     }
 
     std::string thinking_content;
@@ -1215,10 +1203,9 @@ StandardResponse GenieOrchestrator::executeStreamingPrepared(
                       << info.model_id << " session=" << info.session_id
                       << " raw_response=\"" << answer_content << "\"");
             throw GenAIException(
-                GenAIErrorCode::INFERENCE_FAILED,
+                GenAIErrorCode::TOOL_CALL_PARSE_FAILED,
                 "The model attempted a tool call but produced output that "
-                "could not be parsed (tool_call_parse_failed)",
-                502);
+                "could not be parsed");
         }
     }
 

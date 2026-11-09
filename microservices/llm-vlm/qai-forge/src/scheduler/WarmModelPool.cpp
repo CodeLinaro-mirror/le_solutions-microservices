@@ -179,16 +179,14 @@ ModelRuntime* WarmModelPool::reserve(const std::string& model_id,
     if (model_id.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Cannot reserve a generative runtime without model_id",
-            400);
+            "Cannot reserve a generative runtime without model_id");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutdown_requested_) {
         throw GenAIException(
             GenAIErrorCode::HARDWARE_UNAVAILABLE,
-            "WarmModelPool is shutting down",
-            503);
+            "WarmModelPool is shutting down");
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -792,8 +790,7 @@ void WarmModelPool::applyActions(std::vector<PoolAction> actions) {
             action.runtime->failQueued(GenAIException(
                 GenAIErrorCode::INSUFFICIENT_MEMORY,
                 "Model '" + action.runtime_id.model_id +
-                    "' cannot be admitted with current memory constraints",
-                503));
+                    "' cannot be admitted with current memory constraints"));
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto it = runtimes_.find(action.runtime_id);

@@ -17,11 +17,11 @@ namespace qai_forge::audio {
 namespace {
 
 [[noreturn]] void invalidWav(const std::string& message) {
-    throw GenAIException(GenAIErrorCode::INVALID_MEDIA, message, 400);
+    throw GenAIException(GenAIErrorCode::INVALID_MEDIA, message);
 }
 
 [[noreturn]] void invalidMp3(const std::string& message) {
-    throw GenAIException(GenAIErrorCode::INVALID_MEDIA, message, 400);
+    throw GenAIException(GenAIErrorCode::INVALID_MEDIA, message);
 }
 
 std::uint16_t readLe16(const std::vector<std::uint8_t>& bytes,
@@ -207,7 +207,7 @@ std::vector<std::uint8_t> AudioUtils::strictBase64Decode(
     if (encoded.empty() || encoded.size() % 4 != 0) {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio.data must be valid non-empty base64.", 400);
+            "input_audio.data must be valid non-empty base64.");
     }
 
     std::size_t padding = 0;
@@ -221,20 +221,20 @@ std::vector<std::uint8_t> AudioUtils::strictBase64Decode(
     if (unpadded == 0) {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio.data has invalid base64 padding.", 400);
+            "input_audio.data has invalid base64 padding.");
     }
     for (std::size_t i = 0; i < unpadded; ++i) {
         if (base64Value(static_cast<unsigned char>(encoded[i])) < 0) {
             throw GenAIException(
                 GenAIErrorCode::INVALID_MEDIA,
-                "input_audio.data must be valid base64.", 400);
+                "input_audio.data must be valid base64.");
         }
     }
     for (std::size_t i = unpadded; i < encoded.size(); ++i) {
         if (encoded[i] != '=') {
             throw GenAIException(
                 GenAIErrorCode::INVALID_MEDIA,
-                "input_audio.data has invalid base64 padding.", 400);
+                "input_audio.data has invalid base64 padding.");
         }
     }
     if ((padding == 2 &&
@@ -243,7 +243,7 @@ std::vector<std::uint8_t> AudioUtils::strictBase64Decode(
          (base64Value(static_cast<unsigned char>(encoded[unpadded - 1])) & 0x03) != 0)) {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio.data has invalid base64 padding bits.", 400);
+            "input_audio.data has invalid base64 padding bits.");
     }
 
     std::vector<std::uint8_t> decoded;
@@ -267,7 +267,7 @@ std::vector<std::uint8_t> AudioUtils::strictBase64Decode(
     if (decoded.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio.data decoded to empty bytes.", 400);
+            "input_audio.data decoded to empty bytes.");
     }
     return decoded;
 }
@@ -366,7 +366,7 @@ AudioMetadata AudioUtils::inspectWav(
     if (max_duration_ms > 0 && duration_ms > max_duration_ms) {
         throw GenAIException(
             GenAIErrorCode::AUDIO_DURATION_EXCEEDED,
-            "Each input_audio clip must be 30 seconds or less.", 400);
+            "Each input_audio clip must be 30 seconds or less.");
     }
 
     AudioMetadata metadata;
@@ -430,7 +430,7 @@ AudioMetadata AudioUtils::inspectMp3(
         if (max_duration_ms > 0 && duration_ms > max_duration_ms) {
             throw GenAIException(
                 GenAIErrorCode::AUDIO_DURATION_EXCEEDED,
-                "Each input_audio clip must be 30 seconds or less.", 400);
+                "Each input_audio clip must be 30 seconds or less.");
         }
         offset += header.frame_size;
     }
@@ -463,7 +463,7 @@ ParsedAudio AudioUtils::parseAudioBase64(
     } else {
         throw GenAIException(
             GenAIErrorCode::INVALID_MEDIA,
-            "input_audio.format must be either wav or mp3.", 400);
+            "input_audio.format must be either wav or mp3.");
     }
     return parsed;
 }

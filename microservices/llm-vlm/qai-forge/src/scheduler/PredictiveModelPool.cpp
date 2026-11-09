@@ -99,16 +99,14 @@ PredictiveModelRuntime* PredictiveModelPool::reserve(
     if (model_id.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
-            "Cannot reserve a predictive runtime without model_id",
-            400);
+            "Cannot reserve a predictive runtime without model_id");
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutdown_requested_) {
         throw GenAIException(
             GenAIErrorCode::HARDWARE_UNAVAILABLE,
-            "PredictiveModelPool is shutting down",
-            503);
+            "PredictiveModelPool is shutting down");
     }
 
     evictIdleModels();
@@ -300,8 +298,7 @@ void PredictiveModelPool::evictIfNeeded(const std::string& model_id_to_load) {
         throw GenAIException(
             GenAIErrorCode::INSUFFICIENT_MEMORY,
             "Cannot load model '" + model_id_to_load +
-                "': no idle predictive model is eligible for eviction",
-            503);
+                "': no idle predictive model is eligible for eviction");
     }
 }
 
@@ -582,8 +579,7 @@ PredictiveModelPool::RuntimeRecord& PredictiveModelPool::createRuntimeLocked(
             GenAIErrorCode::INTERNAL_ERROR,
             "Runtime for model '" + runtime_id.model_id +
                 "' replica " + std::to_string(runtime_id.replica_id) +
-                "' already exists",
-            500);
+                "' already exists");
     }
 
     auto& bucket = replicas_by_model_[runtime_id.model_id];
