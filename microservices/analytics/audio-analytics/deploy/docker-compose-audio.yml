@@ -5,7 +5,7 @@
 
 services:
   audio-analytics:
-    image: artifacts.codelinaro.org/iot-solutions-microservices/audio-analytics:1.0.5
+    image: artifacts.codelinaro.org/iot-solutions-microservices/audio-analytics:1.0.7
     platform: linux/arm64
     container_name: audio-analytics
     hostname: audio-analytics

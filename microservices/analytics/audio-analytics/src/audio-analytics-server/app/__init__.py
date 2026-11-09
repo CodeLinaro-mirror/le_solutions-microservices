@@ -12,5 +12,5 @@ A modular, scalable audio analytics server providing:
 All services communicate via Redis pub/sub channels.
 """
 
-__version__ = "1.0.0"
+__version__ = "1.0.7"
 __author__ = "Qualcomm Technologies, Inc."

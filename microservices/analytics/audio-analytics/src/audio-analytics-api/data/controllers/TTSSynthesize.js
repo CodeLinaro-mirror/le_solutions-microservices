@@ -91,6 +91,14 @@ module.exports.synthesizeSpeech = async function synthesizeSpeech (req, res, nex
                     // Server error received - unsubscribe and return error response
                     console.log('TTS server error:', parsed.result.message);
                     messages.unsubscribeFromChannel(config.ttsAudioOut, audioHandler);
+                    if (res.headersSent) {
+                        // Audio was already streaming, so the status can no longer change. 
+                        // End the stream cleanly (truncated body) instead of
+                        // throwing, which previously wrote the error JSON as "audio" bytes
+                        // and left the response open
+                        console.log('TTS error after streaming started — ending response');
+                        return res.end();
+                    }
                     return res.status(400).json({
                         error: {
                             message: parsed.result.message,

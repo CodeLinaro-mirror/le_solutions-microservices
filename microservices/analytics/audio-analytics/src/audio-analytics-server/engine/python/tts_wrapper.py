@@ -151,6 +151,9 @@ class TTS:
             lib_path: Optional path to libtts_c_wrapper.so
         """
         self.handle = None
+
+        # Ensures only one underlying engine API (init, process, deinit) runs sequentially
+        self._engine_mutex = threading.Lock()
         self.audio_buffer = []  # For storing audio chunks when using callbacks
         
         # Load the C library only once (class-level)
@@ -258,8 +261,21 @@ class TTS:
             self.TTSParams,   # tts_params
         ]
         c_lib.tts_benchmark.restype = ctypes.c_char_p
+        self._define_tts_reset_ctype(c_lib)
         self._define_tts_set_metrics_enabled_ctype(c_lib)
         self._define_tts_get_kpi_metrics_ctype(c_lib)
+
+    def _define_tts_reset_ctype(self, c_lib):
+        """Define C types for the tts_reset function.
+
+        C signature:
+            int tts_reset(tts_handle_t handle)
+
+        tts_handle_t is a uint64_t, and the return value is a TTS_RESULT code
+        (0 == TTS_SUCCESS, non-zero on failure).
+        """
+        c_lib.tts_reset.argtypes = [ctypes.c_uint64]  # handle
+        c_lib.tts_reset.restype = ctypes.c_int
 
     def _define_tts_set_metrics_enabled_ctype(self, c_lib):
         """Define C types for the tts_set_metrics_enabled function.
@@ -283,6 +299,25 @@ class TTS:
         c_lib.tts_get_kpi_metrics.restype = ctypes.c_char_p
 
     @staticmethod
+    def _param_or_default(tts_param: dict, voice: dict, key: str):
+        """Return the requested TTS parameter, or the voice default if it is not set.
+
+        Only a missing key or None falls back to the default, so valid zero
+        values (e.g. neutral pitch or 0 dB gain) are kept, and out-of-range
+        values such as speaking_rate=0 still reach validation.
+
+        Args:
+            tts_param: dict of TTS parameter overrides from the request.
+            voice: voice entry from config.json providing the default values.
+            key: parameter name, e.g. "pitch" or "speaking_rate".
+
+        Returns:
+            The value from tts_param if it is not None, otherwise voice[key].
+        """
+        value = tts_param.get(key)
+        return value if value is not None else voice[key]
+
+    @staticmethod
     def _validate_model_params(model_params: dict) -> bool:
         """Validate TTS model parameters against the CSIM constraints.
 
@@ -300,10 +335,10 @@ class TTS:
                 f"Must be one of {VALID_AUDIO_ENCODINGS} (LINEAR16=0, MP3=1, OGG_OPUS=2, MULAW=3, ALAW=4)"
             )
             return False
-        if not (0.25 <= model_params["speaking_rate"] <= 4.0):
+        if not (0.5 <= model_params["speaking_rate"] <= 2.0):
             print(
                 f"Invalid speaking_rate {model_params['speaking_rate']}. "
-                f"Must be between 0.25 and 4.0"
+                f"Must be between 0.5 and 2.0"
             )
             return False
         if not (-20.0 <= model_params["pitch"] <= 20.0):
@@ -336,6 +371,24 @@ class TTS:
             pass
         except Exception as e:
             print(f"[cache_writer] Error during cache cleanup: {e}")
+
+    @staticmethod
+    def _remove_file_quietly(path: str) -> None:
+        """Delete a file if it exists, without raising on failure.
+
+        Used by the cache writer to remove a partially written <name>.qnn.tmp
+        after a failed write. A missing file is ignored; any other error is
+        logged and swallowed.
+
+        Args:
+            path: path of the file to remove.
+        """
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print(f"[cache_writer] Could not remove {path}: {e}")
 
     @staticmethod
     def _write_cache_files_bg(model_buffer, tmp_cache_location, store_location_dir,
@@ -401,20 +454,17 @@ class TTS:
                         print(f"[cache_writer] Wrote cache after eviction: {tmp_cache_location}")
                     except Exception as retry_err:
                         print(f"[cache_writer] Retry after eviction failed: {retry_err}")
-                        if os.path.exists(tmp_write_path):
-                            try:
-                                os.remove(tmp_write_path)
-                            except Exception:
-                                pass
+                        TTS._remove_file_quietly(tmp_write_path)
                 else:
                     print(f"[cache_writer] Eviction failed — skipping cache write for {tmp_cache_location}")
             else:
                 print(f"[cache_writer] Could not write cache to {tmp_cache_location}: {e}")
-            if os.path.exists(tmp_write_path):
-                try:
-                    os.remove(tmp_write_path)
-                except Exception:
-                    pass
+            TTS._remove_file_quietly(tmp_write_path)
+        except Exception as e:
+            # Any non-OSError from the generator (ValueError, Memory Error, etc)
+            # previously escaped the daemon thread and left a partial .tmp behind
+            print(f"[cache_writer] Unexpected error writing {tmp_cache_location}: {e!r}")
+            TTS._remove_file_quietly(tmp_write_path)
         finally:
             model_buffer = None
 
@@ -452,10 +502,10 @@ class TTS:
             
             voices = config_json["voices"]
             model_params = {
-                "audio_encoding": tts_param.get("audio_encoding") or voices[0]["audio_encoding"],
-                "speaking_rate": tts_param.get("speaking_rate") or voices[0]["speaking_rate"],
-                "pitch": tts_param.get("pitch") or voices[0]["pitch"],
-                "volume_gain": tts_param.get("volume_gain") or voices[0]["volume_gain"],
+                "audio_encoding": self._param_or_default(tts_param, voices[0], "audio_encoding"),
+                "speaking_rate": self._param_or_default(tts_param, voices[0], "speaking_rate"),
+                "pitch": self._param_or_default(tts_param, voices[0], "pitch"),
+                "volume_gain": self._param_or_default(tts_param, voices[0], "volume_gain"),
                 "sample_rate": voices[0]["sample_rate"], # Use voice default sample rate unless CSIM changes to accomodate sample rate changes
             }
             
@@ -538,7 +588,7 @@ class TTS:
             "melo_encoder",
             "melo_flow",
             "melo_decoder",
-            "sdp_model",
+            "melo_sdp",
             
             # Common keys (used by both Melo, Piper, and future models)
             "g2p_encoder",
@@ -681,7 +731,7 @@ class TTS:
                 "melo_encoder_model": models_dict.get("encoder") or models_dict.get("melo_encoder"),
                 "melo_flow_model": models_dict.get("flow") or models_dict.get("melo_flow"),
                 "melo_decoder_model": models_dict.get("decoder") or models_dict.get("melo_decoder"),
-                "melo_sdp_model": models_dict.get("sdp") or models_dict.get("sdp_model"),
+                "melo_sdp_model": models_dict.get("sdp") or models_dict.get("melo_sdp"),
             })
 
         # Generate model buffer using the registered generator function
@@ -777,22 +827,23 @@ class TTS:
         Returns:
             Process result code, 0 is success
         """
-        if self.handle is None:
-            raise RuntimeError("TTS not initialized. Call init() first.")
-            
         if isinstance(text, str):
             text = text.encode('utf-8')
-        
-        # If a custom callback is provided, set it in the global manager
-        if callback_function is not None:
-            _global_tts_callback_manager.set_handler(callback_function)
-        
-        # Use the global C callback
-        c_callback = _global_tts_callback_manager.get_c_callback()
-        
-        # Process with the global callback
-        result = self.c_lib.process(self.handle, text, c_callback, None)
-        
+
+        with self._engine_mutex:
+            if self.handle is None:
+                raise RuntimeError("TTS not initialized. Call init() first.")
+
+            # If a custom callback is provided, set it in the global manager
+            if callback_function is not None:
+                _global_tts_callback_manager.set_handler(callback_function)
+
+            # Use the global C callback
+            c_callback = _global_tts_callback_manager.get_c_callback()
+
+            # Process with the global callback
+            result = self.c_lib.process(self.handle, text, c_callback, None)
+
         return result
 
     def process_to_file(self, text, output_file):
@@ -806,15 +857,15 @@ class TTS:
         Returns:
             Process result code, 0 is success
         """
-        if self.handle is None:
-            raise RuntimeError("TTS not initialized. Call init() first.")
-            
         if isinstance(text, str):
             text = text.encode('utf-8')
         if isinstance(output_file, str):
             output_file = output_file.encode('utf-8')
-            
-        result = self.c_lib.process(self.handle, text, None, output_file)
+
+        with self._engine_mutex:
+            if self.handle is None:
+                raise RuntimeError("TTS not initialized. Call init() first.")
+            result = self.c_lib.process(self.handle, text, None, output_file)
         return result
 
     def deinit(self):
@@ -824,16 +875,18 @@ class TTS:
         Returns:
             Deinit result code
         """
-        if self.handle is None:
-            return 0
+        # Wait for any in-flight process() before freeing the context
+        with self._engine_mutex:
+            if self.handle is None:
+                return 0
 
-        print("Deinitializing TTS engine...")
-        result = self.c_lib.deinit(self.handle)
-        self.handle = None
-        
-        # Clear the callback handler for this instance
-        _global_tts_callback_manager.clear_handler()
-        
+            print("Deinitializing TTS engine...")
+            result = self.c_lib.deinit(self.handle)
+            self.handle = None
+
+            # Clear the callback handler for this instance
+            _global_tts_callback_manager.clear_handler()
+
         print("TTS engine deinitialized")
         return result
 
@@ -901,10 +954,10 @@ class TTS:
         config_json = wu.open_file(config_path)
         voices = config_json["voices"]
         model_params = {
-            "audio_encoding": tts_param.get("audio_encoding") or voices[0]["audio_encoding"],
-            "speaking_rate":  tts_param.get("speaking_rate")  or voices[0]["speaking_rate"],
-            "pitch":          tts_param.get("pitch")          or voices[0]["pitch"],
-            "volume_gain":    tts_param.get("volume_gain")    or voices[0]["volume_gain"],
+            "audio_encoding": self._param_or_default(tts_param, voices[0], "audio_encoding"),
+            "speaking_rate":  self._param_or_default(tts_param, voices[0], "speaking_rate"),
+            "pitch":          self._param_or_default(tts_param, voices[0], "pitch"),
+            "volume_gain":    self._param_or_default(tts_param, voices[0], "volume_gain"),
             "sample_rate":    voices[0]["sample_rate"],
         }
         tts_params = self.TTSParams(
@@ -978,7 +1031,7 @@ class TTS:
                     "melo_encoder_model": models_dict.get("encoder") or models_dict.get("melo_encoder"),
                     "melo_flow_model":    models_dict.get("flow") or models_dict.get("melo_flow"),
                     "melo_decoder_model": models_dict.get("decoder") or models_dict.get("melo_decoder"),
-                    "melo_sdp_model":     models_dict.get("sdp") or models_dict.get("sdp_model"),
+                    "melo_sdp_model":     models_dict.get("sdp") or models_dict.get("melo_sdp"),
                 })
             model_buffer = model_config.generate_model_func(**model_gen_params)
 
@@ -1009,6 +1062,33 @@ class TTS:
         metrics_str = raw.decode('utf-8') if isinstance(raw, bytes) else raw
         result = self._parse_benchmark_metrics(metrics_str)
         result["model_size"] = model_size
+        return result
+
+    def reset(self) -> int:
+        """Reset the per-request state of the TTS instance.
+
+        Clears the input text, PCM output buffer, phones/tones arrays, BERT
+        token state, and sentence-split progress, and rewinds the model's
+        internal scratch-memory stack. The loaded model and QNN graphs are left
+        intact, so the instance stays usable for the next synthesis.
+
+        Normally you do NOT need to call this: the C process() function already
+        resets state on every exit path, including its error paths. Call it
+        directly only to force a clean slate, for example after abandoning a
+        synthesis part-way through.
+
+        Returns:
+            0 on success, non-zero TTS_RESULT error code on failure.
+
+        Raises:
+            RuntimeError: If the TTS instance has not been initialized.
+        """
+        with self._engine_mutex:
+            if self.handle is None:
+                raise RuntimeError("TTS not initialized. Call init_model() or init_dir() first.")
+            result = self.c_lib.tts_reset(self.handle)
+        if result != 0:
+            print(f"TTS reset failed with code {result}")
         return result
 
     def set_metrics_enabled(self, enabled: bool) -> None:

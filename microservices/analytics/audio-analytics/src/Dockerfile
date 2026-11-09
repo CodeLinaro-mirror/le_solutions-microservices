@@ -14,6 +14,7 @@ ARG INSTALL_PULSE_AUDIO=false
 
 ARG DISTRO=ubuntu
 ARG UBUNTU_VERSION=24.04
+#FROM docker-registry.qualcomm.com/library/ubuntu:${UBUNTU_VERSION} AS base
 FROM ubuntu:${UBUNTU_VERSION} AS base
 
 # Install common dependencies
@@ -58,7 +59,8 @@ RUN if [ "$INSTALL_NATIVE_LIBS" = "true" ]; then \
 ENV VLM_BUILD_DIR="/mnt/work/build"
 ENV VLM_DEPLOY_DIR="/mnt/work/deploy"
 ENV VLM_ADSP_DIR=${VLM_DEPLOY_DIR}/usr/lib/rfsa/adsp
-ENV VLM_QNP_VER=2.46.0.260424
+ENV VLM_QNP_VER=2.51.40.260930
+#ENV VLM_QNP_VER=2.46.0.260424
 #ENV VLM_QNP_VER=2.45.0.260326
 #ENV VLM_QNP_VER=2.40.0.251030
 ENV VLM_DOWNLOAD_DIR="/mnt/work/downloads"
@@ -180,7 +182,7 @@ FROM base AS server-builder
 
 ARG INSTALL_NATIVE_LIBS
 ARG INSTALL_PULSE_AUDIO=false
-ARG VERSION_TAG=1.0.5
+ARG VERSION_TAG=1.0.7
 ARG ARTIFACTORY_BASE_URL=https://artifacts.codelinaro.org/artifactory/iot-solutions-microservices-components/audio-analytics
 ARG JFROG_USERNAME
 ARG JFROG_PASSWORD
