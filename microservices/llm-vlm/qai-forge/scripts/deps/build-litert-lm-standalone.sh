@@ -10,7 +10,7 @@
 #
 # Environment Variables:
 #   LITERT_LM_VERSION=v0.14.0       LiteRT-LM version to build
-#   QAIRT_VERSION=2.45.40.260406    QAIRT SDK version
+#   QAIRT_VERSION=2.51.0.260929    QAIRT SDK version
 #   LITERT_LM_DEPLOY_DIR=/mnt/work/deploy/usr  Deployment directory
 #   BAZELISK_VERSION=v1.28.1        Bazelisk version
 #   DEBUG=1                         Enable debug output (set -x)
@@ -35,7 +35,7 @@ BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
 # Defaults
 # ─────────────────────────────────────────────────────────────────────────────
 LITERT_LM_VERSION="${LITERT_LM_VERSION:-v0.14.0}"
-QAIRT_VERSION="${QAIRT_VERSION:-2.45.40.260406}"
+QAIRT_VERSION="${QAIRT_VERSION:-2.51.0.260929}"
 LITERT_LM_SRC_DIR="${LITERT_LM_SRC_DIR:-/mnt/work/src/litert-lm}"
 LITERT_LM_DEPLOY_DIR="${LITERT_LM_DEPLOY_DIR:-/mnt/work/deploy/usr}"
 QAIRT_DIR="${QAIRT_DIR:-/tmp/qairt}"

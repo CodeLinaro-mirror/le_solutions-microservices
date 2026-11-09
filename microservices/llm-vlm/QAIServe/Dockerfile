@@ -19,7 +19,7 @@
 # BUILD_LITERT_LM/_LLAMACPP/_QNN/_SNPE/_LITERT=OFF skip the corresponding
 # build steps and worker/plugin targets entirely (see qai-forge/CMakeLists.txt
 # QAI_FORGE_BUILD_* options, which otherwise default OFF).
-ARG QAIRT_SDK_VERSION=2.48.0.260626
+ARG QAIRT_SDK_VERSION=2.51.0.260929
 ARG LITERT_VERSION=2.1.6
 ARG LITERT_LM_VERSION=0.14.0
 ARG BUILD_LITERT_LM=ON
