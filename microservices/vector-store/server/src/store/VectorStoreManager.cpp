@@ -213,25 +213,44 @@ SearchResponse VectorStoreManager::searchStore(
 ) {
     if (!is_initialized_) throw std::runtime_error("VectorStoreManager is not initialized.");
 
-    // 1. Check Circuit Breaker (P0 Circuit Breaker Requirement)
-    if (embed_client_->isCircuitOpen()) {
+    // Precomputed-vector searches do not depend on the embedding sidecar.
+    if (!request.query_vector && embed_client_->isCircuitOpen()) {
         throw std::runtime_error("Circuit Breaker is OPEN. Embedding service is currently unreachable.");
     }
 
     // Get store details to extract default configs
     auto store = repo_->getStore(store_id);
 
-    // 2. Fetch Embeddings for Query
-    auto start_embed = std::chrono::high_resolution_clock::now();
+    // 2. Use caller-supplied embeddings or preserve the legacy text path.
     std::vector<float> query_vector;
-    try {
-        query_vector = embed_client_->embed(request.query);
-    } catch (const std::exception& e) {
-        std::cerr << "[VectorStoreManager] Failed to get query embedding: " << e.what() << std::endl;
-        throw;
+    int32_t embed_latency_ms = 0;
+    if (request.query_vector) {
+        if (request.embedding_model != store.embedding_model ||
+            store.embedding_dim != 768 || request.query_vector->size() != 768) {
+            throw std::invalid_argument("Query embedding model/dimension does not match the vector store");
+        }
+        double norm_squared = 0.0;
+        for (float value : *request.query_vector) {
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument("Query vector must contain finite numbers");
+            }
+            norm_squared += static_cast<double>(value) * value;
+        }
+        if (norm_squared == 0.0) {
+            throw std::invalid_argument("Query vector must not be zero");
+        }
+        query_vector = *request.query_vector;
+    } else {
+        auto start_embed = std::chrono::high_resolution_clock::now();
+        try {
+            query_vector = embed_client_->embed(request.query);
+        } catch (const std::exception& e) {
+            std::cerr << "[VectorStoreManager] Failed to get query embedding: " << e.what() << std::endl;
+            throw;
+        }
+        auto end_embed = std::chrono::high_resolution_clock::now();
+        embed_latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_embed - start_embed).count();
     }
-    auto end_embed = std::chrono::high_resolution_clock::now();
-    int32_t embed_latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end_embed - start_embed).count();
 
     // 3. Search Pgvector Database (Filtered HNSW query)
     auto start_search = std::chrono::high_resolution_clock::now();

@@ -311,7 +311,7 @@
     "/v1/vector_stores/{id}/search": {
       "post": {
         "summary": "Perform Vector Similarity Search",
-        "description": "Generates query vectors via embedding pipelines and performs high-speed ANN inner product similarity lookup with JSONB sub-document metadata containment filters against HNSW structures.",
+        "description": "Uses a supplied query_vector (bypassing the embedding service), or generates query vectors from text, then performs ANN inner product similarity lookup. L2-normalized vectors produce cosine similarity scores.",
         "parameters": [
           {
             "name": "id",
@@ -747,13 +747,26 @@
       },
       "SearchRequest": {
         "type": "object",
-        "required": [
-          "query"
+        "anyOf": [
+          {"required": ["query"]},
+          {"required": ["query_vector", "embedding_model"]}
         ],
         "properties": {
           "query": {
             "type": "string",
-            "description": "Plain text search prompt."
+            "description": "Plain text search prompt. Required unless query_vector is supplied; ignored for embedding generation when query_vector is present."
+          },
+          "query_vector": {
+            "type": "array",
+            "minItems": 768,
+            "maxItems": 768,
+            "items": {"type": "number", "format": "float"},
+            "description": "Nonzero precomputed vector of finite numbers. Takes precedence over query and bypasses the embedding service. Normalize to unit length for cosine scoring."
+          },
+          "embedding_model": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Required with query_vector; must exactly match the store's embedding_model."
           },
           "top_k": {
             "type": "integer",
@@ -766,7 +779,7 @@
             "default": 0.0,
             "description": "Similarity score filter (inner product equivalent)."
           },
-          "metadata_filter": {
+          "filter": {
             "type": "object",
             "default": {},
             "description": "JSONB metadata target containment matching pattern."

@@ -7,6 +7,9 @@
 
 #pragma once
 
+#include <cmath>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -162,10 +165,43 @@ struct SearchRequest {
     int32_t top_k = 5;
     float score_threshold = 0.65f;
     json filter = json::object();
+    // When supplied, bypass the legacy text-embedding service entirely.
+    std::optional<std::vector<float>> query_vector;
+    std::string embedding_model;
 };
 
 inline void from_json(const json& j, SearchRequest& r) {
-    j.at("query").get_to(r.query);
+    r.query_vector.reset();
+    r.embedding_model.clear();
+    if (j.contains("query_vector")) {
+        const auto& vector = j.at("query_vector");
+        if (!vector.is_array() || vector.size() != 768) {
+            throw std::invalid_argument("query_vector must contain exactly 768 finite numbers");
+        }
+        double norm_squared = 0.0;
+        for (const auto& value : vector) {
+            if (!value.is_number()) {
+                throw std::invalid_argument("query_vector must contain exactly 768 finite numbers");
+            }
+            const float number = value.get<float>();
+            if (!std::isfinite(number)) {
+                throw std::invalid_argument("query_vector must contain exactly 768 finite numbers");
+            }
+            norm_squared += static_cast<double>(number) * number;
+        }
+        if (norm_squared == 0.0) {
+            throw std::invalid_argument("query_vector must not be a zero vector");
+        }
+        r.query_vector = vector.get<std::vector<float>>();
+        if (!j.contains("embedding_model") || !j.at("embedding_model").is_string() ||
+            j.at("embedding_model").get<std::string>().empty()) {
+            throw std::invalid_argument("embedding_model is required with query_vector");
+        }
+        j.at("embedding_model").get_to(r.embedding_model);
+        r.query = j.value("query", std::string{});
+    } else {
+        j.at("query").get_to(r.query);
+    }
     if (j.contains("top_k")) j.at("top_k").get_to(r.top_k);
     if (j.contains("score_threshold")) j.at("score_threshold").get_to(r.score_threshold);
     if (j.contains("filter")) r.filter = j.at("filter");
