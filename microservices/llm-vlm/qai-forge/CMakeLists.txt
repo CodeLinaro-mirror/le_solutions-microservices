@@ -35,6 +35,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+include(GNUInstallDirs)
+
 # ── Build options ─────────────────────────────────────────────────────────────
 option(QAI_FORGE_BUILD_WORKERS  "Build genai-inference-worker binaries" ON)
 option(QAI_FORGE_BUILD_GENIE    "Build GenIE generative backend + worker" OFF)
@@ -47,6 +49,10 @@ option(QAI_FORGE_INSTALL         "Install targets and CMake package config" ON)
 option(QAI_FORGE_BUILD_TOPOLOGY_PROBE "Build the standalone topology-probe CLI" ON)
 option(QAI_FORGE_BUILD_ADAPTER_QWEN  "Build Qwen model-adapter plugin (2.5+3+vision)" ON)
 option(QAI_FORGE_BUILD_ADAPTER_GEMMA "Build Gemma model-adapter plugin" ON)
+option(QAI_FORGE_BUILD_POSTPROCESS_EXTENSIONS
+       "Build reusable postprocess and transform extensions" ON)
+option(QAI_FORGE_BUILD_PIPELINE_EXTENSIONS
+       "Build reusable pipeline and ensemble extensions" OFF)
 
 # ── Required dependencies ─────────────────────────────────────────────────────
 find_package(Threads REQUIRED)
@@ -1376,6 +1382,19 @@ endif() # QAI_FORGE_BUILD_LLAMACPP
 # dependencies (Drogon, gRPC, sdbus-c++).
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Optional extension packages — separate targets, never folded into
+# QAI_FORGE_SOURCES, so libqai_forge stays independent of postprocessing
+# and pipeline execution.
+# ─────────────────────────────────────────────────────────────────────────────
+if(QAI_FORGE_BUILD_POSTPROCESS_EXTENSIONS)
+    add_subdirectory(extensions/postprocess)
+endif()
+
+if(QAI_FORGE_BUILD_PIPELINE_EXTENSIONS)
+    add_subdirectory(extensions/pipelines)
+endif()
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Install & CMake package export
 #
 # After install, downstream projects can use:
@@ -1383,7 +1402,6 @@ endif() # QAI_FORGE_BUILD_LLAMACPP
 #   target_link_libraries(my_target PRIVATE qai_forge::qai_forge)
 # ─────────────────────────────────────────────────────────────────────────────
 if(QAI_FORGE_INSTALL)
-    include(GNUInstallDirs)
     include(CMakePackageConfigHelpers)
 
     # ── Install SDK library ────────────────────────────────────────────────────

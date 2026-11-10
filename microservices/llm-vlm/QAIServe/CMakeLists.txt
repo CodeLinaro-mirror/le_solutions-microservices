@@ -4,6 +4,22 @@ project(QAIServe CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Links qai_forge::postprocess_extensions and compiles
+# /v2/models/{model}/infer_postprocess + /v2/postprocesses when ON (default).
+option(QAISERVE_ENABLE_POSTPROCESS
+       "Enable reusable qai-forge postprocess extensions" ON)
+
+# Links qai_forge::pipeline_extensions and compiles /v2/pipelines/* routes.
+# Forces QAISERVE_ENABLE_POSTPROCESS=ON (pipeline transform stages resolve
+# through the postprocess registry). Defaults OFF.
+option(QAISERVE_ENABLE_PIPELINES
+       "Enable pipeline/ensemble HTTP APIs" OFF)
+
+if(QAISERVE_ENABLE_PIPELINES AND NOT QAISERVE_ENABLE_POSTPROCESS)
+    message(STATUS "QAIServe: QAISERVE_ENABLE_PIPELINES=ON forces QAISERVE_ENABLE_POSTPROCESS=ON")
+    set(QAISERVE_ENABLE_POSTPROCESS ON CACHE BOOL "" FORCE)
+endif()
+
 find_package(Drogon REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(qai_forge REQUIRED)
@@ -71,11 +87,9 @@ if(NOT GENIEX_LIB)
     message(FATAL_ERROR "libgeniex.so not found (set GENIEX_LIB_PATH or stage it into /usr/lib)")
 endif()
 
-# Built-in Predictive AI postprocessing plugins (built as standalone .so
-# files, loaded at runtime by PostprocPlugin — see
-# postprocess-plugins/CMakeLists.txt for how to add a new one). Not linked
-# into qaiserve itself.
-add_subdirectory(postprocess-plugins)
+# Predictive AI postprocessing now lives in qai-forge's extensions/postprocess
+# package (see ../qai-forge/extensions/postprocess/) — qaiserve only calls
+# through qai_forge::postprocess_extensions, never owns decoder sources.
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Source files
@@ -150,13 +164,16 @@ set(SERVER_SOURCES
     src/grpc/GrpcErrorMapping.cpp
     ${PROTO_GEN_SRC}
     ${GRPC_GEN_SRC}
-    
-    # Postprocess extension interface, Runtime loading, Registry, ABI conversion
-    src/postproc/PostprocRegistry.cpp
-    src/postproc/PostprocPlugin.cpp
-    src/postproc/PostprocAbiConvert.cpp
-
 )
+
+if(QAISERVE_ENABLE_PIPELINES)
+    list(APPEND SERVER_SOURCES
+        # Pipeline/ensemble HTTP routes — graph compilation/execution lives
+        # in ../qai-forge/extensions/pipelines/.
+        src/controllers/PipelinesController.cpp
+        src/pipelines/QaiServePipelineManager.cpp
+    )
+endif()
 
 add_executable(qaiserve ${SERVER_SOURCES})
 add_dependencies(qaiserve qai_forge_proto_gen)
@@ -188,9 +205,31 @@ target_link_libraries(qaiserve PRIVATE
     protobuf::libprotobuf
     ${GENIEX_LIB}
     OpenSSL::Crypto
-    # dlopen/dlsym/dlclose for PostprocRegistry's runtime plugin loading.
+    # dlopen/dlsym/dlclose for QAIServe's own unrelated dlopen uses (if any) —
+    # PostprocessRegistry's dlopen usage (when enabled) is self-contained
+    # inside qai_forge_postprocess_extensions.
     ${CMAKE_DL_LIBS}
 )
+
+if(QAISERVE_ENABLE_POSTPROCESS)
+    message(STATUS "QAIServe: postprocess extensions ENABLED "
+                    "(/v2/models/{model}/infer_postprocess, /v2/postprocesses)")
+    target_compile_definitions(qaiserve PRIVATE QAISERVE_ENABLE_POSTPROCESS=1)
+    target_link_libraries(qaiserve PRIVATE qai_forge::postprocess_extensions)
+else()
+    message(STATUS "QAIServe: postprocess extensions DISABLED "
+                    "(infer_postprocess/postprocesses routes not compiled)")
+endif()
+
+if(QAISERVE_ENABLE_PIPELINES)
+    message(STATUS "QAIServe: pipeline extensions ENABLED "
+                    "(/v2/pipelines/{name}, /v2/pipelines/{name}/run, /v2/pipelines/run)")
+    target_compile_definitions(qaiserve PRIVATE QAISERVE_ENABLE_PIPELINES=1)
+    target_link_libraries(qaiserve PRIVATE qai_forge::pipeline_extensions)
+else()
+    message(STATUS "QAIServe: pipeline extensions DISABLED "
+                    "(pipelines routes not compiled)")
+endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Install

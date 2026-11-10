@@ -30,6 +30,13 @@ ARG BUILD_QNN=ON
 ARG BUILD_SNPE=ON
 ARG BUILD_LITERT=ON
 ARG BAZEL_JOBS=4
+# QAISERVE_ENABLE_POSTPROCESS=ON (default) links qai_forge::postprocess_extensions
+# and compiles /v2/models/{model}/infer_postprocess + /v2/postprocesses.
+ARG QAISERVE_ENABLE_POSTPROCESS=ON
+# QAISERVE_ENABLE_PIPELINES=OFF (default). When ON, builds qai-forge's
+# extensions/pipelines package and QAIServe's /v2/pipelines/* routes;
+# forces QAISERVE_ENABLE_POSTPROCESS=ON transitively.
+ARG QAISERVE_ENABLE_PIPELINES=OFF
 
 # Stage -1: qairt_fetcher — downloads/extracts the QAIRT SDK zip once;
 # litert_builder and builder both COPY --from= this instead of each
@@ -406,6 +413,8 @@ ARG BUILD_GENIE
 ARG BUILD_QNN
 ARG BUILD_SNPE
 ARG BUILD_LITERT
+ARG QAISERVE_ENABLE_POSTPROCESS
+ARG QAISERVE_ENABLE_PIPELINES
 
 # Pins to the aarch64 cross compiler (crossbuild-essential-arm64); falls
 # back to the system compiler on a native arm64 build host, where
@@ -436,6 +445,8 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
         -DQAI_FORGE_BUILD_LLAMACPP=${BUILD_LLAMACPP} \
         -DLLAMACPP_INCLUDE_PATH=${LLAMACPP_INSTALL_DIR}/include \
         -DLLAMACPP_LIB_PATH=${LLAMACPP_INSTALL_DIR}/lib \
+        -DQAI_FORGE_BUILD_POSTPROCESS_EXTENSIONS=${QAISERVE_ENABLE_POSTPROCESS} \
+        -DQAI_FORGE_BUILD_PIPELINE_EXTENSIONS=${QAISERVE_ENABLE_PIPELINES} \
         -DCMAKE_INSTALL_PREFIX=${DEPLOY_DIR}/usr \
         -DCMAKE_PREFIX_PATH=${DEPLOY_DIR}/usr && \
     cmake --build /build/qai-forge/build -j$(nproc) && \
@@ -482,6 +493,9 @@ RUN apt-get update && \
 # ── Build QAIServe server (Layer 1: Drogon HTTP server) ──────────────────────
 COPY QAIServe /build/QAIServe
 
+ARG QAISERVE_ENABLE_POSTPROCESS
+ARG QAISERVE_ENABLE_PIPELINES
+
 # Same cross-compiler pinning as qai-forge above. CMAKE_SYSTEM_NAME/
 # _PROCESSOR also set here (unlike above) because Drogon's
 # FindFilesystem.cmake try_run()s a compiled test program, which needs
@@ -496,6 +510,8 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
     cmake -S /build/QAIServe -B /build/QAIServe/build \
         ${CROSS_CMAKE_ARGS} \
         -DCMAKE_BUILD_TYPE=Release \
+        -DQAISERVE_ENABLE_POSTPROCESS=${QAISERVE_ENABLE_POSTPROCESS} \
+        -DQAISERVE_ENABLE_PIPELINES=${QAISERVE_ENABLE_PIPELINES} \
         -DCMAKE_INSTALL_PREFIX=${DEPLOY_DIR}/usr \
         -DCMAKE_PREFIX_PATH=${DEPLOY_DIR}/usr && \
     cmake --build /build/QAIServe/build -j$(nproc) && \
@@ -508,7 +524,7 @@ RUN find ${DEPLOY_DIR}/usr/bin -type f \
         -exec aarch64-linux-gnu-strip --strip-unneeded {} \; 2>/dev/null || true && \
     find ${DEPLOY_DIR}/usr/lib -maxdepth 1 -type f -name "*.so*" \
         -exec aarch64-linux-gnu-strip --strip-unneeded {} \; 2>/dev/null || true && \
-    find ${DEPLOY_DIR}/usr/lib/postproc_plugins -maxdepth 1 -type f -name "*.so" \
+    find ${DEPLOY_DIR}/usr/lib/qai-forge/extensions/postprocess/plugins -maxdepth 1 -type f -name "*.so" \
         -exec strip --strip-unneeded {} \; 2>/dev/null || true && \
     find ${DEPLOY_DIR}/usr/lib/qai-forge/plugins -maxdepth 1 -type f -name "*.so" \
         -exec strip --strip-unneeded {} \; 2>/dev/null || true
@@ -623,8 +639,9 @@ COPY --from=stager /export /
 # Set environment defaults
 ENV QAISERVE_PORT=9002
 ENV GENAI_MODELS_DIR=/mnt/work/models
-ENV POSTPROC_BUILTIN_PLUGINS_DIR=/usr/lib/postproc_plugins
+ENV POSTPROC_BUILTIN_PLUGINS_DIR=/usr/lib/qai-forge/extensions/postprocess/plugins
 ENV POSTPROC_PLUGINS_DIR=/mnt/work/plugins
+ENV IMSDK_POSTPROCESS_MODULES_DIR=/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules
 ENV GENAI_WORKER_BINARY=/usr/bin/genai-inference-worker
 ENV GENAI_VLM_WORKER_BINARY=/usr/bin/genai-vlm-inference-worker
 ENV QNN_WORKER_BINARY=/usr/bin/qnn-inference-worker

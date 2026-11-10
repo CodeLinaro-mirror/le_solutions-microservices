@@ -7,7 +7,12 @@
 
 #include "controllers/ModelsController.h"
 #include "qai_forge/managers/ModelConfigManager.h"
-#include "postproc/PostprocRegistry.h"
+#ifdef QAISERVE_ENABLE_POSTPROCESS
+#include "qai_forge/extensions/postprocess/PostprocessRegistry.h"
+#endif
+#ifdef QAISERVE_ENABLE_PIPELINES
+#include "pipelines/QaiServePipelineManager.h"
+#endif
 
 #include <drogon/HttpResponse.h>
 #include <nlohmann/json.hpp>
@@ -69,6 +74,7 @@ json buildGenerativeOutputs() {
     });
 }
 
+#ifdef QAISERVE_ENABLE_POSTPROCESS
 // Serialize a postprocess's ParameterSchema list, keyed by parameter name,
 // for GET /v2/postprocesses and the per-model extensions[] entry.
 json buildParamsJson(const std::vector<ParameterSchema>& params) {
@@ -102,6 +108,7 @@ json buildExpectsJson(const std::vector<std::vector<TensorExpectation>>& layouts
     }
     return layouts_json;
 }
+#endif // QAISERVE_ENABLE_POSTPROCESS
 
 } // namespace
 
@@ -124,6 +131,19 @@ void ModelsController::listModelsV1(const HttpRequestPtr& /*req*/,
             {"supports_audio", m.supports_audio},
         });
     }
+
+#ifdef QAISERVE_ENABLE_PIPELINES
+    // Registered pipelines are listed alongside generative models, mirroring
+    // how OpenAI's real /v1/models lists "dall-e-3" alongside "gpt-4".
+    for (const auto& name : QaiServePipelineManager::getInstance().list()) {
+        data.push_back({
+            {"id",       name},
+            {"object",   "model"},
+            {"created",  static_cast<int64_t>(std::time(nullptr))},
+            {"owned_by", ""},
+        });
+    }
+#endif
 
     callback(jsonResp({
         {"object", "list"},
@@ -199,27 +219,31 @@ void ModelsController::getModelV2(const HttpRequestPtr& /*req*/,
         resp["memory_mb"] = m->memory_requirement_mb;
 
         // Postprocessing plugins compatible with this model's output tensors
+        // (only available when QAISERVE_ENABLE_POSTPROCESS is ON).
         json extensions = json::array();
-        for (const auto* p : PostprocRegistry::getInstance().getCompatible(m->output_specs)) {
+#ifdef QAISERVE_ENABLE_POSTPROCESS
+        for (const auto* p : PostprocessRegistry::getInstance().getCompatible(m->output_specs)) {
             extensions.push_back({
                 {"name",        p->name},
                 {"description", p->description},
                 {"parameters",  buildParamsJson(p->parameters)},
             });
         }
+#endif
         resp["extensions"] = extensions;
     }
 
     callback(jsonResp(resp));
 }
 
+#ifdef QAISERVE_ENABLE_POSTPROCESS
 // ─────────────────────────────────────────────────────────────────────────────
 // GET /v2/postprocesses — postprocessing plugins catalog
 // ─────────────────────────────────────────────────────────────────────────────
 void ModelsController::listPostprocesses(const HttpRequestPtr& /*req*/,
                                            std::function<void(const HttpResponsePtr&)>&& callback) {
     json arr = json::array();
-    for (const auto* p : PostprocRegistry::getInstance().list()) {
+    for (const auto* p : PostprocessRegistry::getInstance().list()) {
         arr.push_back({
             {"name",        p->name},
             {"description", p->description},
@@ -229,3 +253,4 @@ void ModelsController::listPostprocesses(const HttpRequestPtr& /*req*/,
     }
     callback(jsonResp(arr));
 }
+#endif // QAISERVE_ENABLE_POSTPROCESS

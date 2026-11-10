@@ -82,9 +82,32 @@ engine, e.g. ExecuTorch), `skills/add-custom-orchestrator/SKILL.md` (custom
 prompt/reasoning/memory logic reusing an *existing* backend, e.g. llama.cpp),
 `skills/add-predictive-backend-plugin/SKILL.md` (new predictive runtime,
 e.g. ONNX Runtime), and `skills/add-model-adapter/SKILL.md` for step-by-step
-procedures. Postprocessing of Predictive AI model outputs (decoding raw
-tensors into JSON) is currently a QAIServe-owned capability — see
-`../QAIServe/skills/add-postprocess-plugin/SKILL.md`.
+procedures.
+
+## Extensions (optional, separate from libqai_forge.so)
+
+`extensions/postprocess/` and `extensions/pipelines/` are reusable optional
+packages, each its own CMake target (`qai_forge::postprocess_extensions`,
+`qai_forge::pipeline_extensions`), never folded into `QAI_FORGE_SOURCES` —
+`libqai_forge.so` has no postprocess or pipeline source compiled into it.
+
+- **Postprocessing** (decoding Predictive AI raw tensors into structured
+  JSON — detection boxes, segmentation masks, keypoints, classification
+  scores) and pipeline-stage tensor **transforms** live in
+  `extensions/postprocess/` (`postproc_abi::IPostprocess` /
+  `postproc_abi::ITransform`, dlopen-loaded by `PostprocessRegistry`).
+  Also bridges externally-installed IMSDK postprocess modules
+  (`libml-postprocess-*.so`) into the same registry — see
+  `skills/add-postprocess-plugin/SKILL.md`.
+- **Pipelines** (multi-stage inference graphs chaining model inference,
+  transforms, map/repeat loops) live in `extensions/pipelines/`
+  (`PipelineSpec` DTOs, graph compilation/execution, `PipelineRegistry`) —
+  gated behind `QAI_FORGE_BUILD_PIPELINE_EXTENSIONS` (default OFF). See
+  `skills/add-pipeline/SKILL.md`.
+
+Both extensions are consumed by QAIServe as optional HTTP-route-adding
+CMake options (`QAISERVE_ENABLE_POSTPROCESS`, `QAISERVE_ENABLE_PIPELINES`)
+— see `../QAIServe/CLAUDE.md`.
 
 ## Key runtime env vars
 

@@ -17,21 +17,28 @@ controllers/MCP/tool code, duplicated per-binary since each has its own
 | Admin model management (`src/admin/`) | Fetch models from AI Hub / HuggingFace / GenieX SDK — gated behind `X-Admin-Token` (`QAISERVE_ADMIN_TOKEN`) |
 | OIP v2 (`src/oip/`) | KFServing-v2-style binary tensor protocol — multipart/binary parsing for `/v2/models/{model}/infer` |
 | Shared memory (`src/shm/`) | Client-facing `/v2/systemsharedmemory/*` — gated behind `QAISERVE_ALLOW_CLIENT_SHM=1` (same-host trust boundary: a client with a valid region name can make the server `shm_open()` any key it names) |
-| Postprocess plugins (`src/postproc/`, `postprocess-plugins/`) | Predictive AI output decoding (detection boxes, segmentation masks, keypoints, classification scores) into structured JSON, loaded via `PostprocRegistry` |
+| Postprocess (optional) | Predictive AI output decoding (detection boxes, segmentation masks, keypoints, classification scores) into structured JSON — consumes `qai_forge::postprocess_extensions` (see `../qai-forge/extensions/postprocess/`), gated behind `QAISERVE_ENABLE_POSTPROCESS` (default ON) |
+| Pipelines (optional) | Multi-stage inference graphs (`/v2/pipelines/*`) — consumes `qai_forge::pipeline_extensions` (see `../qai-forge/extensions/pipelines/`), gated behind `QAISERVE_ENABLE_PIPELINES` (default OFF, forces postprocess ON) |
 
 ## Source layout
 
 ```
 src/main.cpp                      Startup sequence (see below)
-src/controllers/                  HTTP controllers: Responses, ChatCompletions, Models, Infer, Admin, SharedMemory
+src/controllers/                  HTTP controllers: Responses, ChatCompletions, Models, Infer, Admin, SharedMemory, Pipelines (optional)
 src/grpc/                         ChatServiceImpl, InferServiceImpl, GrpcErrorMapping
 src/admin/                        AiHubClient, GenieXClient, HfDirectClient, ModelFetchJob, ModelAssetLock, DiskSpaceGuard
 src/oip/                          OipDTOs, OipBinaryParser, MultipartParser
 src/shm/                          SharedMemoryManager
-src/postproc/                     PostprocRegistry, PostprocPlugin, PostprocAbiConvert — plugin loader
-postprocess-plugins/              Built-in postprocess .so sources (qfd, qpd, yolov8, ssd-mobilenet, hrnet, deeplab-argmax)
+src/pipelines/                    QaiServePipelineManager (optional) — QAIServe-local singleton wiring PipelineRegistry to QaiForge
 src/mcp/, src/tools/, src/ws/     Same MCP/native-tool/WebSocket layer as responses/ (see ../responses/CLAUDE.md)
 ```
+
+Predictive AI postprocess decoder sources (built-in `.so` modules,
+`postproc_abi::IPostprocess`/`ITransform`) no longer live in this
+repository — they moved to `../qai-forge/extensions/postprocess/`, a
+reusable extension package. QAIServe only calls through
+`qai_forge::extensions::postprocess::PostprocessRegistry`, never owns
+decoder implementations.
 
 ## Startup sequence (`src/main.cpp`)
 
@@ -40,11 +47,14 @@ src/mcp/, src/tools/, src/ws/     Same MCP/native-tool/WebSocket layer as respon
    - Clean up orphaned download locks/partial ZIPs from a previous crash
      (`admin::cleanupOnStartup`)
    - `ModelConfigManager::scanModelBundles()`
-   - **Load postprocess plugins** (`#include "postproc/PostprocRegistry.h"`):
+   - **Load postprocess plugins** (only if `QAISERVE_ENABLE_POSTPROCESS`):
      built-in dir (`POSTPROC_BUILTIN_PLUGINS_DIR`, default
-     `/usr/lib/postproc_plugins`) first, then client-supplied dir
-     (`POSTPROC_PLUGINS_DIR`, default `/mnt/work/plugins`) — a client
-     plugin whose name collides with a built-in is skipped
+     `/usr/lib/qai-forge/extensions/postprocess/plugins`) first, then
+     client-supplied dir (`POSTPROC_PLUGINS_DIR`, default
+     `/mnt/work/plugins`) — a client plugin whose name collides with a
+     built-in is skipped — then bridges any externally-installed IMSDK
+     postprocess modules (`IMSDK_POSTPROCESS_MODULES_DIR`, default
+     `/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules`; no-op if absent)
    - `qai_forge::QaiForge::getInstance().start()`
    - Native tools + `"native"` MCP server registered (same pattern as `responses`)
    - MCP config loaded (`QAISERVE_MCP_CONFIG`, falls back to `RESPONSES_MCP_CONFIG`)
@@ -62,18 +72,26 @@ Note the CMakeLists.txt's `PROTO_FILE` path resolves gRPC stubs directly
 from the sibling `../qai-forge/api/grpc/qai_forge.proto` — qai-forge and
 QAIServe must be checked out as siblings for this to configure.
 
+CMake options:
+
+```cmake
+QAISERVE_ENABLE_POSTPROCESS   # default ON  — infer_postprocess/postprocesses routes
+QAISERVE_ENABLE_PIPELINES     # default OFF — pipelines routes (forces POSTPROCESS=ON)
+```
+
 ## Extension points
 
 - **Native MCP tools**: identical pattern to `responses` — see
   `../responses/skills/add-native-mcp-tool/SKILL.md` or
   `skills/add-native-mcp-tool/SKILL.md` (duplicated across both services).
 - **Postprocess plugins** (decoding Predictive AI model outputs into
-  structured JSON — detection boxes, segmentation masks, keypoints,
-  classification scores): see `skills/add-postprocess-plugin/SKILL.md`.
-  Deliberately dependency-free ABI (`postproc_abi::IPostprocess`,
-  `include/postproc_abi/PostprocAbi.h`) — no other QAIServe/qai_forge types
-  cross this boundary, so a client can build a plugin against only that one
-  header + the same toolchain, no access to QAIServe source required.
+  structured JSON, or bridging an externally-installed IMSDK module) and
+  **pipelines** (multi-stage inference graphs) are both qai-forge-owned
+  extension points now — see `../qai-forge/skills/add-postprocess-plugin/
+  SKILL.md` and `../qai-forge/skills/add-pipeline/SKILL.md`. QAIServe is a
+  pure protocol adapter over `qai_forge::postprocess_extensions`/
+  `qai_forge::pipeline_extensions` — it owns no decoder/transform/graph
+  implementation.
 
 ## Key env vars (beyond `responses`'s)
 
@@ -85,4 +103,6 @@ QAIServe must be checked out as siblings for this to configure.
 | `QAISERVE_GRPC_MAX_MESSAGE_SIZE` | gRPC max send/receive message size (default 64 MiB — predictive tensor outputs can exceed gRPC's 4 MiB built-in default) |
 | `QAISERVE_ADMIN_TOKEN` | Enables `/admin/models/*` endpoints when set |
 | `QAISERVE_ALLOW_CLIENT_SHM` | Set to `1` to enable `/v2/systemsharedmemory/*` |
-| `POSTPROC_BUILTIN_PLUGINS_DIR` / `POSTPROC_PLUGINS_DIR` | Postprocess plugin search dirs — passed into `PostprocRegistry::loadDirectory()` at startup |
+| `POSTPROC_BUILTIN_PLUGINS_DIR` / `POSTPROC_PLUGINS_DIR` | Postprocess plugin search dirs (only if `QAISERVE_ENABLE_POSTPROCESS`) |
+| `IMSDK_POSTPROCESS_MODULES_DIR` | Directory of IMSDK `libml-postprocess-*.so` modules to bridge — no-op if absent (only if `QAISERVE_ENABLE_POSTPROCESS`) |
+| `PIPELINES_DIR` / `PIPELINE_FACTORY_PLUGINS_DIR` | Pipeline JSON/coded-factory search dirs (only if `QAISERVE_ENABLE_PIPELINES`) |

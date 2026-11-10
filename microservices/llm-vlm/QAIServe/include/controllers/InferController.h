@@ -49,9 +49,11 @@ public:
         ADD_METHOD_TO(InferController::infer,
                       "/v2/models/{1}/infer", Post, Options);
 
+#ifdef QAISERVE_ENABLE_POSTPROCESS
         // POST /v2/models/{model}/infer_postprocess — Predictive AI inference + postprocess
         ADD_METHOD_TO(InferController::inferPostprocess,
                       "/v2/models/{1}/infer_postprocess", Post, Options);
+#endif
 
         // POST /v2/models/{model}/generate — Generative AI blocking
         ADD_METHOD_TO(InferController::generate,
@@ -96,15 +98,17 @@ public:
      * (e.g. detections, boxes, keypoints), plus an "outputs" field with
      * the raw output tensors when include_raw=true.
      *
-     * Failure: HTTP 400 — not a predictive model, malformed request body, 
+     * Failure: HTTP 400 — not a predictive model, malformed request body,
      * or unknown postprocess name.
      * HTTP 404 — model not found.
      * HTTP 422 — model/postprocess tensor layout mismatch.
      * HTTP 500 — exception thrown during inference or postprocess decoding.
      */
+#ifdef QAISERVE_ENABLE_POSTPROCESS
     void inferPostprocess(const HttpRequestPtr& req,
                           std::function<void(const HttpResponsePtr&)>&& callback,
                           const std::string& model_name);
+#endif
 
     /**
      * POST /v2/models/{model}/generate

@@ -12,7 +12,7 @@ namespace {
 
 // IEEE 754 single- -> half-precision bit conversion (round toward zero on
 // the mantissa, clamped to inf on overflow) -- mirrors the fp16ToFloat
-// decode already used by postprocess-utils.cpp, just the other direction.
+// decode used elsewhere for tensor conversion, just the other direction.
 uint16_t floatToFp16(float value) {
     uint32_t bits;
     memcpy(&bits, &value, sizeof(bits));

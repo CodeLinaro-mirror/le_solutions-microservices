@@ -33,9 +33,11 @@ public:
         ADD_METHOD_TO(ModelsController::getModelV2,
                       "/v2/models/{1}", Get, Options);
 
+#ifdef QAISERVE_ENABLE_POSTPROCESS
         // GET /v2/postprocesses — postprocessing plugins catalog
         ADD_METHOD_TO(ModelsController::listPostprocesses,
                       "/v2/postprocesses", Get, Options);
+#endif
     METHOD_LIST_END
 
     /**
@@ -69,6 +71,7 @@ public:
                     std::function<void(const HttpResponsePtr&)>&& callback,
                     const std::string& model_id);
 
+#ifdef QAISERVE_ENABLE_POSTPROCESS
     /**
      * GET /v2/postprocesses
      *
@@ -78,4 +81,5 @@ public:
      */
     void listPostprocesses(const HttpRequestPtr& req,
                             std::function<void(const HttpResponsePtr&)>&& callback);
+#endif
 };

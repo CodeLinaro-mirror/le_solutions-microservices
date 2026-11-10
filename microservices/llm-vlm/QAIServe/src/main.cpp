@@ -9,7 +9,9 @@
 #include "shm/SharedMemoryManager.h"
 #include "mcp/McpClientRegistry.h"
 #include "mcp/NativeToolRegistry.h"
-#include "postproc/PostprocRegistry.h"
+#ifdef QAISERVE_ENABLE_POSTPROCESS
+#include "qai_forge/extensions/postprocess/PostprocessRegistry.h"
+#endif
 #include "tools/DateTimeTool.h"
 #include "tools/CalculatorTool.h"
 #include "grpc/ChatServiceImpl.h"
@@ -22,9 +24,16 @@
 #include <string>
 #include <thread>
 
-// Default postprocess plugins dir, overridable via env vars
-static const char* kDefaultBuiltinPluginsDir = "/usr/lib/postproc_plugins";
+#ifdef QAISERVE_ENABLE_POSTPROCESS
+// Default postprocess plugins dirs, overridable via env vars. Built-ins now
+// live under qai-forge's extensions/postprocess install tree.
+static const char* kDefaultBuiltinPluginsDir = "/usr/lib/qai-forge/extensions/postprocess/plugins";
 static const char* kDefaultClientPluginsDir = "/mnt/work/plugins";
+// IMSDK-bridged modules (libml-postprocess-*.so) — no-op if the directory
+// is absent, so this is safe to leave at its default on platforms without
+// IMSDK installed/mounted.
+static const char* kDefaultImsdkModulesDir = "/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules";
+#endif
 
 int main() {
     // Step 1: Drop privileges before any threads or sockets are opened.
@@ -128,11 +137,13 @@ int main() {
             ModelConfigManager::getInstance().scanModelBundles();
             std::cout << "[main] Model bundles scanned." << std::endl;
 
+#ifdef QAISERVE_ENABLE_POSTPROCESS
             // ── Step 3a-2: Load postprocess plugins ─────────────────────────
             // Built-in plugins first (baked into the image), then any client-supplied
             // plugins mounted at POSTPROC_PLUGINS_DIR — a client plugin whose
-            // name collides with a built-in is skipped.
-            auto& postproc_registry = PostprocRegistry::getInstance();
+            // name collides with a built-in is skipped. Finally, bridge any
+            // IMSDK-installed/mounted postprocess modules (no-op if absent).
+            auto& postproc_registry = PostprocessRegistry::getInstance();
             const char* builtin_env = std::getenv("POSTPROC_BUILTIN_PLUGINS_DIR");
             const std::string builtin_dir =
                 (builtin_env && builtin_env[0] != '\0')
@@ -145,6 +156,24 @@ int main() {
                     ? client_env
                     : kDefaultClientPluginsDir;
             postproc_registry.loadDirectory(client_dir);
+            const char* imsdk_env = std::getenv("IMSDK_POSTPROCESS_MODULES_DIR");
+            const std::string imsdk_dir =
+                (imsdk_env && imsdk_env[0] != '\0')
+                    ? imsdk_env
+                    : kDefaultImsdkModulesDir;
+            postproc_registry.loadImsdkDirectory(imsdk_dir);
+#else
+            std::cout << "[main] Postprocess extensions: DISABLED "
+                      << "(built without QAISERVE_ENABLE_POSTPROCESS)." << std::endl;
+#endif
+
+#ifdef QAISERVE_ENABLE_PIPELINES
+            std::cout << "[main] Pipeline extensions: ENABLED "
+                      << "(/v2/pipelines/*)." << std::endl;
+#else
+            std::cout << "[main] Pipeline extensions: DISABLED "
+                      << "(built without QAISERVE_ENABLE_PIPELINES)." << std::endl;
+#endif
 
             qai_forge::QaiForge::getInstance().start();
             std::cout << "[main] Inference engine started." << std::endl;

@@ -42,6 +42,10 @@ services:
         - BUILD_QNN=${BUILD_QNN:-ON}
         - BUILD_SNPE=${BUILD_SNPE:-ON}
         - BUILD_LITERT=${BUILD_LITERT:-ON}
+        # Reusable qai-forge extensions (postprocessing, pipelines/ensembles).
+        # See ../qai-forge/extensions/{postprocess,pipelines}/.
+        - QAISERVE_ENABLE_POSTPROCESS=${QAISERVE_ENABLE_POSTPROCESS:-ON}
+        - QAISERVE_ENABLE_PIPELINES=${QAISERVE_ENABLE_PIPELINES:-ON}
         # Bazel concurrency for the LiteRT / LiteRT-LM stages. Low by default
         # because the Bazel server JVM deadlocks under QEMU-user emulation when
         # building for arm64 on an x86 host; set BAZEL_JOBS=$(nproc) on a native
@@ -88,6 +92,11 @@ services:
       - GRPC_SERVER_PORT=${GRPC_SERVER_PORT:-50051}
       - GENAI_MODELS_DIR=/mnt/work/models
       - POSTPROC_PLUGINS_DIR=/mnt/work/plugins
+      # IMSDK-bridged postprocess modules — no-op if this directory is
+      # missing/empty, so leaving it at the default is safe on platforms
+      # without IMSDK installed. Mount IMSDK's own module directory at
+      # this same path (see the volumes: section below) to activate it.
+      - IMSDK_POSTPROCESS_MODULES_DIR=${IMSDK_POSTPROCESS_MODULES_DIR:-/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules}
       - ADSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
       - CDSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
       - QAISERVE_MAX_BODY_SIZE=${QAISERVE_MAX_BODY_SIZE:-16777216}
@@ -160,6 +169,11 @@ services:
       - ${GENAI_MODEL_DIR:-/etc/models/}:/mnt/work/models/
       # Client-supplied postprocess plugins (.so) directory — mounted read-only;
       - ${POSTPROC_PLUGINS_DIR:-/etc/postproc_plugins/}:/mnt/work/plugins/:ro
+      # Optional: IMSDK-installed postprocess modules, bridged automatically
+      # at startup if present (see IMSDK_POSTPROCESS_MODULES_DIR above).
+      # Uncomment and point at the host's IMSDK module install directory to
+      # enable this on a platform where IMSDK is installed.
+      # - /opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules:/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules:ro
       # Shared with same-host clients so POSIX named shared memory
       # (shm_open by key) resolves to the same tmpfs instance on both sides —
       # required for the /v2/systemsharedmemory zero-copy tensor extension.

@@ -13,15 +13,17 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 #include "controllers/InferController.h"
+#include "errors/HttpErrorFormatter.h"
 #include "oip/OipDTOs.h"
 #include "oip/OipBinaryParser.h"
 #include "oip/MultipartParser.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/QaiForge.h"
 #include "qai_forge/InternalDTOs.h"
-#include "errors/HttpErrorFormatter.h"
-#include "postproc/PostprocRegistry.h"
-#include "postproc/PostprocConfig.h"
+#ifdef QAISERVE_ENABLE_POSTPROCESS
+#include "qai_forge/extensions/postprocess/PostprocessRegistry.h"
+#include "qai_forge/extensions/postprocess/PostprocessConfig.h"
+#endif
 #include "shm/SharedMemoryManager.h"
 #include <drogon/HttpResponse.h>
 #include <trantor/net/EventLoop.h>
@@ -463,6 +465,7 @@ void InferController::infer(
 // ─────────────────────────────────────────────────────────────────────────────────
 // POST /v2/models/{model}/infer_postprocess — Predictive AI inference + postprocess
 // ─────────────────────────────────────────────────────────────────────────────────
+#ifdef QAISERVE_ENABLE_POSTPROCESS
 void InferController::inferPostprocess(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback,
@@ -498,21 +501,21 @@ void InferController::inferPostprocess(
     // Look up postprocess by name (done before the inference thread so
     // an unknown postprocess fails fast without paying for inference first)
     const std::string postprocess_name = req->getParameter("postprocess");
-    const auto* info = PostprocRegistry::getInstance().find(postprocess_name);
+    const auto* info = PostprocessRegistry::getInstance().find(postprocess_name);
     if (!info) {
         callback(makeError(400, "unknown postprocess: " + postprocess_name));
         return;
     }
 
     // Tensor Layout match check between model output and postprocess input
-    int layout_idx = PostprocRegistry::matchLayout(info->layouts, model_cfg->output_specs);
+    int layout_idx = PostprocessRegistry::matchLayout(info->layouts, model_cfg->output_specs);
     if (layout_idx < 0) {
         callback(makeError(422, "model/postprocess layout mismatch"));
         return;
     }
 
-    // Build PostprocConfig from query params + model tensor specs
-    PostprocConfig pp_cfg;
+    // Build PostprocessConfig from query params + model tensor specs
+    PostprocessConfig pp_cfg;
     pp_cfg.image_width  = parseIntParam(req, "image_width", 0);
     pp_cfg.image_height = parseIntParam(req, "image_height", 0);
     pp_cfg.include_raw  = req->getParameter("include_raw") == "true";
@@ -531,7 +534,7 @@ void InferController::inferPostprocess(
     // whole handler body runs on a detached std::thread, not the Drogon IO
     // loop, since inference can block for seconds. process() below
     // therefore executes concurrently across threads for concurrent
-    // requests — instance is required to be stateless (see postproc/PostprocPlugin.h).
+    // requests — instance is required to be stateless.
     auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
     std::thread([infer_req = std::move(infer_req), pp_cfg, info, loop, callback]() mutable {
         HttpResponsePtr response;
@@ -568,6 +571,7 @@ void InferController::inferPostprocess(
         loop->queueInLoop([callback, response]() { callback(response); });
     }).detach();
 }
+#endif // QAISERVE_ENABLE_POSTPROCESS
 
 // ─────────────────────────────────────────────────────────────────────────────
 // POST /v2/models/{model}/generate — Generative AI blocking
