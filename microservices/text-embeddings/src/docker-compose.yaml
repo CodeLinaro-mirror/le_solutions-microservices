@@ -8,12 +8,22 @@ services:
       context: .
       dockerfile: Dockerfile
       target: service
+      args:
+        T2E_BUILD_LLAMACPP: ${T2E_BUILD_LLAMACPP:-1}
     ports:
       - "${GENAI_T2E_PORT:-9090}:${GENAI_T2E_PORT:-9090}"
     working_dir: /mnt/work/models
     environment:
       - GENAI_T2E_PORT=${GENAI_T2E_PORT:-9090}
       - TOKENIZER_DIR=/mnt/work/models/nomic_tokenizer
+      - T2E_LLAMACPP_LIB=${T2E_LLAMACPP_LIB:-libllama.so}
+      - T2E_LLAMACPP_CONTEXT_SIZE=${T2E_LLAMACPP_CONTEXT_SIZE:-2048}
+      - T2E_LLAMACPP_THREADS=${T2E_LLAMACPP_THREADS:-0}
+      - T2E_LLAMACPP_BATCH_SIZE=${T2E_LLAMACPP_BATCH_SIZE:-512}
+      - T2E_LLAMACPP_UBATCH_SIZE=${T2E_LLAMACPP_UBATCH_SIZE:-512}
+      - T2E_LLAMACPP_POOLING=${T2E_LLAMACPP_POOLING:-model}
+      - T2E_LLAMACPP_NORMALIZE=${T2E_LLAMACPP_NORMALIZE:-true}
+      - T2E_LLAMACPP_GPU_LAYERS=${T2E_LLAMACPP_GPU_LAYERS:-0}
     devices:
       - /dev/dma_heap/system
       - /dev/dma_heap/qcom,system

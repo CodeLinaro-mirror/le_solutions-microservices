@@ -12,6 +12,7 @@ import asyncio
 import base64
 import multiprocessing
 import json
+import inspect
 
 try:
     import numpy as np
@@ -34,6 +35,7 @@ from openapi_server.impl.litert_backend.backend import (
 )
 from openapi_server.impl.text_embed_qnn import SimpleQnnEmbeddingApp
 from openapi_server.impl.snpe_backend.backend import SimpleSnpeEmbeddingApp
+from openapi_server.impl.llamacpp_backend.backend import LlamaCppEmbeddingBackend
 
 LoggerConfig.initialize()
 logger = LoggerConfig.get_logger(__name__)
@@ -44,6 +46,7 @@ logger = LoggerConfig.get_logger(__name__)
 # .tflite  →  NomicEmbedBackend      (LiteRT / TFLite compiled model)
 # .bin     →  SimpleQnnEmbeddingApp  (QNN pre-compiled context binary)
 # .dlc     →  SimpleSnpeEmbeddingApp (SNPE Deep Learning Container model)
+# .gguf    →  LlamaCppEmbeddingBackend (llama.cpp embedding model)
 #
 # All classes implement EmbeddingBackend, so all downstream code in
 # _get_embeddings_from_component is backend-agnostic.
@@ -53,6 +56,7 @@ _EXTENSION_TO_BACKEND: Dict[str, type] = {
     ".tflite": NomicEmbedBackend,
     ".bin":    SimpleQnnEmbeddingApp,
     ".dlc":    SimpleSnpeEmbeddingApp,
+    ".gguf":   LlamaCppEmbeddingBackend,
 }
 
 
@@ -60,10 +64,17 @@ class SubprocessBackendWrapper(EmbeddingBackend):
     """
     Generic wrapper to run any backend inside a separate 'spawn' subprocess.
     """
-    def __init__(self, backend_cls: type, model_path: str, model_id: str):
+    def __init__(
+        self,
+        backend_cls: type,
+        model_path: str,
+        model_id: str,
+        runtime_options: Optional[Dict[str, object]] = None,
+    ):
         self.backend_cls = backend_cls
         self.model_path = model_path
         self.model_id = model_id
+        self.runtime_options = dict(runtime_options or {})
         self.ctx = multiprocessing.get_context("spawn")
         self.req_queue = self.ctx.Queue()
         self.res_queue = self.ctx.Queue()
@@ -90,7 +101,11 @@ class SubprocessBackendWrapper(EmbeddingBackend):
         try:
             # We initialize logging in the child process
             LoggerConfig.initialize()
-            backend = self.backend_cls.from_model_path(self.model_path)
+            factory = self.backend_cls.from_model_path
+            if "options" in inspect.signature(factory).parameters:
+                backend = factory(self.model_path, options=self.runtime_options)
+            else:
+                backend = factory(self.model_path)
             res_queue.put({"status": "ok"})
         except Exception as e:
             res_queue.put({"status": "error", "error": str(e)})
@@ -155,7 +170,11 @@ class SubprocessBackendWrapper(EmbeddingBackend):
         return getattr(self.backend_cls, "backend_lib", getattr(self.backend_cls, "snpe_lib", "N/A"))
 
 
-def _backend_factory(model_path: str, model_id: str = "") -> EmbeddingBackend:
+def _backend_factory(
+    model_path: str,
+    model_id: str = "",
+    runtime_options: Optional[Dict[str, object]] = None,
+) -> EmbeddingBackend:
     """
     Instantiate the correct :class:`EmbeddingBackend` for *model_path*.
 
@@ -232,6 +251,8 @@ def _backend_factory(model_path: str, model_id: str = "") -> EmbeddingBackend:
             backend_cls = SimpleSnpeEmbeddingApp
         elif runtime in ("litert", "tflite"):
             backend_cls = NomicEmbedBackend
+        elif runtime in ("llama_cpp", "llama.cpp", "llamacpp"):
+            backend_cls = LlamaCppEmbeddingBackend
 
     # 3. Fallback to model_id explicit requests if not guided by metadata.json runtime
     if backend_cls is None:
@@ -241,6 +262,8 @@ def _backend_factory(model_path: str, model_id: str = "") -> EmbeddingBackend:
             backend_cls = SimpleQnnEmbeddingApp
         elif "tflite" in model_id.lower() or "litert" in model_id.lower():
             backend_cls = NomicEmbedBackend
+        elif "llama_cpp" in model_id.lower() or "llamacpp" in model_id.lower():
+            backend_cls = LlamaCppEmbeddingBackend
 
     # 4. Fallback to extension-based defaults if both metadata/model_id are not available
     if backend_cls is None:
@@ -252,15 +275,18 @@ def _backend_factory(model_path: str, model_id: str = "") -> EmbeddingBackend:
             f"Unrecognised model file extension '{ext}' for path '{model_path}'. "
             f"Supported extensions: {supported}. "
             "Use a .tflite file for the LiteRT/TFLite backend, a .bin file "
-            "for the QNN pre-compiled context binary backend, or a .dlc file "
-            "for the SNPE Deep Learning Container backend."
+            "for the QNN pre-compiled context binary backend, a .dlc file "
+            "for the SNPE Deep Learning Container backend, or a .gguf file "
+            "for the llama.cpp embedding backend."
         )
 
     logger.info(
         f"Selecting backend {backend_cls.__name__!r} "
         f"for model {model_path!r} (model_id: {model_id!r}, runtime: {runtime!r})"
     )
-    return SubprocessBackendWrapper(backend_cls, model_path, model_id)
+    return SubprocessBackendWrapper(
+        backend_cls, model_path, model_id, runtime_options=runtime_options
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -293,8 +319,14 @@ class BackendManager:
         return cls._instance
 
     @classmethod
-    def get_backend(cls, model_path: str, model_id: str) -> EmbeddingBackend:
-        cache_key = f"{model_path}:{model_id}"
+    def get_backend(
+        cls,
+        model_path: str,
+        model_id: str,
+        runtime_options: Optional[Dict[str, object]] = None,
+    ) -> EmbeddingBackend:
+        options = dict(runtime_options or {})
+        cache_key = f"{model_path}:{model_id}:{json.dumps(options, sort_keys=True)}"
         with cls._lock:
             # Check for config reload signals
             current_reload = model_config_manager.get_reload_count()
@@ -310,7 +342,9 @@ class BackendManager:
                     cls._clear_locked()
 
                 logger.info(f"Initialising backend: {cache_key!r}")
-                cls._active_backend = _backend_factory(model_path, model_id)
+                cls._active_backend = _backend_factory(
+                    model_path, model_id, runtime_options=options
+                )
                 cls._active_key = cache_key
                 logger.info(f"Backend {cls._active_backend.__class__.__name__!r} is ready.")
 
@@ -419,6 +453,7 @@ class EmbeddingsApiImpl(BaseEmbeddingsApi):
                 model_id=requested_model,
                 dimensions=create_embeddings_request.dimensions,
                 encoding_format=create_embeddings_request.encoding_format,
+                runtime_options=model_info.get("runtime_options"),
             )
 
             # ── Build response ────────────────────────────────────────────
@@ -470,6 +505,7 @@ class EmbeddingsApiImpl(BaseEmbeddingsApi):
         model_id: str = "",
         dimensions: Optional[int] = None,
         encoding_format: Optional[str] = "float",
+        runtime_options: Optional[Dict[str, object]] = None,
     ) -> Tuple[List[Union[List[float], str]], List[int]]:
         """
         Run inference using the backend selected by *model*'s file extension.
@@ -485,7 +521,8 @@ class EmbeddingsApiImpl(BaseEmbeddingsApi):
         model:
             Absolute path to the model file.  Extension determines backend:
             ``.tflite`` → NomicEmbedBackend, ``.bin`` → SimpleQnnEmbeddingApp,
-            ``.dlc`` → SimpleSnpeEmbeddingApp.
+            ``.dlc`` → SimpleSnpeEmbeddingApp, ``.gguf`` →
+            LlamaCppEmbeddingBackend.
         model_id:
             The requested model ID/key to guide backend selection.
         dimensions:
@@ -504,7 +541,9 @@ class EmbeddingsApiImpl(BaseEmbeddingsApi):
 
         def _work() -> Tuple[List[Union[List[float], str]], List[int]]:
             # Retrieve the backend from the BackendManager (handles switches and reload checks automatically)
-            backend = BackendManager.get_backend(model, model_id)
+            backend = BackendManager.get_backend(
+                model, model_id, runtime_options=runtime_options
+            )
 
             with BackendManager.get_inference_lock():
                 # Log the active backend and its associated runtime library/context details
@@ -526,7 +565,15 @@ class EmbeddingsApiImpl(BaseEmbeddingsApi):
                     raise
 
             # ── Optional dimension truncation ─────────────────────────────
-            if dimensions and dimensions > 0:
+            if dimensions is not None:
+                if dimensions <= 0:
+                    raise ValueError("dimensions must be a positive integer")
+                native_dimension = len(vectors[0]) if vectors else 0
+                if dimensions > native_dimension:
+                    raise ValueError(
+                        f"Requested dimensions ({dimensions}) exceed the model's "
+                        f"embedding dimension ({native_dimension})"
+                    )
                 vectors = [v[:dimensions] for v in vectors]
 
             # ── Encode output ─────────────────────────────────────────────

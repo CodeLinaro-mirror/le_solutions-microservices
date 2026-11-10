@@ -38,12 +38,17 @@ class ModelConfigManager:
                 if os.path.isfile(root_metadata):
                     mtimes[root_metadata] = os.path.getmtime(root_metadata)
 
-                # Check subdirectories
+                # Check model bundles and bare GGUF files.
                 for entry in os.scandir(models_dir):
-                    if entry.is_dir():
+                    if entry.is_file() and entry.name.lower().endswith(".gguf"):
+                        mtimes[entry.path] = os.path.getmtime(entry.path)
+                    elif entry.is_dir():
                         sub_metadata = os.path.join(entry.path, "metadata.json")
                         if os.path.isfile(sub_metadata):
                             mtimes[sub_metadata] = os.path.getmtime(sub_metadata)
+                        for child in os.scandir(entry.path):
+                            if child.is_file() and child.name.lower().endswith(".gguf"):
+                                mtimes[child.path] = os.path.getmtime(child.path)
             except Exception as e:
                 logger.warning(f"ModelConfigManager._get_metadata_mtimes: failed checking modification times: {e}")
         return mtimes
@@ -172,6 +177,56 @@ class ModelConfigManager:
                             "max_tokens": 128
                         }
                         logger.info(f"ModelConfigManager._discover_models: Registered LiteRT/TFLite model {tflite_id!r} -> {tflite_file!r}")
+
+                    elif runtime in ("llama_cpp", "llama.cpp", "llamacpp"):
+                        llama_id = raw_id if raw_id.endswith("_llamacpp") else f"{raw_id}_llamacpp"
+                        llama_file = os.path.join(prefix, first_model_file) if prefix else first_model_file
+                        discovered_models[llama_id] = {
+                            "model_file": llama_file,
+                            "display_name": f"{display_name}-llama.cpp",
+                            "max_tokens": int(meta.get("context_size", 2048)),
+                            "runtime": "llama_cpp",
+                            "runtime_options": dict(meta.get("runtime_options", {})),
+                        }
+                        logger.info(
+                            f"ModelConfigManager._discover_models: Registered llama.cpp "
+                            f"model {llama_id!r} -> {llama_file!r}"
+                        )
+                # Bare GGUF files require no sidecar. A metadata.json bundle with
+                # the same file takes precedence.
+                registered_files = {
+                    os.path.normpath(info["model_file"])
+                    for info in discovered_models.values()
+                }
+                for root, dirs, files in os.walk(models_dir):
+                    depth = root[len(models_dir):].count(os.sep)
+                    if depth > 1:
+                        dirs.clear()
+                        continue
+                    for filename in sorted(files):
+                        if not filename.lower().endswith(".gguf"):
+                            continue
+                        full_path = os.path.join(root, filename)
+                        relative_path = os.path.relpath(full_path, models_dir)
+                        if os.path.normpath(relative_path) in registered_files:
+                            continue
+                        stem = os.path.splitext(filename)[0]
+                        model_id = f"{stem}_llamacpp"
+                        suffix = 2
+                        while model_id in discovered_models:
+                            model_id = f"{stem}_llamacpp_{suffix}"
+                            suffix += 1
+                        discovered_models[model_id] = {
+                            "model_file": relative_path,
+                            "display_name": f"{stem}-llama.cpp",
+                            "max_tokens": 2048,
+                            "runtime": "llama_cpp",
+                            "runtime_options": {},
+                        }
+                        logger.info(
+                            f"ModelConfigManager._discover_models: Registered bare GGUF "
+                            f"model {model_id!r} -> {relative_path!r}"
+                        )
             except Exception as e:
                 logger.error(f"ModelConfigManager._discover_models: Error during model discovery: {e}", exc_info=True)
 
@@ -186,6 +241,14 @@ class ModelConfigManager:
             default_model = f"{model_id_prefix}_qnn_dlc"
         elif (primary_runtime == "qnn" or primary_runtime == "qnn_context_binary") and f"{model_id_prefix}_qnn" in discovered_models:
             default_model = f"{model_id_prefix}_qnn"
+        elif primary_runtime in ("llama_cpp", "llama.cpp", "llamacpp"):
+            llama_default = (
+                model_id_prefix
+                if model_id_prefix.endswith("_llamacpp")
+                else f"{model_id_prefix}_llamacpp"
+            )
+            if llama_default in discovered_models:
+                default_model = llama_default
         elif "nomic_embed_text_qnn" in discovered_models:
             default_model = "nomic_embed_text_qnn"
 
