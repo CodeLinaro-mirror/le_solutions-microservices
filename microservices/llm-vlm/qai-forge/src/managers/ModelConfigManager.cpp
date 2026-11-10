@@ -936,14 +936,17 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
     } else {
         std::string text_gen = pipeline_nodes.value("textGenerator", "");
         if (!text_gen.empty()) {
-            const fs::path relative =
-                fs::path(text_gen).lexically_normal();
-            if (!isSafeRelativePath(relative)) {
-                throw std::runtime_error(
-                    "Unsafe text generator config path: " + text_gen);
+            fs::path text_gen_path(text_gen);
+            if (text_gen_path.is_absolute()) {
+                // rewritePaths() already resolved this to the processed copy.
+                config.config_file = text_gen_path.lexically_normal().string();
+            } else {
+                const fs::path relative = text_gen_path.lexically_normal();
+                if (isSafeRelativePath(relative)) {
+                    config.config_file =
+                        (fs::path(processed_config_dir) / relative).string();
+                }
             }
-            config.config_file =
-                (fs::path(processed_config_dir) / relative).string();
         }
         if (config.config_file.empty()) {
             std::string fallback = processed_config_dir + "/genie_config.json";

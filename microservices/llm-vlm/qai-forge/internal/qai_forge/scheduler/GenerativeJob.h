@@ -7,6 +7,7 @@
 #include "qai_forge/orchestration/IGenerativeOrchestrator.h"
 #include "qai_forge/scheduler/ConversationMemoryCoordinator.h"
 #include "qai_forge/scheduler/GenerativeJobContext.h"
+#include "qai_forge/utils/RequestTrace.h"
 
 #include <atomic>
 #include <chrono>
@@ -69,6 +70,10 @@ struct GenerativeJob {
     // long since given up.
     std::chrono::steady_clock::time_point enqueue_deadline =
         std::chrono::steady_clock::time_point::max();
+
+    // Per-request stage timestamps for the tracing subsystem (see
+    // utils::RequestTrace); populated across scheduler/runtime hops.
+    qai_forge::utils::RequestTrace trace;
 
     std::atomic<bool> cancelled{false};
     std::atomic<bool> cancellation_notified{false};

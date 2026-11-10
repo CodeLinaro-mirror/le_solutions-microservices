@@ -41,6 +41,14 @@ std::shared_ptr<IRequestRoutingPolicy> defaultRoutingPolicy() {
     return std::make_shared<LeastQueueDepthRoutingPolicy>();
 }
 
+void markDispatched(const PredictiveJobPtr& job) {
+    job->trace.mark("dispatched");
+}
+
+void markBacklogged(const PredictiveJobPtr& job) {
+    job->trace.mark("backlogged");
+}
+
 } // namespace
 
 PredictiveModelPool::PredictiveModelPool(
@@ -187,6 +195,7 @@ SubmitResult PredictiveModelPool::submit(
                 };
             }
             backlog.push_back(job);
+            markBacklogged(job);
             event_pending_ = true;
             LOG_INFO("[PredictiveModelPool] Backlogged job: job=" << job->job_id
                      << " model=" << job->model_id
@@ -232,6 +241,7 @@ SubmitResult PredictiveModelPool::submit(
         }
     }
 
+    markDispatched(job);
     return SubmitResult{
         SubmitStatus::QUEUED,
         job->job_id,
@@ -685,6 +695,7 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(
                                 continue;
                             }
                             backlog.push_back(job);
+                            markBacklogged(job);
                         }
                         LOG_INFO("[PredictiveModelPool] Flushed victim queue to backlog: model="
                                  << model_id
@@ -1049,6 +1060,7 @@ void PredictiveModelPool::promoteBacklogsLocked(
                     backlog.pop_front();
                     destination->runtime->enqueue(
                         job, config_.max_queue_depth_per_model);
+                    markDispatched(job);
                     remaining_room -= effective_samples;
                     ++promoted;
                     LOG_INFO("[PredictiveModelPool] Promoted backlogged job: job="
@@ -1069,6 +1081,7 @@ void PredictiveModelPool::promoteBacklogsLocked(
                 backlog.pop_front();
                 destination->runtime->enqueue(
                     job, config_.max_queue_depth_per_model);
+                markDispatched(job);
                 ++promoted;
                 LOG_INFO("[PredictiveModelPool] Promoted backlogged job (fairness floor): job="
                          << job->job_id
@@ -1153,6 +1166,7 @@ void PredictiveModelPool::handleRuntimeStateChanged(
                             backlog.push_front(job);
                             break;
                         }
+                        markDispatched(job);
                         ++drained;
                     }
                     if (drained > 0) {

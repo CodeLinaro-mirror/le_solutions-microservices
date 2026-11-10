@@ -101,6 +101,14 @@ std::shared_ptr<IRequestRoutingPolicy> defaultRoutingPolicy() {
     return std::make_shared<LeastQueueDepthRoutingPolicy>();
 }
 
+void markDispatched(const GenerativeJobPtr& job) {
+    job->trace.mark("dispatched");
+}
+
+void markBacklogged(const GenerativeJobPtr& job) {
+    job->trace.mark("backlogged");
+}
+
 } // namespace
 
 WarmModelPool::WarmModelPool(WarmModelPoolConfig config,
@@ -279,6 +287,7 @@ SubmitResult WarmModelPool::submit(ModelRuntime* runtime,
                 job->enqueue_deadline = now + config_.queue_admission_timeout;
             }
             backlog.push(job);
+            markBacklogged(job);
             event_pending_ = true;
             LOG_INFO("[WarmModelPool] Backlogged job: job=" << job->job_id
                      << " model=" << job->model_id
@@ -311,6 +320,7 @@ SubmitResult WarmModelPool::submit(ModelRuntime* runtime,
                 job->enqueue_deadline = now + config_.queue_admission_timeout;
             }
             record.runtime->enqueue(job);
+            markDispatched(job);
             event_pending_ = true;
             LOG_INFO("[WarmModelPool] Enqueued job: job=" << job->job_id
                      << " model=" << job->model_id
@@ -964,6 +974,7 @@ void WarmModelPool::handleRuntimeStateChanged(
                                 job->needs_reprepare.store(
                                     true, std::memory_order_release);
                                 record.runtime->enqueue(job);
+                                markDispatched(job);
                                 if (!job->session_id.empty()) {
                                     session_affinity_[sessionAffinityKey(
                                         job->model_id, job->session_id)] =
@@ -1148,6 +1159,7 @@ WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
                     }
                     job->needs_reprepare.store(true, std::memory_order_release);
                     backlog.push(job);
+                    markBacklogged(job);
                 }
                 LOG_INFO("[WarmModelPool] Flushed victim queue to backlog: model="
                          << model_id

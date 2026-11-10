@@ -9,6 +9,7 @@
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
 #include "qai_forge/scheduler/PostTurnWorker.h"
 #include "qai_forge/utils/Logger.h"
+#include "qai_forge/utils/RequestTrace.h"
 #include "qai_forge/utils/UseLock.h"
 
 #include <chrono>
@@ -115,6 +116,7 @@ void waitForDspMemoryReclaim(const std::string& model_id, bool stop_requested) {
         std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     }
 }
+
 } // namespace
 
 ModelRuntime::ModelRuntime(std::string model_id,
@@ -1055,7 +1057,12 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
         }
     };
 
+    job.trace.mark("run_started");
+
     if (job.isCancelled()) {
+        LOG_DEBUG("[ModelRuntime] Trace (cancelled before run): model="
+                  << model_id_ << " replica=" << runtime_id_.replica_id
+                  << " job=" << job.job_id << " " << job.trace.formatMarks());
         notify_cancelled();
         return false;
     }
@@ -1113,11 +1120,16 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
                      << job.job_id << " model=" << model_id_);
         }
 
+        job.trace.mark("backend_execute_start");
         StandardResponse response = orchestrator_->execute(job, *backend_);
+        job.trace.mark("backend_execute_end");
         job.callbacks.on_token = original_on_token;
 
         if (job.isCancelled()) {
             backend_->waitForSessionReady(job.session_id);
+            LOG_DEBUG("[ModelRuntime] Trace (cancelled after execute): model="
+                      << model_id_ << " replica=" << runtime_id_.replica_id
+                      << " job=" << job.job_id << " " << job.trace.formatMarks());
             notify_cancelled();
             return false;
         }
@@ -1142,6 +1154,12 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
                 token_count = static_cast<std::size_t>(response.completion_tokens);
             }
         }
+
+        job.trace.mark("completed");
+        LOG_DEBUG("[ModelRuntime] Trace: model=" << model_id_
+                  << " replica=" << runtime_id_.replica_id
+                  << " job=" << job.job_id
+                  << " " << job.trace.formatMarks());
 
         {
             RequestMetrics metrics;
@@ -1221,7 +1239,9 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
             return false;
         }
         LOG_WARN("[ModelRuntime] Execution threw: job=" << job.job_id
-                 << " model=" << model_id_);
+                 << " model=" << model_id_
+                 << " replica=" << runtime_id_.replica_id
+                 << " trace=" << job.trace.formatMarks());
         throw;
     }
 }

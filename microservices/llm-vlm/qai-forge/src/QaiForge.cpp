@@ -427,6 +427,7 @@ struct QaiForge::Impl {
             job->runtime_priority,
         };
         scheduler::PredictiveRuntimeHandle handle = scheduler_.reserve(metadata);
+        job->trace.mark("reserved");
         const scheduler::SubmitResult result = handle.submit(job);
         if (!result.accepted()) {
             throw submitErrorToException(result);
@@ -745,6 +746,7 @@ private:
         try {
             active_operations_.registerOperation(*job);
             scheduler::GenerativeRuntimeHandle handle = scheduler_.reserve(metadata);
+            job->trace.mark("reserved");
             const scheduler::SubmitResult result = handle.submit(job);
             if (!result.accepted()) {
                 throw submitErrorToException(result);

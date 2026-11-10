@@ -7,6 +7,7 @@
 #include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/Logger.h"
+#include "qai_forge/utils/RequestTrace.h"
 #include "qai_forge/utils/UseLock.h"
 
 #include <algorithm>
@@ -469,6 +470,10 @@ void PredictiveModelRuntime::executorLoop() {
             ensureModelLoaded();
             setState(ModelRuntimeState::Running);
             const auto started_at = std::chrono::steady_clock::now();
+            const auto started_wall = std::chrono::system_clock::now();
+            for (const auto& entry : batch) {
+                entry.job->trace.mark("run_started", started_wall);
+            }
             LOG_INFO("[PredictiveModelRuntime] Physical inference started: model="
                      << model_id_ << " replica=" << runtime_id_.replica_id
                      << " capacity=" << capacity
@@ -476,6 +481,10 @@ void PredictiveModelRuntime::executorLoop() {
             TensorInferenceResponse combined =
                 orchestrator_->executeBatch(batch_context, *backend_);
             const auto finished_at = std::chrono::steady_clock::now();
+            const auto finished_wall = std::chrono::system_clock::now();
+            for (const auto& entry : batch) {
+                entry.job->trace.mark("completed", finished_wall);
+            }
             const double physical_latency_ms =
                 std::chrono::duration<double, std::milli>(
                     finished_at - started_at)
@@ -562,6 +571,10 @@ void PredictiveModelRuntime::executorLoop() {
                          << model_id_ << " replica=" << runtime_id_.replica_id
                          << " request=" << batch[index].job->job_id
                          << " batch=" << batch[index].batch_count);
+                LOG_DEBUG("[PredictiveModelRuntime] trace model="
+                          << model_id_ << " replica=" << runtime_id_.replica_id
+                          << " request=" << batch[index].job->job_id << " "
+                          << batch[index].job->trace.formatMarks());
             }
         } catch (const GenAIException& error) {
             LOG_ERROR("[PredictiveModelRuntime] Inference failed: model="
@@ -574,7 +587,13 @@ void PredictiveModelRuntime::executorLoop() {
                 else setState(ModelRuntimeState::Idle);
             }
             clear_running();
-            for (const auto& entry : batch) notifyError(entry.job, error);
+            for (const auto& entry : batch) {
+                LOG_DEBUG("[PredictiveModelRuntime] trace model="
+                          << model_id_ << " replica=" << runtime_id_.replica_id
+                          << " request=" << entry.job->job_id << " "
+                          << entry.job->trace.formatMarks());
+                notifyError(entry.job, error);
+            }
         } catch (const std::exception& error) {
             LOG_ERROR("[PredictiveModelRuntime] Inference exception: model="
                       << model_id_ << " replica=" << runtime_id_.replica_id
@@ -583,7 +602,13 @@ void PredictiveModelRuntime::executorLoop() {
             recoverBackend();
             clear_running();
             const GenAIException converted = executionError(model_id_, error);
-            for (const auto& entry : batch) notifyError(entry.job, converted);
+            for (const auto& entry : batch) {
+                LOG_DEBUG("[PredictiveModelRuntime] trace model="
+                          << model_id_ << " replica=" << runtime_id_.replica_id
+                          << " request=" << entry.job->job_id << " "
+                          << entry.job->trace.formatMarks());
+                notifyError(entry.job, converted);
+            }
         } catch (...) {
             LOG_ERROR("[PredictiveModelRuntime] Inference failed with unknown exception: model="
                       << model_id_ << " replica=" << runtime_id_.replica_id
@@ -593,7 +618,13 @@ void PredictiveModelRuntime::executorLoop() {
             const GenAIException converted(
                 GenAIErrorCode::INFERENCE_FAILED,
                 "Inference failed for model '" + model_id_ + "'");
-            for (const auto& entry : batch) notifyError(entry.job, converted);
+            for (const auto& entry : batch) {
+                LOG_DEBUG("[PredictiveModelRuntime] trace model="
+                          << model_id_ << " replica=" << runtime_id_.replica_id
+                          << " request=" << entry.job->job_id << " "
+                          << entry.job->trace.formatMarks());
+                notifyError(entry.job, converted);
+            }
         }
     }
 }

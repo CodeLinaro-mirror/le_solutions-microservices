@@ -5,6 +5,7 @@
 
 #include "qai_forge/InternalDTOs.h"
 #include "qai_forge/dto/TensorDTOs.h"
+#include "qai_forge/utils/RequestTrace.h"
 
 #include <functional>
 #include <memory>
@@ -34,6 +35,9 @@ struct PredictiveJob {
     PredictiveCallbacks callbacks;
     // Sourced from TensorInferenceRequest::priority at job creation.
     qai_forge::RuntimePriority runtime_priority = qai_forge::RuntimePriority::NORMAL;
+    // Per-request stage timestamps for the tracing subsystem (see
+    // utils::RequestTrace); populated across pool/runtime hops.
+    qai_forge::utils::RequestTrace trace;
 
     PredictiveJob() = default;
     ~PredictiveJob() = default;
