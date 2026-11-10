@@ -409,7 +409,8 @@ void InferController::infer(
 {
     // Validate model type
     auto& cfg = ModelConfigManager::getInstance();
-    if (!cfg.validateModel(model_name)) {
+    // Component fragments are not independently callable; treat as not-found.
+    if (!cfg.validateModel(model_name) || cfg.isComponentModel(model_name)) {
         callback(makeError(404, "Model '" + model_name + "' not found."));
         return;
     }
@@ -473,7 +474,8 @@ void InferController::inferPostprocess(
 {
     // Model config (validates model exists)
     const ModelConfig* model_cfg = ModelConfigManager::getInstance().getModelConfig(model_name);
-    if (!model_cfg) {
+    // Component fragment: treat as not-found, same as infer() above.
+    if (!model_cfg || !model_cfg->parent.empty()) {
         callback(makeError(404, "Model '" + model_name + "' not found."));
         return;
     }

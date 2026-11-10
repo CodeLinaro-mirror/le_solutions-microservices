@@ -54,7 +54,8 @@ grpc::Status InferServiceImpl::Infer(
     const std::string& model_name = request->model();
 
     auto& cfg = ModelConfigManager::getInstance();
-    if (!cfg.validateModel(model_name)) {
+    // Component fragments are not independently callable; treat as not-found.
+    if (!cfg.validateModel(model_name) || cfg.isComponentModel(model_name)) {
         return grpc::Status(grpc::StatusCode::NOT_FOUND,
                              "Model '" + model_name + "' not found.");
     }

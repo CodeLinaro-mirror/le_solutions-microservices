@@ -110,6 +110,14 @@ std::vector<std::string> PipelineRegistry::list() const {
     return names;
 }
 
+const PipelineSpec& PipelineRegistry::get(const std::string& name) const {
+    auto it = entries_.find(name);
+    if (it == entries_.end()) {
+        throw PipelineSpecError("pipeline '" + name + "' is not registered");
+    }
+    return it->second.spec;
+}
+
 PipelineResponse PipelineRegistry::run(const std::string& name,
                                         const PipelineInputs& inputs,
                                         const PipelineRunOptions& options) {

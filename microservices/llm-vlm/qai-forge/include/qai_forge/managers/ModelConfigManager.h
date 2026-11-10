@@ -113,6 +113,13 @@ struct ModelConfig {
     // operation. Continuous batching requires this so multiple dialogs can
     // share one underlying qualla/QNN engine.
     bool shared_engine = false;
+
+    // Owning bundle's model_id if this is one file of a split multi-file
+    // predictive bundle; empty for an ordinary single-file bundle.
+    std::string parent;
+
+    // Split file's stem (e.g. "vision_encoder"); empty when parent is empty.
+    std::string role;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -187,6 +194,9 @@ public:
     std::vector<ModelConfig> getAvailableModels() const;
     std::string getDefaultModelId() const;
     bool validateModel(const std::string& model_id) const;
+    // True if model_id is a split-component fragment (parent non-empty) —
+    // not independently callable; false if not found.
+    bool isComponentModel(const std::string& model_id) const;
     int getContextSize(const std::string& model_id) const;
     // Memory to reserve for one more replica: the footprint a worker reported
     // after load if known, else the static file-size estimate.
@@ -281,10 +291,10 @@ private:
                               const std::string& generation_dir);
 
     /**
-     * Parse a metadata.json file into a ModelConfig.
-     * Handles both LLM and VLM bundles.
+     * Parse a metadata.json file into one or more ModelConfigs — a
+     * multi-file predictive bundle splits into one per file.
      */
-    ModelConfig parseMetadataJson(const json& metadata, const std::string& bundle_path,
+    std::vector<ModelConfig> parseMetadataJson(const json& metadata, const std::string& bundle_path,
                                   const std::string& processed_config_dir);
 
     /**

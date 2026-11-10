@@ -52,6 +52,7 @@ set(POSTPROCESS_BUILTIN_MODULES
     postprocess-ssd-mobilenet
     postprocess-hrnet
     postprocess-deeplab-argmax
+    transform-linear-schedule
 )
 
 set(POSTPROCESS_BUILTIN_TARGETS "")

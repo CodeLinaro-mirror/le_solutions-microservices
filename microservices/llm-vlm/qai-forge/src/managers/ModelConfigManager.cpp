@@ -299,26 +299,30 @@ void ModelConfigManager::scanModelBundles() {
                     continue;
                 }
 
-                ModelConfig config = parseMetadataJson(metadata, bundle_path, processed_dir);
-                // Model ID convention: "{model_id}-{runtime}-{precision}"
-                // e.g. "qwen3_4b_instruct_2507-genie-w4a16", "nomic_embed_text-qnn_dlc-float"
+                std::vector<ModelConfig> components = parseMetadataJson(metadata, bundle_path, processed_dir);
+                // ID: "{model_id}-{runtime}-{precision}", or with a
+                // "_{role}" suffix for a split component.
                 std::string runtime_str = metadata.value("runtime", "genie");
                 std::string precision_str = metadata.value("precision", "float");
-                config.id = model_id + "-" + runtime_str + "-" + precision_str;
+                for (auto& config : components) {
+                    config.id = config.role.empty()
+                        ? model_id + "-" + runtime_str + "-" + precision_str
+                        : model_id + "_" + config.role + "-" + runtime_str + "-" + precision_str;
 
-                if (new_models.count(config.id)) {
-                    LOG_WARN("[ModelConfigManager] Duplicate model id '" << config.id
-                             << "' — skipping bundle " << bundle_name
-                             << " (already loaded from a previous bundle)");
-                    continue;
+                    if (new_models.count(config.id)) {
+                        LOG_WARN("[ModelConfigManager] Duplicate model id '" << config.id
+                                 << "' — skipping bundle " << bundle_name
+                                 << " (already loaded from a previous bundle)");
+                        continue;
+                    }
+                    const std::string full_model_id = config.id;  // capture BEFORE move
+                    config.bundle_path = bundle_path;
+                    new_models[full_model_id] = std::move(config);
+
+                    if (new_default.empty()) new_default = full_model_id;
+                    LOG_INFO("[ModelConfigManager] Loaded model: " << full_model_id
+                             << " from " << bundle_name);
                 }
-                const std::string full_model_id = config.id;  // capture BEFORE move
-                config.bundle_path = bundle_path;
-                new_models[full_model_id] = std::move(config);
-
-                if (new_default.empty()) new_default = full_model_id;
-                LOG_INFO("[ModelConfigManager] Loaded model: " << full_model_id
-                         << " from " << bundle_name);
 
             } catch (const std::exception& e) {
                 discovery_failed = true;
@@ -920,7 +924,7 @@ std::string ModelConfigManager::processBundle(const std::string& bundle_path,
 // ─────────────────────────────────────────────────────────────────────────────
 // parseMetadataJson — Build a ModelConfig from metadata.json
 // ─────────────────────────────────────────────────────────────────────────────
-ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const std::string& bundle_path,
+std::vector<ModelConfig> ModelConfigManager::parseMetadataJson(const json& metadata, const std::string& bundle_path,
                                                    const std::string& processed_config_dir) {
     ModelConfig config;
     config.display_name = metadata.value("model_name", metadata.value("model_id", "Unknown"));
@@ -1413,7 +1417,61 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
         config.thinking_end_tag   = ct.value("thinking_end",   "</think>");
     }
 
-    return config;
+    // Multi-file predictive bundle: split into one ModelConfig per file
+    // instead of silently discarding every file but the first.
+    if (config.model_type == "predictive") {
+        const auto model_files = metadata.value("model_files", json::object());
+        if (model_files.size() > 1) {
+            const std::string parent_model_id = metadata.value("model_id", "");
+            std::vector<ModelConfig> components;
+            for (auto it = model_files.begin(); it != model_files.end(); ++it) {
+                const std::string& filename = it.key();
+                const json& file_spec = it.value();
+
+                ModelConfig comp = config;  // shares every bundle-level field
+                comp.parent = parent_model_id;
+                comp.role = fs::path(filename).stem().string();
+                comp.config_file = resolveBundleRelativePath(
+                    filename, bundle_path, "model file").string();
+
+                comp.input_specs.clear();
+                comp.output_specs.clear();
+                if (file_spec.contains("inputs") && file_spec["inputs"].is_object()) {
+                    for (const auto& [tensor_name, tensor_info] : file_spec["inputs"].items()) {
+                        ModelTensorSpec spec;
+                        spec.name  = tensor_name;
+                        spec.dtype = normalizeDtype(tensor_info.value("dtype", "FP32"));
+                        if (tensor_info.contains("shape") && tensor_info["shape"].is_array()) {
+                            for (const auto& d : tensor_info["shape"])
+                                spec.shape.push_back(d.get<int64_t>());
+                        }
+                        applyQuantParams(spec, tensor_info);
+                        comp.input_specs.push_back(spec);
+                    }
+                }
+                if (file_spec.contains("outputs") && file_spec["outputs"].is_object()) {
+                    for (const auto& [tensor_name, tensor_info] : file_spec["outputs"].items()) {
+                        ModelTensorSpec spec;
+                        spec.name  = tensor_name;
+                        spec.dtype = normalizeDtype(tensor_info.value("dtype", "FP32"));
+                        if (tensor_info.contains("shape") && tensor_info["shape"].is_array()) {
+                            for (const auto& d : tensor_info["shape"])
+                                spec.shape.push_back(d.get<int64_t>());
+                        }
+                        applyQuantParams(spec, tensor_info);
+                        comp.output_specs.push_back(spec);
+                    }
+                }
+                comp.memory_requirement_mb = calculateMemoryFromBinFiles(
+                    bundle_path, json::object({{filename, file_spec}}));
+
+                components.push_back(std::move(comp));
+            }
+            return components;
+        }
+    }
+
+    return {config};
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2133,6 +2191,12 @@ std::string ModelConfigManager::getDefaultModelId() const {
 bool ModelConfigManager::validateModel(const std::string& model_id) const {
     std::shared_lock lock(mutex_);
     return models_.count(model_id) > 0;
+}
+
+bool ModelConfigManager::isComponentModel(const std::string& model_id) const {
+    std::shared_lock lock(mutex_);
+    auto it = models_.find(model_id);
+    return it != models_.end() && it->second && !it->second->parent.empty();
 }
 
 int ModelConfigManager::getContextSize(const std::string& model_id) const {

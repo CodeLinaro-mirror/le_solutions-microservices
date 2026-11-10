@@ -13,6 +13,7 @@
 //   POST /v2/pipelines/{name}/run  — run a registered pipeline
 //   POST /v2/pipelines/run         — compile + run an inline pipeline spec
 //   GET  /v2/pipelines             — list registered pipeline names
+//   GET  /v2/pipelines/{name}      — get a registered pipeline's full spec
 //
 // Only does HTTP JSON parsing -> QaiServePipelineManager call -> response
 // serialization. Graph validation, sorting, dispatch, and execution all
@@ -29,6 +30,9 @@ public:
     METHOD_LIST_BEGIN
         ADD_METHOD_TO(PipelinesController::listPipelines,
                       "/v2/pipelines", Get, Options);
+
+        ADD_METHOD_TO(PipelinesController::getPipeline,
+                      "/v2/pipelines/{1}", Get, Options);
 
         ADD_METHOD_TO(PipelinesController::registerPipeline,
                       "/v2/pipelines/{1}", Post, Options);
@@ -47,6 +51,17 @@ public:
      */
     void listPipelines(const HttpRequestPtr& req,
                         std::function<void(const HttpResponsePtr&)>&& callback);
+
+    /**
+     * GET /v2/pipelines/{name}
+     *
+     * Returns the registered pipeline's full PipelineSpec as JSON.
+     *
+     * 200: spec JSON (name, inputs, outputs, stages). 404: unknown pipeline.
+     */
+    void getPipeline(const HttpRequestPtr& req,
+                      std::function<void(const HttpResponsePtr&)>&& callback,
+                      const std::string& name);
 
     /**
      * POST /v2/pipelines/{name}

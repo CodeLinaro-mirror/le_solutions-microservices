@@ -83,6 +83,23 @@ void PipelinesController::listPipelines(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// GET /v2/pipelines/{name}
+// ─────────────────────────────────────────────────────────────────────────────
+void PipelinesController::getPipeline(
+    const HttpRequestPtr& /*req*/,
+    std::function<void(const HttpResponsePtr&)>&& callback,
+    const std::string& name)
+{
+    auto& registry = QaiServePipelineManager::getInstance();
+    if (!registry.has(name)) {
+        callback(makeError(404, "pipeline '" + name + "' not found"));
+        return;
+    }
+    nlohmann::json converted = PipelineSpecJson::toJson(registry.get(name));
+    callback(makeJson(json::parse(converted.dump())));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // POST /v2/pipelines/{name}
 // ─────────────────────────────────────────────────────────────────────────────
 void PipelinesController::registerPipeline(

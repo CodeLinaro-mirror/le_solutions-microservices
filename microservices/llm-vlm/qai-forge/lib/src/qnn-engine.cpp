@@ -19,6 +19,7 @@
 
 #include "qnn-engine.hpp"
 
+#include <array>
 #include <dlfcn.h>
 #include <fstream>
 #include <sstream>
@@ -151,7 +152,9 @@ struct QNNEngine::Impl {
     std::vector<QnnDevice_CoreInfo_t> selected_core_info;
     QnnDevice_Config_t              selected_device_config =
         QNN_DEVICE_CONFIG_INIT;
-    const QnnDevice_Config_t*       selected_device_config_ptr = nullptr;
+    // Slot 1 is the null terminator QNN's config arrays require.
+    std::array<const QnnDevice_Config_t*, 2> selected_device_config_ptrs = {
+        nullptr, nullptr};
 
     ~Impl() { cleanup(); }
 
@@ -386,8 +389,8 @@ QNNEngine::QNNEngine(const std::string& model_file,
         m.selected_device_config.option =
             QNN_DEVICE_CONFIG_OPTION_PLATFORM_INFO;
         m.selected_device_config.hardwareInfo = &m.selected_platform_info;
-        m.selected_device_config_ptr = &m.selected_device_config;
-        device_config = &m.selected_device_config_ptr;
+        m.selected_device_config_ptrs[0] = &m.selected_device_config;
+        device_config = m.selected_device_config_ptrs.data();
     }
 
     Qnn_ErrorHandle_t dev_err = m.interface.deviceCreate(

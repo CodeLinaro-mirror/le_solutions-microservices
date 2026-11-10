@@ -66,6 +66,10 @@ public:
     // Every registered pipeline's name, for a discovery endpoint.
     std::vector<std::string> list() const;
 
+    // Returns the named pipeline's spec, for a detail endpoint. Throws
+    // PipelineSpecError if `name` is unregistered.
+    const PipelineSpec& get(const std::string& name) const;
+
     // Runs the named pipeline's already-compiled graph against `inputs`.
     // Throws PipelineSpecError(name not found) if `name` is unregistered.
     PipelineResponse run(const std::string& name,

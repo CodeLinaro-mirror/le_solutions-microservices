@@ -164,6 +164,11 @@ void ModelsController::listModelsV2(const HttpRequestPtr& /*req*/,
 
     json arr = json::array();
     for (const auto& m : models) {
+        // Hide split-component fragments; only the owning model/pipeline
+        // is independently callable.
+        if (!m.parent.empty()) {
+            continue;
+        }
         json entry = {
             {"name",       m.id},
             {"model_type", m.model_type},
@@ -193,7 +198,8 @@ void ModelsController::getModelV2(const HttpRequestPtr& /*req*/,
                                    std::function<void(const HttpResponsePtr&)>&& callback,
                                    const std::string& model_id) {
     const ModelConfig* m = ModelConfigManager::getInstance().getModelConfig(model_id);
-    if (!m) {
+    if (!m || !m->parent.empty()) {
+        // Component fragment: treat as not-found, same as listModelsV2.
         callback(jsonResp({{"error", "Model not found: " + model_id}}, k404NotFound));
         return;
     }

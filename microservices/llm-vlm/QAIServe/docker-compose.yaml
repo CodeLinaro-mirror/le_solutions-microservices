@@ -85,6 +85,8 @@ services:
       - ADSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
       - CDSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
       - QAISERVE_MAX_BODY_SIZE=${QAISERVE_MAX_BODY_SIZE:-16777216}
+      # Predictive worker shm capacity; bump for large tensor payloads.
+      - GENAI_PREDICTIVE_SHM_BYTES=${GENAI_PREDICTIVE_SHM_BYTES:-}
 
       # Admin API token — unset disables all /admin/models/* endpoints (403)
       - QAISERVE_ADMIN_TOKEN=${QAISERVE_ADMIN_TOKEN:-}
@@ -95,7 +97,7 @@ services:
 
       # Scheduler tunables (worker binary/library paths are Dockerfile ENV defaults, not here)
       - GENAI_CONTEXT_CAPPING=${GENAI_CONTEXT_CAPPING:-1024}
-      - MAX_ACTIVE_MODELS=${MAX_ACTIVE_MODELS:-3}
+      - MAX_ACTIVE_MODELS=${MAX_ACTIVE_MODELS:-4}
       - MODEL_IDLE_TIMEOUT_SECONDS=${MODEL_IDLE_TIMEOUT_SECONDS:-300}
       - COLD_MODEL_FAIRNESS_WAIT_SECONDS=${COLD_MODEL_FAIRNESS_WAIT_SECONDS:-120}
       - TOOL_RESPONSE_TIMEOUT_SECONDS=${TOOL_RESPONSE_TIMEOUT_SECONDS:-30}

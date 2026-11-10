@@ -487,8 +487,14 @@ bool PredictiveModelPool::ensureCapacityLocked(
                 replicas_by_model_.erase(bucket_it);
             }
         }
-        ++pending_reclaims_;
-        enqueueForTeardown(std::move(victim));
+        // Sync teardown avoids racing the new load; skip_notify avoids a
+        // mutex_ re-lock deadlock (already held here, victim_id erased).
+        try {
+            victim->stop(false);
+        } catch (const std::exception& e) {
+            LOG_ERROR("[PredictiveModelPool] Error stopping evicted runtime: "
+                      << e.what());
+        }
         return ensureCapacityLocked(model_id_to_load);
     }
     return true;

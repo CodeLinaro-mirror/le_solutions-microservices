@@ -51,6 +51,50 @@ nlohmann::json encodeTensorDataArray(const OutputTensor& tensor) {
     return arr;
 }
 
+// Inverse of encodeTensorDataArray(); mirrors InferController's decoder.
+void decodeTensorDataArray(OutputTensor& tensor, const nlohmann::json& data_arr) {
+    const size_t n = data_arr.size();
+    switch (tensor.dtype) {
+        case TensorDataType::FLOAT32:
+            tensor.data.resize(n * 4);
+            for (size_t i = 0; i < n; ++i) {
+                float v = data_arr[i].get<float>();
+                std::memcpy(tensor.data.data() + i * 4, &v, 4);
+            }
+            break;
+        case TensorDataType::INT32:
+            tensor.data.resize(n * 4);
+            for (size_t i = 0; i < n; ++i) {
+                int32_t v = data_arr[i].get<int32_t>();
+                std::memcpy(tensor.data.data() + i * 4, &v, 4);
+            }
+            break;
+        case TensorDataType::INT8:
+            tensor.data.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                tensor.data[i] = static_cast<uint8_t>(static_cast<int8_t>(data_arr[i].get<int>()));
+            break;
+        case TensorDataType::UINT8:
+            tensor.data.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                tensor.data[i] = static_cast<uint8_t>(data_arr[i].get<int>());
+            break;
+        case TensorDataType::INT16:
+        case TensorDataType::UINT16:
+            tensor.data.resize(n * 2);
+            for (size_t i = 0; i < n; ++i) {
+                uint16_t v = static_cast<uint16_t>(data_arr[i].get<int>());
+                std::memcpy(tensor.data.data() + i * 2, &v, 2);
+            }
+            break;
+        default:
+            tensor.data.resize(n);
+            for (size_t i = 0; i < n; ++i)
+                tensor.data[i] = static_cast<uint8_t>(data_arr[i].get<int>());
+            break;
+    }
+}
+
 std::map<std::string, std::string> parseStringMap(const nlohmann::json& j,
                                                     const std::string& context) {
     std::map<std::string, std::string> out;
@@ -195,9 +239,7 @@ ConstStageSpec parseConstStage(const nlohmann::json& j, const std::string& stage
         OutputTensor tensor;
         tensor.dtype = tensorDataTypeFromString(j.at("datatype").get<std::string>());
         for (const auto& d : j.at("shape")) tensor.shape.push_back(d.get<int64_t>());
-        // Byte payload is not decoded here — numeric const tensors must be
-        // constructed directly in C++ (same limitation as PipelineInputs'
-        // generic JSON path; see parseInputs()).
+        if (j.contains("data")) decodeTensorDataArray(tensor, j.at("data"));
         c.tensor_value = std::move(tensor);
     } else {
         if (!j.contains("value")) {
@@ -398,12 +440,7 @@ PipelineInputs PipelineSpecJson::parseInputs(const nlohmann::json& doc) {
             tensor.dtype = tensorDataTypeFromString(it.value().at("datatype").get<std::string>());
             for (const auto& d : it.value().at("shape")) tensor.shape.push_back(d.get<int64_t>());
 
-            const auto& data_arr = it.value().at("data");
-            // Numeric decode is left to PipelineValueTransform adapters, not
-            // duplicated here. Numeric tensor inputs must arrive already
-            // encoded via tensor_values in PipelineInputs (constructed in
-            // C++); this generic JSON path only supports byte-array passthrough.
-            (void)data_arr;
+            decodeTensorDataArray(tensor, it.value().at("data"));
             inputs.tensor_values[it.key()] = std::move(tensor);
         } else {
             inputs.json_values[it.key()] = it.value();
