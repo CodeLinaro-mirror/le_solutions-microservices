@@ -8,6 +8,7 @@
 #include "qai_forge/backend/LlamaCppBackend.h"
 #include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/managers/ModelConfigManager.h"
+#include "qai_forge/reasoning/ReasoningRouter.h"
 #include "qai_forge/utils/ImageUtils.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/utils/MediaUtils.h"
@@ -241,6 +242,8 @@ struct LlamaCppOrchestrator::PreparedState : qai_forge::PreparedGenerationState 
     std::vector<std::size_t> new_audio_indices;
     qai_forge::ConversationMemorySnapshot input_memory;
     bool enable_thinking = true;
+    std::string thinking_start_tag = "<think>";
+    std::string thinking_end_tag = "</think>";
 
     int max_tokens = kDefaultGenerationMaxTokens;
     float temperature = 0.7f;
@@ -314,12 +317,15 @@ std::unique_ptr<qai_forge::PreparedGenerationState> LlamaCppOrchestrator::prepar
     prepared->tools = std::move(tools);
     prepared->media = std::move(media);
     prepared->input_memory = memory;
-    // Chat Completions sets reasoning_effort="none". Callers that do not set
-    // it, including Responses, keep their existing template behavior.
-    const bool model_supports_thinking =
-        ModelConfigManager::getInstance().supportsThinking(request_in.model);
+    // Chat Completions sets reasoning_effort="none". Thinking support is
+    // ModelConfigManager-derived (same source GenieOrchestrator uses),
+    // already resolved per-file at discovery time via the adapter's
+    // candidate tags + GGUF vocab verification.
+    const bool model_supports_thinking = config.supports_thinking;
     prepared->enable_thinking = model_supports_thinking &&
         request_in.reasoning_effort.value_or("") != "none";
+    prepared->thinking_start_tag = config.thinking_start_tag;
+    prepared->thinking_end_tag = config.thinking_end_tag;
     std::unordered_set<std::string> distinct_audio;
     for (std::size_t index = 0; index < prepared->media.size(); ++index) {
         const auto& item = prepared->media[index];
@@ -359,10 +365,16 @@ StandardResponse LlamaCppOrchestrator::execute(
     }
 
     const bool streaming = info.streaming;
-    json profile =
-        ModelConfigManager::getInstance().getChatTemplate(info.model_id);
-    const std::string tool_call_delimiter =
-        profile.value("tool_call_delimiter", "<|tool_call|>");
+
+    // Tool-call parsing is delegated to the model-family ModelAdapter —
+    // matches LiteRTLMOrchestrator's pattern.
+    //
+    // Thinking support is NOT re-queried from the adapter here —
+    // prepared->enable_thinking already reflects ModelConfigManager's
+    // per-file-verified value (see prepare()).
+    const auto& adapter = ModelAdapterFactory::getAdapter(info.model_id);
+    const std::string tool_call_start_marker = adapter.toolCallStartMarker();
+    const bool has_thinking = prepared->enable_thinking;
 
     std::string accumulated_text;
     std::string finish_reason = "stop";
@@ -378,6 +390,18 @@ StandardResponse LlamaCppOrchestrator::execute(
     std::chrono::steady_clock::time_point last_token_time{};
     int decode_token_count = 0;
     std::string error_code;
+
+    // ReasoningRouter's find()-based state machine treats an empty tag as
+    // matching at every position, which would infinite-loop on a non-empty
+    // buffer — only construct/use it when thinking is actually active for
+    // this request (mirrors LiteRTLMOrchestrator's identical guard).
+    std::optional<ReasoningRouter> router;
+    if (has_thinking) {
+        router.emplace(info.session_id, info.model_id,
+                        prepared->thinking_start_tag,
+                        prepared->thinking_end_tag, -1);
+    }
+    std::vector<StreamChunk> reasoning_chunks_scratch;
 
     if (streaming && on_token) {
         StreamChunk role_chunk;
@@ -409,11 +433,41 @@ StandardResponse LlamaCppOrchestrator::execute(
             ++decode_token_count;
             accumulated_text += token.content;
             ++completion_tokens;
-            if (!streaming || !on_token ||
-                accumulated_text.find(tool_call_delimiter) !=
+
+            // Always feed the router (streaming or not) so
+            // getThinkingContent()/getAnswerContent() reflect the complete
+            // response afterward.
+            reasoning_chunks_scratch.clear();
+            if (has_thinking) {
+                router->route(token.content, reasoning_chunks_scratch);
+            }
+
+            if (!streaming || !on_token) {
+                return;
+            }
+            // Suppress raw per-token streaming once the adapter's
+            // tool-call start marker has appeared in the accumulated
+            // response text — the payload can only be safely parsed once
+            // complete.
+            if (!tool_call_start_marker.empty() &&
+                accumulated_text.find(tool_call_start_marker) !=
                     std::string::npos) {
                 return;
             }
+
+            if (has_thinking) {
+                for (auto& chunk : reasoning_chunks_scratch) {
+                    if (chunk.reasoning_content.has_value()) {
+                        continue;  // reasoning content never reaches the client
+                    }
+                    if (!chunk.content_delta.has_value()) continue;
+                    chunk.id = info.session_id;
+                    chunk.model = info.model_id;
+                    on_token(chunk);
+                }
+                return;
+            }
+
             StreamChunk chunk;
             chunk.id = info.session_id;
             chunk.model = info.model_id;
@@ -456,6 +510,21 @@ StandardResponse LlamaCppOrchestrator::execute(
             "llama.cpp inference failed: " + error_message);
     }
 
+    // Extract thinking/answer content — via ReasoningRouter when thinking
+    // is active for this request, otherwise the full accumulated text is
+    // the answer content handed to tool-call parsing below.
+    std::string content_text = accumulated_text;
+    std::string reasoning_text;
+    int reasoning_token_count = 0;
+    if (has_thinking) {
+        reasoning_text = router->getThinkingContent();
+        content_text = router->getAnswerContent();
+        const std::size_t first = content_text.find_first_not_of("\n\r \t");
+        content_text = (first != std::string::npos)
+            ? content_text.substr(first) : std::string();
+        reasoning_token_count = router->getThinkingTokenCount();
+    }
+
     StandardResponse response;
     response.id = info.session_id;
     response.model = info.model_id;
@@ -474,25 +543,34 @@ StandardResponse LlamaCppOrchestrator::execute(
     response.last_token_time = decode_token_count > 0
         ? std::optional(last_token_time) : std::nullopt;
     response.decode_token_count = decode_token_count;
+    if (!reasoning_text.empty()) {
+        response.reasoning_content = reasoning_text;
+        response.reasoning_tokens = reasoning_token_count;
+    }
 
-    const bool has_tool_call = !tool_call_delimiter.empty() &&
-        accumulated_text.find(tool_call_delimiter) != std::string::npos;
-    if (has_tool_call) {
-        json tool_calls = parseToolCalls(
-            accumulated_text, tool_call_delimiter);
-        if (tool_calls.is_array() && !tool_calls.empty()) {
-            response.tool_calls = std::move(tool_calls);
-            response.finish_reason = "tool_calls";
-            const std::string content = extractPreToolContent(
-                accumulated_text, tool_call_delimiter);
-            if (!content.empty()) {
-                response.content = content;
-            }
-        } else {
-            response.content = accumulated_text;
-        }
+    const bool has_tools = prepared->tools.is_array() && !prepared->tools.empty();
+    json tool_calls = adapter.parseToolCalls(content_text, prepared->tools);
+    if (tool_calls.is_array() && !tool_calls.empty()) {
+        response.tool_calls = std::move(tool_calls);
+        response.finish_reason = "tool_calls";
+        // content left unset when tool_calls is populated — avoids leaking
+        // raw tool-call syntax into message.content (mirrors
+        // LiteRTLMOrchestrator/GenieOrchestrator).
+    } else if (has_tools && !tool_call_start_marker.empty() &&
+               content_text.find(tool_call_start_marker) != std::string::npos) {
+        // The model's tool-call start marker was observed but nothing
+        // could be parsed out of the full response — surface loudly
+        // instead of silently downgrading to a plain-text answer that
+        // would actually contain raw tool-call syntax.
+        LOG_ERROR("[LlamaCppOrchestrator] TOOL_CALL_PARSE_FAILED: model="
+                  << info.model_id << " session=" << info.session_id
+                  << " raw_response=\"" << content_text << "\"");
+        throw GenAIException(
+            GenAIErrorCode::TOOL_CALL_PARSE_FAILED,
+            "The model attempted a tool call but produced output that "
+            "could not be parsed");
     } else {
-        response.content = accumulated_text;
+        response.content = content_text;
     }
 
     if (streaming && on_token) {
@@ -594,86 +672,6 @@ LlamaCppOrchestrator::postTurn(
     return changed
         ? std::optional<qai_forge::ConversationMemorySnapshot>(std::move(updated))
         : std::nullopt;
-}
-
-json LlamaCppOrchestrator::parseToolCalls(
-    const std::string& text,
-    const std::string& delimiter) const {
-    const std::size_t delimiter_position = text.find(delimiter);
-    if (delimiter_position == std::string::npos) {
-        return nullptr;
-    }
-
-    std::string payload = text.substr(
-        delimiter_position + delimiter.size());
-    while (!payload.empty() &&
-           std::isspace(static_cast<unsigned char>(payload.front()))) {
-        payload.erase(payload.begin());
-    }
-
-    try {
-        std::size_t start = payload.find('[');
-        if (start == std::string::npos) {
-            start = payload.find('{');
-        }
-        if (start == std::string::npos) {
-            return nullptr;
-        }
-
-        std::string candidate = payload.substr(start);
-        const char opening = candidate.front();
-        const char closing = opening == '[' ? ']' : '}';
-        int depth = 0;
-        std::size_t end = std::string::npos;
-        for (std::size_t index = 0; index < candidate.size(); ++index) {
-            if (candidate[index] == opening) {
-                ++depth;
-            } else if (candidate[index] == closing && --depth == 0) {
-                end = index + 1;
-                break;
-            }
-        }
-        if (end == std::string::npos) {
-            return nullptr;
-        }
-
-        json parsed = json::parse(candidate.substr(0, end));
-        if (parsed.is_object()) {
-            parsed = json::array({parsed});
-        }
-        if (!parsed.is_array()) {
-            return nullptr;
-        }
-
-        for (auto& tool_call : parsed) {
-            if (!tool_call.contains("id")) {
-                tool_call["id"] = generateEventId();
-            }
-            if (!tool_call.contains("type")) {
-                tool_call["type"] = "function";
-            }
-        }
-        return parsed;
-    } catch (const std::exception& error) {
-        LOG_WARN("[LlamaCppOrchestrator] Tool call parsing failed: "
-                 << error.what());
-        return nullptr;
-    }
-}
-
-std::string LlamaCppOrchestrator::extractPreToolContent(
-    const std::string& text,
-    const std::string& delimiter) const {
-    const std::size_t delimiter_position = text.find(delimiter);
-    if (delimiter_position == std::string::npos) {
-        return text;
-    }
-    std::string content = text.substr(0, delimiter_position);
-    while (!content.empty() &&
-           std::isspace(static_cast<unsigned char>(content.back()))) {
-        content.pop_back();
-    }
-    return content;
 }
 
 #endif // QAI_FORGE_BUILD_LLAMACPP

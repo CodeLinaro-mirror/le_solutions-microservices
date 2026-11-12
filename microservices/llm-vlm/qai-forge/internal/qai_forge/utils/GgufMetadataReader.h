@@ -69,6 +69,15 @@ public:
     static std::optional<bool> readBoolValue(const std::string& ggufPath,
                                              const char* key);
 
+    /**
+     * Returns true if `token` appears verbatim in the GGUF file's
+     * tokenizer vocabulary ("tokenizer.ggml.tokens"). Zero-copy, like
+     * readMetadata(). Used to verify a candidate special token against
+     * a specific file before trusting it.
+     */
+    static bool hasVocabToken(const std::string& ggufPath,
+                              const std::string& token);
+
 private:
     // Pure static utility class — no instances
     GgufMetadataReader() = delete;

@@ -18,14 +18,15 @@ using json = nlohmann::ordered_json;
 // ─────────────────────────────────────────────────────────────────────────────
 // LlamaCppOrchestrator — concrete qai_forge::IGenerativeOrchestrator
 // implementation for the direct-libllama LlamaCppBackend. Structurally
-// identical to LiteRTLMOrchestrator: merges response history into messages,
+// similar to LiteRTLMOrchestrator: merges response history into messages,
 // applies context eviction, delegates generation to
-// LlamaCppBackend::generateStructured(), and reuses delimiter-based
-// tool-call parsing (models embed a tool_call_delimiter in their chat
-// template the same way litert-lm models do).
+// LlamaCppBackend::generateStructured().
 //
-// No private per-turn memory (no postTurn() override — uses the public
-// interface's default std::nullopt-returning implementation).
+// Tool-call parsing is delegated to the model-family ModelAdapter via
+// ModelAdapterFactory::getAdapter(model_id). Thinking/reasoning support is
+// read from ModelConfigManager (ModelConfig::supports_thinking/
+// thinking_start_tag/thinking_end_tag), resolved per-file at discovery
+// time — see ModelConfigManager::scanModelBundles()'s .gguf block.
 // ─────────────────────────────────────────────────────────────────────────────
 class LlamaCppOrchestrator : public qai_forge::IGenerativeOrchestrator {
 public:
@@ -59,11 +60,6 @@ private:
     // unique_ptr<qai_forge::PreparedGenerationState>.
     struct PreparedState;
 
-    json parseToolCalls(const std::string& text,
-                        const std::string& delimiter) const;
-    std::string extractPreToolContent(
-        const std::string& text,
-        const std::string& delimiter) const;
     static constexpr float kCompactionThreshold = 0.70f;
 };
 

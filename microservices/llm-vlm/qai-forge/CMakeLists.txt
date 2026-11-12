@@ -49,6 +49,8 @@ option(QAI_FORGE_INSTALL         "Install targets and CMake package config" ON)
 option(QAI_FORGE_BUILD_TOPOLOGY_PROBE "Build the standalone topology-probe CLI" ON)
 option(QAI_FORGE_BUILD_ADAPTER_QWEN  "Build Qwen model-adapter plugin (2.5+3+vision)" ON)
 option(QAI_FORGE_BUILD_ADAPTER_GEMMA "Build Gemma model-adapter plugin" ON)
+option(QAI_FORGE_BUILD_ADAPTER_LFM2  "Build LFM2/LFM3 model-adapter plugin" ON)
+option(QAI_FORGE_BUILD_ADAPTER_MISTRAL "Build Mistral/Ministral model-adapter plugin" ON)
 option(QAI_FORGE_BUILD_POSTPROCESS_EXTENSIONS
        "Build reusable postprocess and transform extensions" ON)
 option(QAI_FORGE_BUILD_PIPELINE_EXTENSIONS
@@ -975,6 +977,66 @@ if(QAI_FORGE_BUILD_ADAPTER_GEMMA)
     endif()
 
     message(STATUS "[qai-forge] Built plugin: qaiforge_plugin_adapter_gemma")
+endif()
+
+# ── qaiforge_plugin_adapter_lfm2 ──────────────────────────────────────────────
+# Model-adapter plugin: LFM2/LFM3 tool-calling + thinking adapter.
+if(QAI_FORGE_BUILD_ADAPTER_LFM2)
+    add_library(qaiforge_plugin_adapter_lfm2 SHARED
+        src/adapters/LFM2Adapter.cpp
+        src/adapters/plugins/LFM2AdapterPluginEntry.cpp
+    )
+    target_include_directories(qaiforge_plugin_adapter_lfm2 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/internal
+    )
+    target_link_libraries(qaiforge_plugin_adapter_lfm2 PRIVATE
+        qai_forge
+        nlohmann_json::nlohmann_json
+    )
+    set_target_properties(qaiforge_plugin_adapter_lfm2 PROPERTIES
+        OUTPUT_NAME "qaiforge_plugin_adapter_lfm2"
+        BUILD_RPATH "$ORIGIN/.."
+        INSTALL_RPATH "$ORIGIN/.."
+    )
+
+    if(QAI_FORGE_INSTALL)
+        install(TARGETS qaiforge_plugin_adapter_lfm2
+            LIBRARY DESTINATION ${QAI_FORGE_PLUGIN_INSTALL_SUBDIR}
+        )
+    endif()
+
+    message(STATUS "[qai-forge] Built plugin: qaiforge_plugin_adapter_lfm2")
+endif()
+
+# ── qaiforge_plugin_adapter_mistral ───────────────────────────────────────────
+# Model-adapter plugin: Mistral/Ministral tool-calling adapter.
+if(QAI_FORGE_BUILD_ADAPTER_MISTRAL)
+    add_library(qaiforge_plugin_adapter_mistral SHARED
+        src/adapters/MistralAdapter.cpp
+        src/adapters/plugins/MistralAdapterPluginEntry.cpp
+    )
+    target_include_directories(qaiforge_plugin_adapter_mistral PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/internal
+    )
+    target_link_libraries(qaiforge_plugin_adapter_mistral PRIVATE
+        qai_forge
+        nlohmann_json::nlohmann_json
+    )
+    set_target_properties(qaiforge_plugin_adapter_mistral PROPERTIES
+        OUTPUT_NAME "qaiforge_plugin_adapter_mistral"
+        BUILD_RPATH "$ORIGIN/.."
+        INSTALL_RPATH "$ORIGIN/.."
+    )
+
+    if(QAI_FORGE_INSTALL)
+        install(TARGETS qaiforge_plugin_adapter_mistral
+            LIBRARY DESTINATION ${QAI_FORGE_PLUGIN_INSTALL_SUBDIR}
+        )
+    endif()
+
+    message(STATUS "[qai-forge] Built plugin: qaiforge_plugin_adapter_mistral")
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────

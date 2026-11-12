@@ -71,7 +71,7 @@
 // time guarantee. Treat any PR touching the headers listed above as
 // incomplete unless it also bumps this string.
 // ─────────────────────────────────────────────────────────────────────────────
-inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "1.3.0";
+inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "1.4.0";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PluginRegistry — central registry for qai-forge pluggable capabilities.

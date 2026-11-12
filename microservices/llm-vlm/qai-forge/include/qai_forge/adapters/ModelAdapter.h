@@ -14,6 +14,12 @@ enum class MultimodalRuntimeOrder {
     ImageTextAudioWithinUserMessage
 };
 
+// A candidate start/end tag pair for a model's reasoning block.
+struct ThinkingTagPair {
+    std::string start_tag;
+    std::string end_tag;
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ModelAdapter — Abstract Interface
 //
@@ -208,4 +214,34 @@ public:
      * buffering to detect.
      */
     virtual std::string toolCallStartMarker() const { return ""; }
+
+    // ── Thinking / Reasoning ───────────────────────────────────────────────────
+
+    /**
+     * True if this model family has a reasoning/thinking channel.
+     */
+    virtual bool supportsThinking() const { return false; }
+
+    /**
+     * Single best-guess thinking tag pair. Prefer overriding
+     * thinkingTagCandidates() instead when more than one tag
+     * convention is possible for this family.
+     */
+    virtual std::string thinkingStartTag() const { return "<think>"; }
+    virtual std::string thinkingEndTag() const { return "</think>"; }
+
+    /**
+     * Ordered list of candidate thinking-tag conventions for this model
+     * family, most-likely-correct first. A model-id match alone can't
+     * tell which tag a specific file actually uses, so
+     * ModelConfigManager verifies each candidate against the real GGUF
+     * vocabulary (GgufMetadataReader::hasVocabToken) and uses the first
+     * match. Defaults to wrapping the single-value getters above.
+     */
+    virtual std::vector<ThinkingTagPair> thinkingTagCandidates() const {
+        if (!supportsThinking()) {
+            return {};
+        }
+        return {{thinkingStartTag(), thinkingEndTag()}};
+    }
 };

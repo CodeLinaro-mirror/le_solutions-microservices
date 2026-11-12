@@ -50,7 +50,59 @@ buffering until the full tool-call payload can be parsed — independent of
 
 Study `Qwen3Adapter`/`Qwen25Adapter`/`GemmaAdapter` for concrete
 implementations across different tool-call syntaxes (Hermes-style
-`<tool_call>` JSON, bare JSON, LiteRT-LM function-calling grammar).
+`<tool_call>` JSON, bare JSON, LiteRT-LM function-calling grammar), and
+`LFM2Adapter`/`MistralAdapter` for two more: a non-JSON Python-call-style
+grammar parsed via a custom recursive-descent parser (`func(key="value")`),
+and an unterminated marker (`[TOOL_CALLS]`) whose JSON array's own closing
+bracket is the only terminator.
+
+### DefaultAdapter is a non-removable fallback — scope your `matches()` predicate precisely
+
+Any model with no dedicated adapter falls back to `DefaultAdapter`'s
+generic `<|tool_call|>` scan. Scope `matches()` as narrowly as the real
+naming convention allows (e.g. `"lfm"`, `"mistral"`/`"ministral"`) —
+over-matching would hijack some other family that works "by luck"
+against the fallback.
+
+### Registering an adapter is necessary but NOT sufficient — verify the orchestrator actually calls it
+
+A real bug: `LlamaCppOrchestrator::execute()` had its own hardcoded
+tool-call delimiter, silently ignoring every registered `ModelAdapter`.
+Adding/fixing an adapter does nothing if the orchestrator never calls
+`ModelAdapterFactory::getAdapter()`. Trace the call path for your target
+orchestrator and confirm it actually calls
+`parseToolCalls()`/`toolCallStartMarker()` before trusting a new adapter.
+
+## Thinking / reasoning support
+
+`ModelAdapter` has:
+- `supportsThinking()` — does this model family have a reasoning channel.
+- `thinkingStartTag()`/`thinkingEndTag()` — single best-guess tag pair.
+- `thinkingTagCandidates()` — ordered list of candidate tag pairs,
+  most-likely-correct first.
+
+**Prefer `thinkingTagCandidates()` over the single-value getters** when
+more than one convention is plausible. Real example: `LFM2Adapter`
+originally hardcoded `"<|cot_start|>"` from a GGUF header dump, but live
+inference on `LFM2.5-1.2B-Thinking-Q8_0-llamacpp` showed the real output
+uses `"<think>...</think>"`. A model-id match alone can't distinguish
+different builds of "the same family" that use different tags.
+
+**Who calls this:**
+- `GenieOrchestrator`/`LiteRTLMOrchestrator` never call these members —
+  they read `ModelConfig::supports_thinking`/`thinking_start_tag`/
+  `thinking_end_tag`, populated from bundle `metadata.json`
+  (`genie.supports_thinking`, `genie.thinking.start_tag/end_tag`).
+- `thinkingTagCandidates()` only serves bare-file auto-discovery (`.gguf`,
+  in `ModelConfigManager::scanModelBundles()`). For each file,
+  `ModelConfigManager` tries each candidate against that file's own GGUF
+  vocab (`GgufMetadataReader::hasVocabToken`) and uses the first match.
+- `LlamaCppOrchestrator` itself reads `ModelConfig` like the others — it
+  never queries the adapter for thinking directly.
+
+If your model family ships real bundle metadata, you don't need to touch
+`ModelAdapter` for thinking at all — just document the required
+`genie.supports_thinking`/`genie.thinking.{start_tag,end_tag}` fields.
 
 ## 2. If you need a new patch-tensor layout: implement `VisionPreprocessAdapter`
 

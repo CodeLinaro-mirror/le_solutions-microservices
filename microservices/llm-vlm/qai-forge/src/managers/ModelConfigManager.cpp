@@ -29,6 +29,8 @@
 #include "qai_forge/utils/Logger.h"
 #ifdef QAI_FORGE_BUILD_LLAMACPP
 #include "qai_forge/utils/GgufMetadataReader.h"
+#include "qai_forge/adapters/ModelAdapterFactory.h"
+#include "qai_forge/adapters/ModelAdapter.h"
 #endif
 #if defined(QAI_FORGE_BUILD_GENIE) || defined(QAI_FORGE_BUILD_LITERT_LM)
 #include "minja/chat-template.hpp"
@@ -538,6 +540,8 @@ void ModelConfigManager::scanModelBundles() {
             config.context_size        = 4096;  // actual value from METADATA IPC event
             config.supports_streaming  = true;
             config.supports_vision     = false;
+            // No vocab reader exists yet for .litertlm — see the .gguf
+            // block below for the adapter-driven + vocab-verified pattern.
             config.supports_thinking   = false;
             config.thinking_start_tag  = "<think>";
             config.thinking_end_tag    = "</think>";
@@ -654,9 +658,30 @@ void ModelConfigManager::scanModelBundles() {
             }
 
             config.supports_streaming  = true;
+
+            // Resolve thinking support/tags by verifying each of the
+            // adapter's candidate tags against this file's own GGUF
+            // vocabulary — a model-id match alone can't tell which
+            // convention a specific file actually uses.
             config.supports_thinking   = false;
             config.thinking_start_tag  = "<think>";
             config.thinking_end_tag    = "</think>";
+            {
+                const auto& adapter = ModelAdapterFactory::getAdapter(model_id);
+                for (const auto& candidate : adapter.thinkingTagCandidates()) {
+                    if (!candidate.start_tag.empty() &&
+                        GgufMetadataReader::hasVocabToken(
+                            file_path, candidate.start_tag)) {
+                        config.supports_thinking  = true;
+                        config.thinking_start_tag = candidate.start_tag;
+                        config.thinking_end_tag   = candidate.end_tag;
+                        LOG_INFO("[ModelConfigManager] Verified thinking tag '"
+                                 << candidate.start_tag << "' in GGUF vocab for "
+                                 << model_id);
+                        break;
+                    }
+                }
+            }
 
             // Pair with a sibling mmproj projector, if one was found in the
             // pre-pass above, and mark the model vision-capable.
@@ -1399,6 +1424,21 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
 #ifdef QAI_FORGE_BUILD_LLAMACPP
                 cfg.supports_audio = mmprojHasAudioEncoder(cfg.mmproj_path);
 #endif
+                // Same adapter-driven + vocab-verified thinking-tag
+                // resolution as the bare-.gguf path above.
+                {
+                    const auto& adapter = ModelAdapterFactory::getAdapter(cfg.id);
+                    for (const auto& candidate : adapter.thinkingTagCandidates()) {
+                        if (!candidate.start_tag.empty() &&
+                            GgufMetadataReader::hasVocabToken(
+                                gguf_path.string(), candidate.start_tag)) {
+                            cfg.supports_thinking  = true;
+                            cfg.thinking_start_tag = candidate.start_tag;
+                            cfg.thinking_end_tag   = candidate.end_tag;
+                            break;
+                        }
+                    }
+                }
                 results.push_back(std::move(cfg));
             }
             if (!results.empty()) return results;

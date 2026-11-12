@@ -78,6 +78,63 @@ std::optional<bool> GgufMetadataReader::readBoolValue(
     return value;
 }
 
+// hasVocabToken — scan tokenizer.ggml.tokens for an exact match
+bool GgufMetadataReader::hasVocabToken(const std::string& ggufPath,
+                                        const std::string& token) {
+    if (token.empty()) {
+        return false;
+    }
+
+    struct gguf_init_params params;
+    params.no_alloc = true;
+    params.ctx = nullptr;
+
+    struct gguf_context* ctx = gguf_init_from_file(ggufPath.c_str(), params);
+    if (!ctx) {
+        LOG_WARN("[GgufMetadataReader] Failed to open GGUF file: " << ggufPath);
+        return false;
+    }
+
+    static const char* kVocabKey = "tokenizer.ggml.tokens";
+    int key_id = gguf_find_key(ctx, kVocabKey);
+    if (key_id == -1) {
+        LOG_DEBUG("[GgufMetadataReader] No '" << kVocabKey << "' key in "
+                  << ggufPath);
+        gguf_free(ctx);
+        return false;
+    }
+
+    enum gguf_type type = gguf_get_kv_type(ctx, key_id);
+    if (type != GGUF_TYPE_ARRAY) {
+        LOG_DEBUG("[GgufMetadataReader] '" << kVocabKey
+                  << "' is not an array (type=" << static_cast<int>(type) << ")");
+        gguf_free(ctx);
+        return false;
+    }
+
+    enum gguf_type arr_type = gguf_get_arr_type(ctx, key_id);
+    if (arr_type != GGUF_TYPE_STRING) {
+        LOG_DEBUG("[GgufMetadataReader] '" << kVocabKey
+                  << "' array element type is not string (type="
+                  << static_cast<int>(arr_type) << ")");
+        gguf_free(ctx);
+        return false;
+    }
+
+    const size_t count = gguf_get_arr_n(ctx, key_id);
+    bool found = false;
+    for (size_t i = 0; i < count; ++i) {
+        const char* value = gguf_get_arr_str(ctx, key_id, static_cast<int64_t>(i));
+        if (value && token == value) {
+            found = true;
+            break;
+        }
+    }
+
+    gguf_free(ctx);
+    return found;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // extractString — Get string value from GGUF context by key
 // ─────────────────────────────────────────────────────────────────────────────
