@@ -208,6 +208,19 @@ private:
             pos_ += 4;
             return json(nullptr);
         }
+        // Also accept Python-style casing (True/False/None).
+        if (startsWithAt(pos_, "True")) {
+            pos_ += 4;
+            return json(true);
+        }
+        if (startsWithAt(pos_, "False")) {
+            pos_ += 5;
+            return json(false);
+        }
+        if (startsWithAt(pos_, "None")) {
+            pos_ += 4;
+            return json(nullptr);
+        }
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
             return parseNumber();
         }

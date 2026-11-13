@@ -32,6 +32,8 @@
 #include <string>
 #include <cstdlib>
 #include <cstring>
+#include <csignal>
+#include <cerrno>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sstream>
@@ -44,6 +46,21 @@
 using json = nlohmann::ordered_json;
 
 static int g_sock_fd = -1;
+
+// Set by the SIGTERM/SIGINT handler installed in main(). Checked by
+// read_message() when a blocking read() is interrupted (EINTR) so a signal
+// from any source (not just the parent's own IPC SHUTDOWN) falls through to
+// the bottom-of-main() cleanup (engine.reset()) instead of being killed
+// immediately via SIGTERM/SIGINT's default disposition.
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
+static void handleTermSignal(int /*signum*/) {
+    g_shutdown_requested = 1;
+}
+
+// Thrown by read_message() when g_shutdown_requested was observed on an
+// EINTR instead of a parsed message.
+struct ShutdownRequested {};
 
 // Prompt shared-memory region inherited from the parent (see
 // InferenceWorkerManager::startWorker() / writePromptToShm()). EXECUTE's
@@ -85,6 +102,14 @@ static json read_message() {
         }
 
         ssize_t n = ::read(g_sock_fd, chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR) {
+            // Interrupted by a signal, not EOF — previously conflated with
+            // "socket closed" below, causing an abrupt loop-exit that
+            // skipped the bottom-of-main() cleanup (engine.reset()) on any
+            // interrupting signal.
+            if (g_shutdown_requested) throw ShutdownRequested{};
+            continue;
+        }
         if (n <= 0) throw std::runtime_error("Socket closed (EOF)");
         g_read_buf.append(chunk, static_cast<size_t>(n));
     }
@@ -112,6 +137,14 @@ static std::string gen_id() {
 // main — command dispatch loop
 // ─────────────────────────────────────────────────────────────────────────────
 int main() {
+    // Ignore SIGPIPE — parent may close socket at any time.
+    ::signal(SIGPIPE, SIG_IGN);
+    // See g_shutdown_requested's declaration comment: lets a signal from
+    // any source fall through to the bottom-of-main() cleanup instead of
+    // being killed immediately via SIGTERM/SIGINT's default disposition.
+    ::signal(SIGTERM, handleTermSignal);
+    ::signal(SIGINT, handleTermSignal);
+
     const char* env = std::getenv("VLM_SOCKET_FD");
     if (!env) { LOG_ERROR("[vlm-worker] VLM_SOCKET_FD not set"); return 1; }
     g_sock_fd = std::stoi(env);
@@ -154,6 +187,10 @@ int main() {
     while (true) {
         json cmd;
         try { cmd = read_message(); }
+        catch (const ShutdownRequested&) {
+            LOG_INFO("[vlm-worker] Termination signal received — shutting down gracefully");
+            break;
+        }
         catch (const std::exception& e) {
             LOG_ERROR("[vlm-worker] Socket read error: " << e.what());
             break;

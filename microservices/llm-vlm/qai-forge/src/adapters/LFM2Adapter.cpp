@@ -149,6 +149,19 @@ private:
             pos_ += 4;
             return json(nullptr);
         }
+        // Also accept Python-style casing (True/False/None).
+        if (text_.compare(pos_, 4, "True") == 0) {
+            pos_ += 4;
+            return json(true);
+        }
+        if (text_.compare(pos_, 5, "False") == 0) {
+            pos_ += 5;
+            return json(false);
+        }
+        if (text_.compare(pos_, 4, "None") == 0) {
+            pos_ += 4;
+            return json(nullptr);
+        }
         if (c == '-' || std::isdigit(static_cast<unsigned char>(c))) {
             return parseNumber();
         }

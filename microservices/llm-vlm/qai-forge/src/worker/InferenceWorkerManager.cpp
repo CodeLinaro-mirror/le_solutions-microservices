@@ -135,6 +135,20 @@ void InferenceWorkerManager::ensureWorkerRunning(
     if (!current_model_id_.empty() && current_model_id_ != model_id) {
         LOG_INFO("[" << process_type_ << "Worker] Model switch: "
                  << current_model_id_ << " -> " << model_id);
+        // Send SHUTDOWN first so the worker gets a chance to perform its
+        // own graceful teardown (e.g. Hexagon DSP session release) before
+        // cleanupWorker() escalates to signals. Without this, a model
+        // switch skipped the graceful IPC path entirely and went straight
+        // to cleanupWorker()'s signal-based teardown.
+        if (sock_fd_ >= 0) {
+            try {
+                sendMessage(InferenceProtocol::createShutdownCommand());
+            } catch (...) {
+                // Best-effort — if the send fails the worker is likely
+                // already gone or the socket is broken; cleanupWorker()
+                // below will still reap/kill it as needed.
+            }
+        }
         cleanupWorker(false);
     }
 
@@ -359,6 +373,30 @@ void InferenceWorkerManager::startWorker(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// waitForExitNoSignal — poll waitpid(WNOHANG) without sending any signal,
+// giving the worker a chance to exit via its own graceful teardown (e.g.
+// after a SHUTDOWN IPC message). See cleanupWorker() for the full ordering
+// rationale.
+// ─────────────────────────────────────────────────────────────────────────────
+bool InferenceWorkerManager::waitForExitNoSignal(pid_t pid, int timeout_ms) {
+    if (pid <= 0) return true;
+    const int poll_interval_ms = 100;
+    int elapsed_ms = 0;
+    while (elapsed_ms < timeout_ms) {
+        int status = 0;
+        pid_t result = ::waitpid(pid, &status, WNOHANG);
+        if (result != 0) {
+            // result > 0: reaped the exited child. result < 0 (e.g. ECHILD):
+            // already reaped elsewhere — either way, it's gone.
+            return true;
+        }
+        ::usleep(poll_interval_ms * 1000);
+        elapsed_ms += poll_interval_ms;
+    }
+    return false;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // cleanupWorker
 // ─────────────────────────────────────────────────────────────────────────────
 void InferenceWorkerManager::cleanupWorker(bool force) {
@@ -390,16 +428,26 @@ void InferenceWorkerManager::cleanupWorker(bool force) {
         if (force) {
             ::kill(worker_pid_, SIGKILL);
         } else {
-            ::kill(worker_pid_, SIGTERM);
-            // Give it 5 seconds to exit gracefully
-            for (int i = 0; i < 50; ++i) {
-                int status;
-                pid_t result = ::waitpid(worker_pid_, &status, WNOHANG);
-                if (result != 0) break;
-                ::usleep(100000); // 100ms
+            // The caller (shutdown()/ensureWorkerRunning()'s model-switch
+            // branch) has already sent an IPC SHUTDOWN command before
+            // reaching here, giving the worker a chance to perform its own
+            // graceful teardown (e.g. Hexagon DSP session release via
+            // htp_iface_stop()/fastrpc_munmap()/dspqueue_close() —
+            // non-trivial, real FastRPC round-trips). Wait for that
+            // self-initiated exit FIRST, before sending any signal — SIGTERM's
+            // default disposition kills the process immediately on receipt
+            // (the worker previously had no handler installed), truncating
+            // that teardown mid-flight if sent too early.
+            bool exited = waitForExitNoSignal(worker_pid_, /*timeout_ms=*/5000);
+            if (!exited) {
+                LOG_WARN("[" << process_type_ << "Worker] PID " << worker_pid_
+                         << " did not exit within 5s of SHUTDOWN; sending SIGTERM");
+                ::kill(worker_pid_, SIGTERM);
+                exited = waitForExitNoSignal(worker_pid_, /*timeout_ms=*/2000);
             }
-            // Force kill if still running
-            if (isWorkerRunningLocked()) {
+            if (!exited && isWorkerRunningLocked()) {
+                LOG_WARN("[" << process_type_ << "Worker] PID " << worker_pid_
+                         << " still alive after SIGTERM; sending SIGKILL");
                 ::kill(worker_pid_, SIGKILL);
             }
         }

@@ -27,7 +27,7 @@ int httpStatusFor(GenAIErrorCode code) {
     return 500;  // unreachable: silences -Wreturn-type without a default: case
 }
 
-bool isServerFault(GenAIErrorCode code) {
+bool requiresBackendRecovery(GenAIErrorCode code) {
     switch (code) {
         case GenAIErrorCode::MODEL_NOT_FOUND:          return false;
         case GenAIErrorCode::CONTEXT_LENGTH_EXCEEDED:  return false;
@@ -41,7 +41,9 @@ bool isServerFault(GenAIErrorCode code) {
         case GenAIErrorCode::HARDWARE_UNAVAILABLE:     return true;
         case GenAIErrorCode::INVALID_REQUEST:          return false;
         case GenAIErrorCode::INTERNAL_ERROR:           return true;
-        case GenAIErrorCode::TOOL_CALL_PARSE_FAILED:   return true;
+        // Thrown after a successful generation — backend is healthy, no
+        // recovery needed (and forcing one risks a DSP re-mapping storm).
+        case GenAIErrorCode::TOOL_CALL_PARSE_FAILED:   return false;
         case GenAIErrorCode::REQUEST_CONFLICT:         return false;
         case GenAIErrorCode::RESPONSE_NOT_FOUND:       return false;
         case GenAIErrorCode::NOT_IMPLEMENTED:          return true;

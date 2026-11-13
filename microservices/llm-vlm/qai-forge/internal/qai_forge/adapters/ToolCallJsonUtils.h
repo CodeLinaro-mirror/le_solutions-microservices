@@ -27,9 +27,14 @@ std::size_t findBalancedJsonEnd(const std::string& text, std::size_t start);
 // if none is found.
 std::size_t findNextJsonStart(const std::string& text, std::size_t from = 0);
 
+// Replaces bare (unquoted) Python-style True/False/None with their JSON
+// equivalents true/false/null. Quote-aware — occurrences inside string
+// values are left untouched.
+std::string sanitizePythonLiterals(const std::string& text);
+
 // Parses `candidate` as JSON, applying best-effort repairs on failure
-// (markdown fence stripping, doubled-quote collapsing, trimming up to two
-// trailing extra closing delimiters). Throws if all attempts fail.
+// (fence stripping, doubled-quote collapsing, Python-literal sanitization,
+// trailing-closer trimming). Throws if all attempts fail.
 json parseJsonWithRepair(const std::string& candidate);
 
 // Non-throwing wrapper around parseJsonWithRepair().

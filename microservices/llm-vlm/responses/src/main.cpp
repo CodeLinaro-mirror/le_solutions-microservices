@@ -9,6 +9,7 @@
 #include "tools/DateTimeTool.h"
 #include "tools/CalculatorTool.h"
 #include "qai_forge/QaiForge.h"
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -17,6 +18,16 @@
 #include <utility>
 
 namespace {
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Graceful shutdown on SIGTERM/SIGINT — see QAIServe/src/main.cpp's
+// handleTerminationSignal() for the full rationale (PID-1-ignores-unhandled-
+// signals, worker-DSP-leak-on-hard-kill). drogon::app().quit() is
+// async-signal-safe (sets a flag + writes to a wakeup eventfd/pipe).
+// ─────────────────────────────────────────────────────────────────────────────
+void handleTerminationSignal(int /*signum*/) {
+    drogon::app().quit();
+}
 
 std::size_t parse_max_request_body_bytes() {
     constexpr std::size_t kMiB = 1024 * 1024;
@@ -49,6 +60,11 @@ std::size_t parse_max_request_body_bytes() {
 } // namespace
 
 int main() {
+    // Install the SIGTERM/SIGINT handler before anything else starts.
+    // See handleTerminationSignal()'s comment above for the full rationale.
+    ::signal(SIGTERM, handleTerminationSignal);
+    ::signal(SIGINT, handleTerminationSignal);
+
     // Step 1: Drop privileges before any threads or sockets are opened.
     // Discovers host GIDs for DSP/DMA devices, sets 0666 permissions on them,
     // deploys the fastrpc DSP config, and drops from root to the models-dir owner.

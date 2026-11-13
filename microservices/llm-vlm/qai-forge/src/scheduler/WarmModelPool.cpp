@@ -690,9 +690,31 @@ void WarmModelPool::stop(bool force) {
         event_thread_.join();
     }
 
-    for (ModelRuntime* runtime : runtimes) {
-        if (runtime) {
-            runtime->stop(force);
+    // Tear down every resident runtime's worker subprocess concurrently
+    // rather than serially. Each runtime->stop(force) call internally joins
+    // that runtime's own executor thread and (for generative backends like
+    // LlamaCppBackend) waits for the worker's graceful IPC-SHUTDOWN/signal
+    // escalation sequence, which can now take several seconds per model
+    // (see InferenceWorkerManager::cleanupWorker()'s wait-before-signal
+    // fix). With MAX_ACTIVE_MODELS > 1, doing this serially would multiply
+    // that latency by the number of resident models and risk exceeding the
+    // container runtime's stop_grace_period, causing it to fall back to
+    // SIGKILL and reintroducing the exact DSP-leak failure mode the
+    // graceful-wait fix was meant to solve. This loop does NOT hold mutex_
+    // while calling stop() (see the scope above), and each ModelRuntime
+    // has its own internal locking independent of other runtimes, so
+    // concurrent calls across different runtime instances are safe.
+    {
+        std::vector<std::thread> stop_threads;
+        stop_threads.reserve(runtimes.size());
+        for (ModelRuntime* runtime : runtimes) {
+            if (runtime) {
+                stop_threads.emplace_back(
+                    [runtime, force]() { runtime->stop(force); });
+            }
+        }
+        for (auto& t : stop_threads) {
+            t.join();
         }
     }
 

@@ -260,14 +260,15 @@ json Qwen3Adapter::parseToolCalls(const std::string& response_text,
     int idx = 0;
     for (auto it = begin; it != end; ++it, ++idx) {
         std::string call_json = (*it)[1].str();
-        try {
-            json call = json::parse(call_json);
+        json call;
+        if (ToolCallJsonUtils::tryParseJsonWithRepair(call_json, call)) {
             int call_idx = idx;
             if (!pushToolCall(call, tool_calls, call_idx)) {
                 LOG_WARN("[Qwen3Adapter] Ignoring malformed tool_call block");
             }
-        } catch (const std::exception& e) {
-            LOG_WARN("[Qwen3Adapter] Failed to parse tool_call: " << e.what());
+        } else {
+            LOG_WARN("[Qwen3Adapter] Failed to parse tool_call even after "
+                     "repair attempts");
         }
     }
 

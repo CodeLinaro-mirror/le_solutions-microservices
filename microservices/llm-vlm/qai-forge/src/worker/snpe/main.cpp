@@ -41,6 +41,8 @@
 #include <sys/select.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <csignal>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -56,6 +58,21 @@
 #include <unordered_map>
 
 using json = nlohmann::ordered_json;
+
+// Set by the SIGTERM/SIGINT handler installed in main(). Checked by
+// readMsg() when select() is interrupted (EINTR) so a signal from any
+// source (not just the parent's own IPC SHUTDOWN) falls through to
+// teardownAllModels() (engine + shm cleanup) instead of being killed
+// immediately via SIGTERM/SIGINT's default disposition.
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
+static void handleTermSignal(int /*signum*/) {
+    g_shutdown_requested = 1;
+}
+
+// Thrown by readMsg() when g_shutdown_requested was observed on an
+// interrupted select() instead of a parsed message.
+struct ShutdownRequested {};
 
 static constexpr size_t kShmAlign = 128;
 
@@ -137,6 +154,13 @@ static json readMsg() {
         fd_set fds; FD_ZERO(&fds); FD_SET(g_sock_fd, &fds);
         struct timeval tv{300, 0};
         int r = select(g_sock_fd + 1, &fds, nullptr, nullptr, &tv);
+        if (r < 0 && errno == EINTR) {
+            // Interrupted by a signal, not a real timeout/error — previously
+            // conflated with the fatal case below, which skipped
+            // teardownAllModels() on any interrupting signal.
+            if (g_shutdown_requested) throw ShutdownRequested{};
+            continue;
+        }
         if (r <= 0) { std::cerr << "[snpe-worker] read timeout/error\n"; throw WorkerExit{1}; }
 
         struct iovec iov;
@@ -305,6 +329,12 @@ static void teardownAllModels() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 int main() {
+    // See g_shutdown_requested's declaration comment: lets a signal from
+    // any source fall through to teardownAllModels() instead of being
+    // killed immediately via SIGTERM/SIGINT's default disposition.
+    ::signal(SIGTERM, handleTermSignal);
+    ::signal(SIGINT, handleTermSignal);
+
     const char* fd_env = std::getenv("CONV_SOCKET_FD");
     if (!fd_env) { std::cerr << "[snpe-worker] CONV_SOCKET_FD not set\n"; return 1; }
     g_sock_fd = std::atoi(fd_env);
@@ -313,7 +343,14 @@ int main() {
 
     try {
         while (true) {
-        json msg = readMsg();
+        json msg;
+        try {
+            msg = readMsg();
+        } catch (const ShutdownRequested&) {
+            std::cerr << "[snpe-worker] Termination signal received — shutting down gracefully\n";
+            teardownAllModels();
+            return 0;
+        }
         std::string type = msg.value("type", "");
 
         if (type == "SHUTDOWN") {

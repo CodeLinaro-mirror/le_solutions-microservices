@@ -179,27 +179,28 @@ json Qwen25Adapter::parseToolCalls(const std::string& response_text,
 
     for (auto it = begin; it != end; ++it) {
         std::string call_json = (*it)[1].str();
-        try {
-            json call = json::parse(call_json);
-            std::string name = call.value("name", "");
-            json arguments = call.value("arguments", json::object());
-
-            // Convert arguments to string if it's already an object
-            std::string args_str = arguments.is_string()
-                ? arguments.get<std::string>()
-                : arguments.dump();
-
-            tool_calls.push_back({
-                {"id", generateToolCallId()},
-                {"type", "function"},
-                {"function", {
-                    {"name", name},
-                    {"arguments", args_str}
-                }}
-            });
-        } catch (const std::exception& e) {
-            LOG_WARN("[Qwen25Adapter] Failed to parse tool_call: " << e.what());
+        json call;
+        if (!ToolCallJsonUtils::tryParseJsonWithRepair(call_json, call)) {
+            LOG_WARN("[Qwen25Adapter] Failed to parse tool_call even after "
+                     "repair attempts");
+            continue;
         }
+        std::string name = call.value("name", "");
+        json arguments = call.value("arguments", json::object());
+
+        // Convert arguments to string if it's already an object
+        std::string args_str = arguments.is_string()
+            ? arguments.get<std::string>()
+            : arguments.dump();
+
+        tool_calls.push_back({
+            {"id", generateToolCallId()},
+            {"type", "function"},
+            {"function", {
+                {"name", name},
+                {"arguments", args_str}
+            }}
+        });
     }
 
     // Schema-guided fallback: recover calls shaped according to the

@@ -111,6 +111,50 @@ binary (`src/worker/<name>/main.cpp`) that does, and communicate over IPC
 (`src/worker/InferenceWorkerManager.cpp`) is the shared base class most
 worker-management code should build on.
 
+### 4a. Your worker's `main()` MUST install SIGTERM/SIGINT handlers — not optional
+
+This is easy to skip with no build error and no obvious runtime symptom —
+only an occasional leaked native-SDK resource (e.g. a Hexagon DSP session
+never getting its graceful teardown) under specific timing. Every worker
+binary's `main()` must:
+
+1. Declare a `static volatile sig_atomic_t g_shutdown_requested = 0;` and a
+   `handleTermSignal(int)` that only sets it (signal handlers may only call
+   async-signal-safe functions).
+2. Install it: `::signal(SIGTERM, handleTermSignal); ::signal(SIGINT, handleTermSignal);`
+   (and `::signal(SIGPIPE, SIG_IGN);` since the parent may close the socket
+   at any time).
+3. In your blocking `read()`/`select()`-based IPC read loop, distinguish
+   `EINTR` from a genuine EOF/timeout/fatal error:
+   ```cpp
+   ssize_t n = ::read(g_sock_fd, chunk, sizeof(chunk));
+   if (n < 0 && errno == EINTR) {
+       if (g_shutdown_requested) throw ShutdownRequested{};
+       continue;
+   }
+   if (n <= 0) throw std::runtime_error("Socket closed (EOF)");
+   ```
+4. Catch `ShutdownRequested` in the main command-dispatch loop and fall
+   through to the SAME cleanup path your `SHUTDOWN` IPC command uses
+   (model/engine/session teardown) — not an abrupt `::_exit()`.
+
+**Why this matters**: without it, a signal delivered from any source other
+than the parent's own `SHUTDOWN` IPC message — a container runtime tearing
+down the PID namespace, an external supervisor, or the parent's own
+`InferenceWorkerManager::cleanupWorker()`/`PredictiveWorkerChannel` SIGTERM
+escalation after a timeout — kills the process immediately via SIGTERM's
+default (process-terminating) disposition, skipping your native SDK's
+destructors entirely. For Hexagon-DSP-backed engines this means the real
+FastRPC/session teardown (`htp_iface_stop()`, buffer `fastrpc_munmap()`,
+etc.) never runs, which can poison the next worker's session on respawn.
+See `src/worker/llamacpp/main.cpp` for the full reference implementation of
+this pattern (including the `ShutdownRequested` exception type and the
+`g_shutdown_requested`-checking read loop).
+
+**Verify**: send `SIGTERM` directly to the worker's PID (not through the
+parent) while it's idle AND while it's mid-`EXECUTE`, and confirm in logs
+that it reaches your teardown code path, not an immediate kill.
+
 ## 5. Wire up CMakeLists.txt
 
 In the top-level `CMakeLists.txt`:
@@ -124,6 +168,76 @@ In the top-level `CMakeLists.txt`:
 4. If your SDK requires its own include/lib path variables, declare
    `<NAME>_INCLUDE_PATH`/`<NAME>_LIB_PATH` cache variables following the
    `GENIE_INCLUDE_PATH`/`LLAMACPP_INCLUDE_PATH` pattern.
+
+## 5a. GenAIErrorCode classification — three independent decisions per error code
+
+Your orchestrator's `execute()`/`prepare()` and your backend's `generate()`
+`on_error` callback throw/surface `GenAIException(GenAIErrorCode, message)`
+(`include/qai_forge/InternalDTOs.h`). `qai_forge::errors::ErrorCodeMapping.
+{h,cpp}` is the **one place** that derives every transport- and
+scheduler-facing decision from a `GenAIErrorCode` — if you introduce a new
+code (or reuse an existing one in a new throw site), you must independently
+confirm all three of its exhaustive (no `default:`) switch decisions, not
+just add a case and move on:
+
+1. **`httpStatusFor(code)`** — the HTTP status for the OpenAI-compatible
+   wire envelope (400 client error, 500 internal, 502 upstream failure,
+   503 unavailable, etc).
+2. **`wireCodeFor(code)` / `errorTypeForHttpStatus(status)`** — the
+   OpenAI-style `error.code` string and its 4xx/5xx wire-type bucket.
+3. **`requiresBackendRecovery(code)`** — does this failure mean the
+   backend/worker is in a state that must be force-unloaded and respawned
+   before the next request, or is it still healthy and safe to reuse
+   immediately? **This is NOT derivable from (1) or (2)** — do not assume
+   "maps to 5xx" implies "backend needs recovery."
+
+**Real bug this caused**: `TOOL_CALL_PARSE_FAILED` maps to HTTP 502 (the
+model emitted something the orchestrator couldn't parse — reasonably
+framed as "our fault"). But it is thrown in `LlamaCppOrchestrator::
+execute()` (and identically in `GenieOrchestrator`/`LiteRTLMOrchestrator`)
+**only after** the worker subprocess already finished generation
+successfully and `backend.resetKvAsync()` was already issued — i.e. on an
+already-healthy, already-resetting backend. It was originally classified
+`requiresBackendRecovery() == true` "because it maps to a 5xx-ish status",
+which caused `ModelRuntime::shouldRecoverBackend()` to force-unload
+(`unloadBackend(force=true)`) a perfectly healthy worker on every
+malformed tool call. `force=true` means an immediate SIGKILL (no graceful
+IPC attempt — correctly so for genuine crash-recovery, where no IPC
+round-trip is safe once a worker's internal state may be corrupted), so
+the worker's native SDK destructors — including real Hexagon DSP FastRPC
+session teardown (`htp_iface_stop()`, buffer `fastrpc_munmap()`, etc.) —
+never ran. The kernel/driver was left to reclaim the dead process's DSP
+buffer mappings asynchronously, and the *next* worker's own
+`fastrpc_mmap()` calls on respawn collided with that still-settling state,
+producing a storm of hundreds of `fastrpc_mmap failed` retries and
+12-17 second latency spikes on the very next request. **The fix was a
+single line**: `requiresBackendRecovery(TOOL_CALL_PARSE_FAILED)` from
+`true` to `false`, with the rationale: *"Thrown after a successful
+generation — backend is healthy, no recovery needed (and forcing one
+risks a DSP re-mapping storm)."*
+
+**Checklist for any new/changed GenAIErrorCode**:
+- Is this error thrown before or after the backend/worker confirmed
+  successful completion of its unit of work (e.g. after
+  `on_done`/`resetKvAsync()` fired)? If after, the backend is healthy —
+  `requiresBackendRecovery()` should almost certainly be `false`.
+- Is this error thrown because the worker subprocess itself is confirmed
+  or suspected corrupted/crashed/unresponsive? If so, `true` is correct.
+- `requiresBackendRecovery()` is checked identically by
+  `scheduler::ModelRuntime::shouldRecoverBackend()` (generative) and
+  `scheduler::PredictiveModelRuntime::executorLoop()`'s catch block
+  (predictive) — verify the consequence in whichever call site(s) your
+  new code can actually reach.
+- If `true`, trace `ModelRuntime::unloadBackend(force=true)` →
+  `<Name>Backend::unloadModel(true)` →
+  `InferenceWorkerManager::terminateWorker(true)` and confirm you actually
+  want the immediate-SIGKILL, no-graceful-IPC consequence for this
+  specific error condition.
+
+**Verify**: grep for `requiresBackendRecovery(` call sites and confirm
+your new code's classification produces the intended behavior in both;
+reproduce the failure against a live backend and confirm via logs whether
+a force-unload + respawn occurs.
 
 ## 6. Bump the plugin ABI version
 

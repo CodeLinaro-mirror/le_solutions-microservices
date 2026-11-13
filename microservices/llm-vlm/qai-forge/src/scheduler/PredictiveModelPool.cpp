@@ -329,24 +329,55 @@ void PredictiveModelPool::stop(bool force) {
         event_thread_.join();
     }
 
+    // Collect runtime pointers (+ their RuntimeId, for error logging) while
+    // holding the lock, then release it before calling stop() on each —
+    // mirrors WarmModelPool::stop()'s pattern. This also lets the teardown
+    // calls below run concurrently instead of serially: each
+    // runtime->stop(force) can now take several seconds for generative
+    // backends like LlamaCppBackend after InferenceWorkerManager::
+    // cleanupWorker()'s wait-before-signal fix (which waits for the
+    // worker's own graceful IPC-SHUTDOWN/Hexagon-DSP teardown before
+    // escalating to signals). Running N resident models' teardown serially
+    // would multiply that latency by N and risk exceeding the container
+    // runtime's stop_grace_period under MAX_ACTIVE_MODELS > 1, causing a
+    // SIGKILL fallback that reintroduces the exact DSP-leak failure mode
+    // the graceful-wait fix was meant to solve.
+    std::vector<std::pair<qai_forge::execution::RuntimeId, PredictiveModelRuntime*>>
+        runtimes_to_stop;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         LOG_INFO("[PredictiveModelPool] Stopping pool (force=" << force
                  << ", active_models=" << runtimes_.size() << ")");
 
-        // Stop all runtimes
+        runtimes_to_stop.reserve(runtimes_.size());
         for (auto& [runtime_id, record] : runtimes_) {
-            try {
-                if (record.runtime) {
-                    record.runtime->stop(force);
-                }
-            } catch (const std::exception& e) {
-                LOG_ERROR("[PredictiveModelPool] Error stopping runtime for model '"
-                          << runtime_id.model_id << "' replica="
-                          << runtime_id.replica_id << ": " << e.what());
+            if (record.runtime) {
+                runtimes_to_stop.emplace_back(runtime_id, record.runtime.get());
             }
         }
+    }
 
+    {
+        std::vector<std::thread> stop_threads;
+        stop_threads.reserve(runtimes_to_stop.size());
+        for (auto& [runtime_id, runtime] : runtimes_to_stop) {
+            stop_threads.emplace_back([runtime, runtime_id, force]() {
+                try {
+                    runtime->stop(force);
+                } catch (const std::exception& e) {
+                    LOG_ERROR("[PredictiveModelPool] Error stopping runtime for model '"
+                              << runtime_id.model_id << "' replica="
+                              << runtime_id.replica_id << ": " << e.what());
+                }
+            });
+        }
+        for (auto& t : stop_threads) {
+            t.join();
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
         runtimes_.clear();
         replicas_by_model_.clear();
         started_ = false;

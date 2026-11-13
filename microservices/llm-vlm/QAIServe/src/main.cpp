@@ -19,10 +19,44 @@
 #include "admin/ModelAssetLock.h"
 #include <grpcpp/grpcpp.h>
 #include <cstdlib>
+#include <csignal>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Graceful shutdown on SIGTERM/SIGINT
+//
+// Without an explicit handler, this process (qaiserve, running as PID 1 of
+// its container's PID namespace per the Dockerfile's bare ENTRYPOINT with no
+// init wrapper) is IMMUNE to the default, process-terminating disposition of
+// SIGTERM/SIGINT (see `man 7 signal` — PID 1 ignores any signal for which it
+// has not installed a handler, except SIGKILL/SIGSTOP). Concretely, this
+// means `docker stop`/`docker compose down`/a Kubernetes pod termination
+// previously went completely unnoticed by this process until the
+// `stop_grace_period` expired and the container runtime escalated to
+// SIGKILL — at which point the process died instantly with NONE of the
+// cleanup below main()'s drogon::app()....run() call ever executing
+// (grpc_server->Shutdown(), QaiForge::shutdown() → every backend's graceful
+// worker unload, McpClientRegistry::disconnectAll()). That in turn means
+// every active llama.cpp/etc. worker subprocess was hard-killed by the
+// container runtime tearing down the whole PID namespace, bypassing
+// InferenceWorkerManager's own graceful IPC-SHUTDOWN protocol entirely and
+// reproducing the Hexagon-DSP-session-leak failure mode on every single
+// container stop/restart/rolling-deploy.
+//
+// drogon::app().quit() is the documented, safe way to stop a running Drogon
+// app from a signal handler: it ultimately calls trantor::EventLoop::quit(),
+// which only sets an internal flag and writes to a wakeup eventfd/pipe (via
+// write(), which is async-signal-safe) to unblock the event loop's
+// epoll_wait() — no locking, allocation, or other non-reentrant work happens
+// in the handler itself. Once quit() unblocks the loop, .run() below returns
+// on the main thread and the normal post-run() cleanup sequence executes.
+// ─────────────────────────────────────────────────────────────────────────────
+static void handleTerminationSignal(int /*signum*/) {
+    drogon::app().quit();
+}
 
 #ifdef QAISERVE_ENABLE_POSTPROCESS
 // Default postprocess plugins dirs, overridable via env vars. Built-ins now
@@ -36,6 +70,14 @@ static const char* kDefaultImsdkModulesDir = "/opt/imsdk/usr/lib/imsdk/qtimlpost
 #endif
 
 int main() {
+    // Install the SIGTERM/SIGINT handler before anything else starts (event
+    // loop, listeners, worker subprocesses) so there is no startup window
+    // during which a termination signal would still fall through to the
+    // default (ignored-for-PID-1 / process-killing-otherwise) disposition.
+    // See handleTerminationSignal()'s comment above for the full rationale.
+    ::signal(SIGTERM, handleTerminationSignal);
+    ::signal(SIGINT, handleTerminationSignal);
+
     // Step 1: Drop privileges before any threads or sockets are opened.
     // Discovers host GIDs for DSP/DMA devices, sets 0666 permissions on them,
     // deploys the fastrpc DSP config, and drops from root to the models-dir owner.

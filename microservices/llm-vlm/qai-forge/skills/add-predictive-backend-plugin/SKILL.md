@@ -42,6 +42,26 @@ Either way, the backend class itself talks to the worker over IPC via
 `memfd_create()`-backed zero-copy region. You generally reuse this existing
 shared infrastructure rather than reimplementing IPC/shm from scratch.
 
+### 1b. Your worker's `main()` MUST install SIGTERM/SIGINT handlers — not optional
+
+Same requirement as generative workers (see
+`add-generative-backend-plugin/SKILL.md` §4a for the full pattern/rationale)
+— every predictive worker binary's command-dispatch loop (`select()`-based
+in the QNN/SNPE/LiteRT/ONNX Runtime pattern) must distinguish an
+interrupted `select()`/`read()` (`EINTR`) from a genuine
+timeout/EOF/fatal error, and must install `SIGTERM`/`SIGINT` handlers that
+set a `g_shutdown_requested` flag rather than letting the signal's default
+disposition kill the process immediately. This is **not hypothetical** —
+all of `litert`, `onnxrt`, `qnn`, and `snpe`'s worker `main.cpp` files
+lacked this until a real audit found it; skipping it means `select()`
+returning `-1`/`EINTR` on any interrupting signal falls into the same
+fatal-error branch as a true timeout, so a signal that should trigger
+graceful `teardownAllModels()` (freeing every resident model's shared
+memory and native engine) instead can race with or skip that cleanup
+depending on the signal's default disposition. Verify by sending `SIGTERM`
+directly to the worker PID while at least one model is loaded, and
+confirming `teardownAllModels()` ran (not an abrupt process kill) via logs.
+
 ## 2. Write the plugin entry point
 
 New file `src/backend/plugins/<Name>PluginEntry.cpp`:

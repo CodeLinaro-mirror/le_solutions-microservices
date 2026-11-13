@@ -54,6 +54,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
+#include <cerrno>
 #include <fstream>
 #include <thread>
 #include <algorithm>
@@ -337,6 +338,22 @@ static size_t   g_prompt_shm_bytes = 0;
 static uint8_t* g_image_shm_ptr   = nullptr;
 static size_t   g_image_shm_bytes = 0;
 
+// Set (async-signal-safe: only writes a sig_atomic_t) by the SIGTERM handler
+// installed in main(). Checked by readMessage() when a blocking read() is
+// interrupted (EINTR) so a signal arriving from a source other than the
+// parent's own IPC SHUTDOWN message (e.g. a container runtime or external
+// supervisor killing this worker PID directly) still routes through the
+// same graceful cleanup path at the bottom of main() instead of being
+// terminated abruptly by SIGTERM's default (process-killing) disposition.
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
+static void handleTermSignal(int /*signum*/) {
+    // Signal handlers must only call async-signal-safe functions. Setting a
+    // sig_atomic_t is the one safe thing to do here — all real work happens
+    // later on the main thread once it observes this flag.
+    g_shutdown_requested = 1;
+}
+
 static void sendMessage(const json& msg) {
     // error_handler_t::replace: defense-in-depth against malformed UTF-8
     // slipping into a text field (see validateUtf8PrefixLen() below for the
@@ -378,6 +395,11 @@ static size_t validateUtf8PrefixLen(const std::string& text) {
     return len;
 }
 
+// Thrown by readMessage() when g_shutdown_requested was observed instead of
+// a parsed message, so the main loop can distinguish "time to shut down
+// gracefully" from a real protocol/IO error.
+struct ShutdownRequested {};
+
 static json readMessage() {
     static std::string read_buf;
     char chunk[65536];
@@ -390,8 +412,29 @@ static json readMessage() {
         }
 
         ssize_t n = ::read(g_sock_fd, chunk, sizeof(chunk));
-        if (n <= 0) {
-            // EOF — parent closed socket
+        if (n < 0) {
+            if (errno == EINTR) {
+                // Interrupted by a signal (not necessarily SIGTERM) — not
+                // EOF. Previously this branch was folded into `n <= 0` and
+                // treated identically to a real EOF, causing an abrupt
+                // ::_exit(0) that skipped the cleanup block at the bottom of
+                // main() (mtmd_free/chat_templates.reset()/llama_free/
+                // llama_model_free) on ANY interrupting signal.
+                if (g_shutdown_requested) {
+                    throw ShutdownRequested{};
+                }
+                continue;
+            }
+            // Genuine read() error (not EINTR, not EOF) — fatal, as before.
+            ::_exit(1);
+        }
+        if (n == 0) {
+            // True EOF — parent closed the socket. This remains an
+            // immediate, abrupt exit: the parent is gone, so there is no
+            // socket left to report a clean SHUTDOWN handshake over, and no
+            // further IPC is possible. (Hexagon DSP teardown via the normal
+            // cleanup block still can't run in this path, same as before
+            // this fix — the parent-closed-socket case is unchanged.)
             ::_exit(0);
         }
         read_buf.append(chunk, static_cast<size_t>(n));
@@ -1056,6 +1099,22 @@ int main() {
     // Ignore SIGPIPE — parent may close socket at any time
     ::signal(SIGPIPE, SIG_IGN);
 
+    // Install a SIGTERM handler so a signal arriving from ANY source (the
+    // parent's own cleanupWorker() escalation after a SHUTDOWN IPC message
+    // goes unacknowledged in time, a container runtime tearing down the
+    // whole PID namespace, or an external supervisor/orchestration layer
+    // killing this PID directly) sets g_shutdown_requested instead of
+    // terminating the process immediately via SIGTERM's default
+    // disposition. This lets the main loop fall through to the existing
+    // cleanup block at the bottom of main() (mtmd_free/chat_templates.reset()
+    // /llama_free/llama_model_free), which in turn lets ggml-hexagon's
+    // backend-unregister path run its real (non-trivial) Hexagon DSP
+    // session teardown — see InferenceWorkerManager::cleanupWorker()'s
+    // comments for the full rationale. SIGINT is handled the same way for
+    // interactive/debug use (e.g. Ctrl-C).
+    ::signal(SIGTERM, handleTermSignal);
+    ::signal(SIGINT, handleTermSignal);
+
     // llama.cpp's own logging (LLAMA_LOG_*/LOG_DBG macros) is independent of
     // QAIServe's LOG_LEVEL — it defaults to a threshold that hides the
     // per-backend buffer-size lines (load_tensors:, llama_kv_cache:,
@@ -1159,8 +1218,25 @@ int main() {
         json cmd;
         try {
             cmd = readMessage();
+        } catch (const ShutdownRequested&) {
+            // SIGTERM/SIGINT observed while blocked in read() (EINTR) —
+            // fall through to the same cleanup block used by an explicit
+            // "SHUTDOWN" IPC command, rather than exiting abruptly. This is
+            // what lets a signal delivered from outside the parent's own
+            // IPC protocol (container runtime, external supervisor, etc.)
+            // still allow ggml-hexagon's DSP session teardown to run.
+            LOG_INFO("[LlamaCppWorker] Termination signal received — shutting down gracefully");
+            break;
         } catch (const std::exception& e) {
             LOG_ERROR("[LlamaCppWorker] Read error: " << e.what());
+            break;
+        }
+
+        // A termination signal may have arrived between readMessage() calls
+        // (e.g. right after processing a command, before the next blocking
+        // read begins) — check explicitly so it isn't missed.
+        if (g_shutdown_requested) {
+            LOG_INFO("[LlamaCppWorker] Termination signal received — shutting down gracefully");
             break;
         }
 

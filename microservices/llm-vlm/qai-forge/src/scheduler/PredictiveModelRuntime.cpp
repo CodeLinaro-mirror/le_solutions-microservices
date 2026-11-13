@@ -583,7 +583,7 @@ void PredictiveModelRuntime::executorLoop() {
                       << " status=" << qai_forge::errors::httpStatusFor(error.code)
                       << " error=" << error.message);
             if (state() != ModelRuntimeState::Failed) {
-                if (qai_forge::errors::isServerFault(error.code)) recoverBackend();
+                if (qai_forge::errors::requiresBackendRecovery(error.code)) recoverBackend();
                 else setState(ModelRuntimeState::Idle);
             }
             clear_running();

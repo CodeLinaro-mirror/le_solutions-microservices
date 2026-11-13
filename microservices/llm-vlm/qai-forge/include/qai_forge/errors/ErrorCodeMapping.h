@@ -31,13 +31,13 @@ namespace qai_forge::errors {
 // here is a compile error (-Wswitch).
 int httpStatusFor(GenAIErrorCode code);
 
-// True for codes representing a failure on our side (backend crash, OOM,
-// hardware fault, internal bug) as opposed to a client mistake (bad request,
-// not found, timeout). Schedulers use this to decide whether to recover a
-// backend — a domain-level decision that must not be read off an HTTP status,
-// so it gets its own exhaustive (no default:) switch rather than deriving
-// from httpStatusFor() >= 500.
-bool isServerFault(GenAIErrorCode code);
+// True if this error means the backend must be force-unloaded and
+// respawned (crash, OOM, hardware fault) rather than left running. Not a
+// "whose fault" classification — e.g. TOOL_CALL_PARSE_FAILED happens after
+// a successful generation and must return false, since the backend is
+// still healthy. Own exhaustive switch (no default:), not derived from
+// httpStatusFor() >= 500.
+bool requiresBackendRecovery(GenAIErrorCode code);
 
 // OpenAI-compatible wire "error.code" string, e.g. "context_length_exceeded".
 const char* wireCodeFor(GenAIErrorCode code);

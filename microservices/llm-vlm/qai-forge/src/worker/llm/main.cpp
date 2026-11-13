@@ -31,6 +31,7 @@
 #include "qai_forge/utils/Logger.h"
 #include <nlohmann/json.hpp>
 #include <unistd.h>
+#include <csignal>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +55,21 @@ static int g_sock_fd = -1;
 static std::mutex g_write_mutex;
 static std::atomic<bool> g_shutdown{false};
 
+// Set by the SIGTERM/SIGINT handler installed in main(). Checked by
+// read_message() on EINTR so a signal from any source (not just the
+// parent's IPC SHUTDOWN) falls through to the bottom-of-main() cleanup
+// (lane teardown -> LlmEngine destruction) instead of SIGTERM's default
+// process-killing disposition skipping it entirely.
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
+static void handleTermSignal(int /*signum*/) {
+    g_shutdown_requested = 1;
+}
+
+// Thrown by read_message() when g_shutdown_requested was observed on an
+// EINTR instead of a parsed message.
+struct ShutdownRequested {};
+
 static void send_message(const json& msg) {
     const std::string line = msg.dump() + "\n";
     std::lock_guard<std::mutex> lock(g_write_mutex);
@@ -76,6 +92,13 @@ static json read_message() {
             return json::parse(line);
         }
         const ssize_t n = ::read(g_sock_fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) {
+            // Interrupted by a signal, not EOF — previously conflated with
+            // "socket closed" below, causing an abrupt exit that skipped
+            // the bottom-of-main() cleanup on any interrupting signal.
+            if (g_shutdown_requested) throw ShutdownRequested{};
+            continue;
+        }
         if (n <= 0) throw std::runtime_error("Socket closed");
         g_read_buf.append(buf, static_cast<size_t>(n));
     }
@@ -450,6 +473,13 @@ static void stopSweepThread() {
 }
 
 int main() {
+    ::signal(SIGPIPE, SIG_IGN);
+    // See g_shutdown_requested's declaration comment: lets a signal from
+    // any source fall through to the cleanup block below instead of being
+    // killed immediately via SIGTERM/SIGINT's default disposition.
+    ::signal(SIGTERM, handleTermSignal);
+    ::signal(SIGINT, handleTermSignal);
+
     const char* socket_fd = std::getenv("LLM_SOCKET_FD");
     if (!socket_fd) return 1;
     g_sock_fd = std::stoi(socket_fd);
@@ -458,6 +488,10 @@ int main() {
     while (!g_shutdown.load()) {
         json cmd;
         try { cmd = read_message(); }
+        catch (const ShutdownRequested&) {
+            LOG_INFO("[llmWorker] Termination signal received — shutting down gracefully");
+            break;
+        }
         catch (...) { break; }
 
         const std::string type = cmd.value("type", "");

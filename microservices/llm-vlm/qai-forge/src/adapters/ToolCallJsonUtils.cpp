@@ -103,6 +103,71 @@ std::string collapseDoubledQuotesAroundKeys(const std::string& text) {
 
 }  // namespace
 
+std::string sanitizePythonLiterals(const std::string& text) {
+    std::string result;
+    result.reserve(text.size());
+
+    bool in_string = false;
+    bool escaped = false;
+
+    auto isIdentChar = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+
+    std::size_t i = 0;
+    while (i < text.size()) {
+        char c = text[i];
+
+        if (in_string) {
+            result.push_back(c);
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            ++i;
+            continue;
+        }
+
+        if (c == '"') {
+            in_string = true;
+            result.push_back(c);
+            ++i;
+            continue;
+        }
+
+        // Bare True/False/None, bounded by non-identifier chars.
+        const bool left_boundary_ok =
+            (i == 0) || !isIdentChar(text[i - 1]);
+
+        if (left_boundary_ok && text.compare(i, 4, "True") == 0 &&
+            (i + 4 >= text.size() || !isIdentChar(text[i + 4]))) {
+            result += "true";
+            i += 4;
+            continue;
+        }
+        if (left_boundary_ok && text.compare(i, 5, "False") == 0 &&
+            (i + 5 >= text.size() || !isIdentChar(text[i + 5]))) {
+            result += "false";
+            i += 5;
+            continue;
+        }
+        if (left_boundary_ok && text.compare(i, 4, "None") == 0 &&
+            (i + 4 >= text.size() || !isIdentChar(text[i + 4]))) {
+            result += "null";
+            i += 4;
+            continue;
+        }
+
+        result.push_back(c);
+        ++i;
+    }
+
+    return result;
+}
+
 json parseJsonWithRepair(const std::string& candidate) {
     // Attempt 1: parse as-is.
     try {
@@ -121,6 +186,14 @@ json parseJsonWithRepair(const std::string& candidate) {
 
     // Attempt 3: collapse doubled quotes around keys.
     repaired = collapseDoubledQuotesAroundKeys(repaired);
+    try {
+        return json::parse(repaired);
+    } catch (...) {
+        // fall through
+    }
+
+    // Attempt 3.5: sanitize bare Python-style True/False/None literals.
+    repaired = sanitizePythonLiterals(repaired);
     try {
         return json::parse(repaired);
     } catch (...) {

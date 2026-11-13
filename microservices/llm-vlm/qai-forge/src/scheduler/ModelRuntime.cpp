@@ -89,7 +89,7 @@ const char* stateToString(ModelRuntimeState state) {
 }
 
 bool shouldRecoverBackend(const GenAIException& error) {
-    return qai_forge::errors::isServerFault(error.code);
+    return qai_forge::errors::requiresBackendRecovery(error.code);
 }
 
 // After any worker subprocess teardown (load failure or eviction), the DSP

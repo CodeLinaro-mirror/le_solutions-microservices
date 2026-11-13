@@ -90,6 +90,21 @@ static std::string getStringOrDefault(const json& obj,
 
 static int g_sock_fd = -1;
 
+// Set by the SIGTERM/SIGINT handler installed in main(). Checked by
+// readMessage() when a blocking read() is interrupted (EINTR) so a signal
+// from any source (not just the parent's own IPC SHUTDOWN) falls through
+// to the bottom-of-main() cleanup (engine/settings teardown) instead of
+// being killed immediately via SIGTERM/SIGINT's default disposition.
+static volatile sig_atomic_t g_shutdown_requested = 0;
+
+static void handleTermSignal(int /*signum*/) {
+    g_shutdown_requested = 1;
+}
+
+// Thrown by readMessage() when g_shutdown_requested was observed on an
+// EINTR instead of a parsed message.
+struct ShutdownRequested {};
+
 static void sendMessage(const json& msg) {
     std::string line = msg.dump() + "\n";
     ssize_t written = ::write(g_sock_fd, line.c_str(), line.size());
@@ -111,6 +126,14 @@ static json readMessage() {
         }
 
         ssize_t n = ::read(g_sock_fd, chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR) {
+            // Interrupted by a signal, not EOF — previously conflated with
+            // "parent closed socket" below, causing an abrupt ::_exit(0)
+            // that skipped the bottom-of-main() cleanup on any interrupting
+            // signal.
+            if (g_shutdown_requested) throw ShutdownRequested{};
+            continue;
+        }
         if (n <= 0) {
             // EOF — parent closed socket
             ::_exit(0);
@@ -805,6 +828,12 @@ int main() {
     // Ignore SIGPIPE — parent may close socket at any time
     ::signal(SIGPIPE, SIG_IGN);
 
+    // See g_shutdown_requested's declaration comment: lets a signal from
+    // any source fall through to the bottom-of-main() cleanup instead of
+    // being killed immediately via SIGTERM/SIGINT's default disposition.
+    ::signal(SIGTERM, handleTermSignal);
+    ::signal(SIGINT, handleTermSignal);
+
     // Get socket FD from environment (set by InferenceWorkerManager::startWorker)
     const char* sock_fd_env = std::getenv("LLM_SOCKET_FD");
     if (!sock_fd_env) {
@@ -889,6 +918,9 @@ int main() {
         json cmd;
         try {
             cmd = readMessage();
+        } catch (const ShutdownRequested&) {
+            LOG_INFO("[LiteRTLMWorker] Termination signal received — shutting down gracefully");
+            break;
         } catch (const std::exception& e) {
             LOG_ERROR("[LiteRTLMWorker] Read error: " << e.what());
             break;

@@ -431,6 +431,16 @@ private:
     void cleanupWorker(bool force = false);
 
     /**
+     * Poll waitpid(WNOHANG) on `pid` every 100ms until it exits or
+     * `timeout_ms` elapses, WITHOUT sending any signal. Returns true if the
+     * process exited (and has been reaped) within the timeout window, false
+     * otherwise. Used by cleanupWorker() to give the worker a chance to
+     * exit on its own (after a prior SHUTDOWN IPC message or SIGTERM) before
+     * escalating to the next, more forceful step.
+     */
+    static bool waitForExitNoSignal(pid_t pid, int timeout_ms);
+
+    /**
      * Non-locking liveness check — caller must already hold the exclusive
      * lifecycle lock.
      * kill(pid, 0) alone can't tell a live process apart from a zombie: an

@@ -73,6 +73,45 @@ Adding/fixing an adapter does nothing if the orchestrator never calls
 orchestrator and confirm it actually calls
 `parseToolCalls()`/`toolCallStartMarker()` before trusting a new adapter.
 
+### Known gotcha: models emit Python-casing literals inside otherwise-valid tool-call JSON
+
+Models frequently emit `True`/`False`/`None` (Python literal casing)
+instead of the required JSON `true`/`false`/`null` inside an otherwise
+well-formed tool-call payload — e.g.
+`{"upsell_eligible": False, "allergen_check": null}`. This is a real,
+observed failure mode (confirmed live against `LFM2.5-1.2B-Instruct`),
+not a hypothetical edge case, and `nlohmann::json::parse()` throws
+`parse_error.101` on it with no recovery.
+
+**If your adapter's `parseToolCalls()` routes through
+`ToolCallJsonUtils::tryParseJsonWithRepair()`/`parseJsonWithRepair()`**
+(shared JSON extraction/repair helpers in
+`internal/qai_forge/adapters/ToolCallJsonUtils.h` /
+`src/adapters/ToolCallJsonUtils.cpp`), you get this for free — a
+`sanitizePythonLiterals()` repair pass (quote-aware, word-boundary-aware
+rewrite of bare `True`/`False`/`None`, never touching characters inside
+quoted JSON string values) is wired into `parseJsonWithRepair()`'s repair
+chain. Confirm your adapter's tagged-call parse path (e.g. a `<tool_call>`
+tag scan) calls this shared utility rather than `json::parse()` directly —
+see the fix applied to `Qwen3Adapter.cpp`/`Qwen25Adapter.cpp` for the exact
+before/after.
+
+**If your adapter uses a custom non-JSON grammar instead** (e.g.
+`LFM2Adapter`'s `name(key=value)` Python-call-style parser, or
+`GemmaAdapter`'s `call: name{key: value}` parser) — these never call into
+`ToolCallJsonUtils` at all, so the shared repair chain does **not** cover
+them automatically. You must add the three literal branches directly
+alongside your parser's existing lowercase `true`/`false`/`null` checks,
+e.g.:
+```cpp
+if (text_.compare(pos_, 4, "True") == 0) { pos_ += 4; return json(true); }
+if (text_.compare(pos_, 5, "False") == 0) { pos_ += 5; return json(false); }
+if (text_.compare(pos_, 4, "None") == 0) { pos_ += 4; return json(nullptr); }
+```
+matching your parser's existing idiom. Do not assume "my adapter has its
+own parser so this doesn't apply to me" — it applies to every adapter that
+parses model-emitted literal values, JSON-based or not.
+
 ## Thinking / reasoning support
 
 `ModelAdapter` has:
