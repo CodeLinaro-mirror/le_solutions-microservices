@@ -4,21 +4,15 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # docker-compose.yaml — QAIServe unified inference server
 #
-# Architecture:
-#   - Stage 0 (LiteRT_builder): ubuntu:22.04 AMD64 — cross-compiles LiteRT for AArch64
-#   - Stage 1 (builder):        debian:bookworm-slim ARM64 — builds all C++ targets
-#   - Stage 2 (stager):         debian:bookworm-slim ARM64 — cherry-picks runtime .so files
-#   - Stage 3 (runtime):        gcr.io/distroless/cc-debian12 ARM64 — minimal runtime image
+# Build stages: LiteRT_builder (cross-compile LiteRT) -> builder (all C++
+# targets) -> stager (cherry-pick runtime .so) -> runtime (distroless).
 #
 # Build context: llm-vlm/  (parent directory)
-# Usage:
-#   cd llm-vlm/
-#   docker compose -f QAIServe/docker-compose.yaml up --build
+#   cd llm-vlm/ && docker compose -f QAIServe/docker-compose.yaml up --build
 # ─────────────────────────────────────────────────────────────────────────────
 
 services:
 
-  # ── Runtime service ──────────────────────────────────────────────────────────
   qaiserve-service:
     platform: ${TARGET_ARCH:-linux/arm64}
     image: qaiserve-server:latest
@@ -35,37 +29,28 @@ services:
         - BUILD_LITERT_LM=${BUILD_LITERT_LM:-ON}
         - BUILD_LLAMACPP=${BUILD_LLAMACPP:-ON}
         - BUILD_GENIE=true
-        # Predictive-AI backends (QNN context-binary, SNPE DLC, LiteRT
-        # .tflite-with-NPU-dispatch). Default ON to preserve this image's
-        # historical "all backends" behavior; override e.g.
-        # BUILD_QNN=OFF to build a smaller/GenIE-only image.
+        # Predictive-AI backends — default ON; set OFF for a smaller/GenIE-only image.
         - BUILD_QNN=${BUILD_QNN:-ON}
         - BUILD_SNPE=${BUILD_SNPE:-ON}
         - BUILD_LITERT=${BUILD_LITERT:-ON}
-        # Reusable qai-forge extensions (postprocessing, pipelines/ensembles).
-        # See ../qai-forge/extensions/{postprocess,pipelines}/.
+        # qai-forge extensions — see ../qai-forge/extensions/{postprocess,pipelines}/.
         - QAISERVE_ENABLE_POSTPROCESS=${QAISERVE_ENABLE_POSTPROCESS:-ON}
         - QAISERVE_ENABLE_PIPELINES=${QAISERVE_ENABLE_PIPELINES:-ON}
-        # Bazel concurrency for the LiteRT / LiteRT-LM stages. Low by default
-        # because the Bazel server JVM deadlocks under QEMU-user emulation when
-        # building for arm64 on an x86 host; set BAZEL_JOBS=$(nproc) on a native
-        # aarch64 builder.
+        # Low by default — Bazel deadlocks under QEMU; raise on a native aarch64 builder.
         - BAZEL_JOBS=${BAZEL_JOBS:-4}
     ports:
       - "${QAISERVE_PORT:-9002}:${QAISERVE_PORT:-9002}"
       - "${GRPC_SERVER_PORT:-50051}:${GRPC_SERVER_PORT:-50051}"
 
-    # DSP/DMA device access — GIDs are detected dynamically at startup
+    # DSP/DMA device access — GIDs detected dynamically at startup
     devices:
       - /dev/dma_heap/system
       - /dev/fastrpc-cdsp
       - /dev/fastrpc-cdsp1
 
-    # Required capabilities for DSP access and resource limit management
     cap_add:
       - SYS_RESOURCE
 
-    # Memory limits
     ulimits:
       memlock:
         soft: -1
@@ -92,35 +77,20 @@ services:
       - GRPC_SERVER_PORT=${GRPC_SERVER_PORT:-50051}
       - GENAI_MODELS_DIR=/mnt/work/models
       - POSTPROC_PLUGINS_DIR=/mnt/work/plugins
-      # IMSDK-bridged postprocess modules — no-op if this directory is
-      # missing/empty, so leaving it at the default is safe on platforms
-      # without IMSDK installed. Mount IMSDK's own module directory at
-      # this same path (see the volumes: section below) to activate it.
+      # IMSDK-bridged postprocess — no-op unless IMSDK is mounted (see volumes: below)
       - IMSDK_POSTPROCESS_MODULES_DIR=${IMSDK_POSTPROCESS_MODULES_DIR:-/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules}
       - ADSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
       - CDSP_LIBRARY_PATH=/usr/lib/rfsa/adsp
       - QAISERVE_MAX_BODY_SIZE=${QAISERVE_MAX_BODY_SIZE:-16777216}
 
-      # Admin model management — set QAISERVE_ADMIN_TOKEN to enable /admin/models/*
-      # (unset ⇒ all admin endpoints return 403).
+      # Admin API token — unset disables all /admin/models/* endpoints (403)
       - QAISERVE_ADMIN_TOKEN=${QAISERVE_ADMIN_TOKEN:-}
-      # HuggingFace access token for GenieX SDK downloads of gated repos
-      # (e.g. Google Gemma) — required whenever `source:geniex` pulls a
-      # repo whose HF page shows "You need to agree to share your contact
-      # information...". The account that owns this token must have
-      # already accepted the repo's license on huggingface.co.
+      # HuggingFace token for GenieX gated-repo downloads (e.g. Gemma)
       - GENIEX_HFTOKEN=${GENIEX_HFTOKEN:-}
-
-      # Client shared memory — set QAISERVE_ALLOW_CLIENT_SHM=1 to enable
-      # /v2/systemsharedmemory and shm-referenced /infer, /generate inputs
-      # (unset ⇒ all shm endpoints/params return an error). Requires the
-      # /dev/shm bind mount below so shm_open() by key resolves to the same
-      # tmpfs on both the client and this container.
+      # Client shared memory — unset disables /v2/systemsharedmemory + shm-referenced inputs
       - QAISERVE_ALLOW_CLIENT_SHM=${QAISERVE_ALLOW_CLIENT_SHM:-}
 
-      # Generative AI workers (GenIE — LLM + VLM)
-      - GENAI_WORKER_BINARY=/usr/bin/genai-inference-worker
-      - GENAI_VLM_WORKER_BINARY=/usr/bin/genai-vlm-inference-worker
+      # Scheduler tunables (worker binary/library paths are Dockerfile ENV defaults, not here)
       - GENAI_CONTEXT_CAPPING=${GENAI_CONTEXT_CAPPING:-1024}
       - MAX_ACTIVE_MODELS=${MAX_ACTIVE_MODELS:-3}
       - MODEL_IDLE_TIMEOUT_SECONDS=${MODEL_IDLE_TIMEOUT_SECONDS:-300}
@@ -132,49 +102,24 @@ services:
       - MAX_REPLICAS_PER_MODEL=${MAX_REPLICAS_PER_MODEL:-1}
       - MAX_PRIORITY_DRIVEN_REPLICAS_PER_MODEL=${MAX_PRIORITY_DRIVEN_REPLICAS_PER_MODEL:-0}
 
-      # QNN Predictive AI worker
-      - QNN_WORKER_BINARY=/usr/bin/qnn-inference-worker
-      - QNN_BACKEND_LIB=/usr/lib/libQnnHtp.so
-      - QNN_SYS_LIB=/usr/lib/libQnnSystem.so
-
-      # SNPE Predictive AI worker
-      - SNPE_WORKER_BINARY=/usr/bin/snpe-inference-worker
       - SNPE_DELEGATE=${SNPE_DELEGATE:-dsp}
-
-      # LiteRT Predictive AI worker
-      - LITERT_WORKER_BINARY=/usr/bin/litert-inference-worker
-      - LITERT_DISPATCH_DIR=/usr/lib
-      - LITERT_COMPILER_PLUGIN_DIR=/usr/lib
       - LITERT_HW_ACCELERATORS=${LITERT_HW_ACCELERATORS:-5}
 
-      # LiteRT-LM generative AI worker (LLM inference via LiteRT-LM on Qualcomm NPU).
       # LITERT_LM_BACKEND=cpu|gpu|npu explicitly to override.
-      - LITERT_LM_WORKER_BINARY=/usr/bin/litert-lm-inference-worker
       - LITERT_LM_DISPATCH_LIB_DIR=${LITERT_LM_DISPATCH_LIB_DIR:-/usr/lib}
 
-      # Directory PluginLoader scans at startup for qaiforge_plugin_*.so
-      # files (RuntimePluginRegistry) — GenIE/LiteRT-LM/llama.cpp/QNN/SNPE/
-      # LiteRT backend implementations. Override to point at a custom
-      # plugin directory (e.g. a bind-mounted volume) without rebuilding.
+      # Plugin .so scan directory (RuntimePluginRegistry) — override for a bind-mounted set
       - QAI_FORGE_PLUGIN_DIR=${QAI_FORGE_PLUGIN_DIR:-/usr/lib/qai-forge/plugins}
 
     volumes:
-      # fastrpc reads the device model name from this file to select the
-      # correct DSP library path from hexagon-dsp-binaries.yaml
+      # fastrpc device-model lookup for hexagon-dsp-binaries.yaml
       - /sys/firmware/devicetree/base/model:/run/device-model:ro
-      # Qualcomm platform config directory — the C++ binary copies
-      # /etc/fastrpc/hexagon-dsp-binaries.yaml into conf.d/ at startup
       - /usr/share/qcom:/usr/share/qcom
       # Model bundles directory
       - ${GENAI_MODEL_DIR:-/etc/models/}:/mnt/work/models/
-      # Client-supplied postprocess plugins (.so) directory — mounted read-only;
+      # Client-supplied postprocess plugins (read-only)
       - ${POSTPROC_PLUGINS_DIR:-/etc/postproc_plugins/}:/mnt/work/plugins/:ro
-      # Optional: IMSDK-installed postprocess modules, bridged automatically
-      # at startup if present (see IMSDK_POSTPROCESS_MODULES_DIR above).
-      # Uncomment and point at the host's IMSDK module install directory to
-      # enable this on a platform where IMSDK is installed.
+      # Optional: uncomment to bridge IMSDK-installed postprocess modules
       # - /opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules:/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules:ro
-      # Shared with same-host clients so POSIX named shared memory
-      # (shm_open by key) resolves to the same tmpfs instance on both sides —
-      # required for the /v2/systemsharedmemory zero-copy tensor extension.
+      # Shared tmpfs for /v2/systemsharedmemory zero-copy tensors
       - /dev/shm:/dev/shm
