@@ -17,6 +17,10 @@ pkg_check_modules(GST_VIDEO
 pkg_check_modules(GST_WEBRTC
   REQUIRED gstreamer-webrtc-1.0>=${GST_VERSION_REQUIRED})
 
+# main.c calls gst_sdp_message_*; libgstsdp must be on the link line explicitly
+pkg_check_modules(GST_SDP
+  REQUIRED gstreamer-sdp-1.0>=${GST_VERSION_REQUIRED})
+
 pkg_check_modules(JSON_GLIB REQUIRED json-glib-1.0)
 
 # Check for libsoup version
@@ -55,6 +59,7 @@ target_link_libraries(${GST_EXAMPLE_BIN} PRIVATE
   ${GST_VIDEO_LIBRARIES}
   ${JSON_GLIB_LIBRARIES}
   ${GST_WEBRTC_LIBRARIES}
+  ${GST_SDP_LIBRARIES}
 )
 
 if(GST_SOUP3)
