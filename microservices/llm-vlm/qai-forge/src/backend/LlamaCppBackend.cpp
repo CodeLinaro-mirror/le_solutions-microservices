@@ -327,6 +327,17 @@ void LlamaCppBackend::generateStructured(
         enable_thinking);
 }
 
+void LlamaCppBackend::decide(
+    const std::string& event_id,
+    const std::string& session_id,
+    const DecisionInferenceRequest& decision,
+    std::function<void(const IPCDoneEvent&)> on_done,
+    std::function<void(const IPCErrorEvent&)> on_error) {
+    worker().executeDecisionRequest(
+        event_id, session_id, decision,
+        std::move(on_done), std::move(on_error));
+}
+
 // -----------------------------------------------------------------------------
 // KV cache operations — RESET is the only meaningful one (MVP: no save/restore)
 // -----------------------------------------------------------------------------

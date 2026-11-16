@@ -94,6 +94,12 @@ RuntimePair BackendFactory::createRuntimePair(const std::string& model_id) {
     pair.backend = createGenerativeBackend(model_config->runtime);
     pair.orchestrator = createGenerativeOrchestrator(model_config->runtime);
 
+    // Disable unsupported capabilities on the adapter without changing the plugin ABI.
+    if (model_config->model_type == "decision") {
+        pair.orchestrator->overrideCapabilities(
+            {/*supports_post_turn=*/false, /*requires_conversation_memory=*/false});
+    }
+
     return pair;
 }
 

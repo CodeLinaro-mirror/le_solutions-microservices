@@ -5,6 +5,7 @@
 
 #include "qai_forge/worker/InferenceProtocol.h"
 #include "qai_forge/InternalDTOs.h"
+#include "qai_forge/decision/DecisionInference.h"
 #include "qai_forge/utils/MediaUtils.h"
 #include "qai_forge/utils/ThreadPool.h"
 #include <string>
@@ -194,6 +195,13 @@ public:
                                   ErrorCallback on_error,
                                   const std::vector<qai_forge::media::MediaItem>& media,
                                   bool enable_thinking = true);
+
+    // Forwards a decision payload; this command returns DONE or ERROR, not TOKEN.
+    void executeDecisionRequest(const std::string& event_id,
+                                const std::string& session_id,
+                                const DecisionInferenceRequest& decision,
+                                DoneCallback on_done,
+                                ErrorCallback on_error);
 
     /**
      * Send a RESET command and wait for the matching READY response.

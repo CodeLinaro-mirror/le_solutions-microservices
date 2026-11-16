@@ -21,6 +21,8 @@ namespace scheduler {
 struct GenerativeCallbacks {
     std::function<void(const StreamChunk&)> on_token;
     std::function<void(const StandardResponse&)> on_complete;
+    std::function<void(const DecisionInferenceResult&)>
+        on_decision_complete;
     std::function<void(const GenAIException&)> on_error;
     std::function<void()> on_cancelled;
 };
@@ -36,7 +38,7 @@ struct GenerativeJob {
     std::string session_id;
     std::string tool_chain_id;
     // Retained so a queued turn can be prepared for a replacement replica.
-    CreateChatCompletionRequest original_request;
+    InferenceRequest original_request;
     std::atomic<bool> needs_reprepare{false};
     std::optional<MemoryTurnCommitToken> memory_turn;
     // The memory snapshot this job's prepare() call was given, carried

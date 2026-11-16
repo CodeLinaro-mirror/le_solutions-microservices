@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
+#include "qai_forge/orchestration/IDecisionOrchestrator.h"
 
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/MediaUtils.h"
@@ -152,11 +153,23 @@ private:
 
 OrchestratorAdapter::OrchestratorAdapter(
     std::shared_ptr<qai_forge::IGenerativeOrchestrator> impl)
-    : impl_(std::move(impl)) {}
+    : impl_(std::move(impl)),
+      decision_impl_(dynamic_cast<IDecisionOrchestrator*>(impl_.get())) {}
 
 void OrchestratorAdapter::attachMemoryCoordinator(
     std::shared_ptr<scheduler::ConversationMemoryCoordinator> coordinator) {
     coordinator_ = std::move(coordinator);
+}
+
+void OrchestratorAdapter::overrideCapabilities(
+    qai_forge::OrchestratorCapabilities capabilities) {
+    capabilities_override_ = capabilities;
+}
+
+qai_forge::OrchestratorCapabilities OrchestratorAdapter::capabilities() const {
+    return capabilities_override_
+        ? *capabilities_override_
+        : impl_->capabilities();
 }
 
 scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
@@ -166,12 +179,22 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
         ? context.job_id
         : context.execution_session_id;
 
-    if (qai_forge::media::MediaUtils::containsInputAudio(
-            context.request.messages) &&
-        !ModelConfigManager::getInstance().supportsAudio(context.request.model)) {
+    if (std::holds_alternative<DecisionInferenceRequest>(context.request) &&
+        !decision_impl_) {
         throw GenAIException(
-            GenAIErrorCode::UNSUPPORTED_MODALITY,
-            "Model '" + context.request.model + "' does not support audio input.");
+            GenAIErrorCode::NOT_IMPLEMENTED,
+            "The selected runtime does not support decision inference.");
+    }
+
+    if (const auto* generation = std::get_if<CreateChatCompletionRequest>(
+            &context.request)) {
+        if (qai_forge::media::MediaUtils::containsInputAudio(
+                generation->messages) &&
+            !ModelConfigManager::getInstance().supportsAudio(generation->model)) {
+            throw GenAIException(
+                GenAIErrorCode::UNSUPPORTED_MODALITY,
+                "Model '" + generation->model + "' does not support audio input.");
+        }
     }
 
     // Begin the conversation-memory turn (if the caller opted into
@@ -183,7 +206,7 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
     scheduler::GenieMemoryState initial_memory;
     const bool wants_memory = context.caller.conversation.has_value() &&
         coordinator_ &&
-        impl_->capabilities().requires_conversation_memory;
+        capabilities().requires_conversation_memory;
     if (wants_memory) {
         scheduler::MemoryTurnStartResult turn_result =
             coordinator_->beginTurn(context.caller.conversation.value());
@@ -198,12 +221,22 @@ scheduler::GenerativeJobPtr OrchestratorAdapter::createJob(
         initial_memory = turn_result.memory.value_or(scheduler::GenieMemoryState{});
     }
 
-    const qai_forge::ConversationMemorySnapshot memory_snapshot =
-        toPublicSnapshot(initial_memory);
-
     std::unique_ptr<qai_forge::PreparedGenerationState> prepared_state;
     try {
-        prepared_state = impl_->prepare(context.request, memory_snapshot, session_id);
+        prepared_state = std::visit(
+            [this, &initial_memory, &session_id](const auto& request)
+                -> std::unique_ptr<qai_forge::PreparedGenerationState> {
+                using Request = std::decay_t<decltype(request)>;
+                if constexpr (std::is_same_v<
+                                  Request, CreateChatCompletionRequest>) {
+                    return impl_->prepare(
+                        request, toPublicSnapshot(initial_memory), session_id);
+                } else {
+                    // Decisions are stateless and need no generation preparation.
+                    return nullptr;
+                }
+            },
+            context.request);
     } catch (...) {
         if (memory_turn.has_value()) {
             coordinator_->abortTurn(
@@ -268,8 +301,17 @@ void OrchestratorAdapter::prepareMigratedJob(
         return;
     }
 
+    if (std::holds_alternative<DecisionInferenceRequest>(job.original_request)) {
+        // The normalized request contains everything needed after migration.
+        job.prepared_state.reset();
+        job.needs_reprepare.store(false, std::memory_order_release);
+        return;
+    }
+
+    const auto& request = std::get<CreateChatCompletionRequest>(
+        job.original_request);
     auto prepared = impl_->prepare(
-        job.original_request,
+        request,
         toPublicSnapshot(job.initial_memory_state),
         job.session_id);
     if (!prepared) {
@@ -281,15 +323,30 @@ void OrchestratorAdapter::prepareMigratedJob(
     job.needs_reprepare.store(false, std::memory_order_release);
 }
 
-StandardResponse OrchestratorAdapter::execute(
+InferenceResult OrchestratorAdapter::execute(
     scheduler::GenerativeJob& job,
     BackendAdapter& backend) const {
+    const bool streaming = static_cast<bool>(job.callbacks.on_token);
+
+    if (const auto* decision_request =
+            std::get_if<DecisionInferenceRequest>(
+                &job.original_request)) {
+        if (streaming) {
+            throw GenAIException(
+                GenAIErrorCode::INVALID_REQUEST,
+                "Decision inference does not support streaming.");
+        }
+        const DecisionExecutionInfo info{
+            job.model_id, job.session_id, job.response_id};
+        return decision_impl_->executeDecision(
+            info, *decision_request, backend.publicBackend());
+    }
+
     if (!job.prepared_state) {
         throw std::runtime_error(
             "OrchestratorAdapter received a job with no prepared state");
     }
 
-    const bool streaming = static_cast<bool>(job.callbacks.on_token);
     const qai_forge::GenerationJobInfo info = toJobInfo(job, streaming);
 
     // Forward streaming callbacks directly — IGenerativeOrchestrator::
@@ -334,7 +391,7 @@ std::unique_ptr<PostTurnWork> OrchestratorAdapter::createPostTurnTask(
     if (!job.memory_turn.has_value() ||
         job.skip_post_turn_summarization ||
         !job.prepared_state ||
-        !impl_->capabilities().supports_post_turn) {
+        !capabilities().supports_post_turn) {
         if (job.memory_turn.has_value() && coordinator_) {
             coordinator_->completeStructural(job.memory_turn.value());
         }

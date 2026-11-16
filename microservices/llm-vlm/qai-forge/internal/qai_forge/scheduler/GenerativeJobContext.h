@@ -5,6 +5,7 @@
 
 #include "qai_forge/QaiForge.h"
 #include "qai_forge/RuntimePriority.h"
+#include "qai_forge/decision/DecisionInference.h"
 
 #include <string>
 
@@ -27,7 +28,7 @@ enum class JobKind {
 struct GenerativeJobContext {
     std::string job_id;
     std::string model_id;
-    CreateChatCompletionRequest request;
+    InferenceRequest request;
     qai_forge::GenerateOptions caller;
     std::string execution_session_id;
 

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "qai_forge/backend/BackendAdapter.h"
+#include "qai_forge/decision/DecisionInference.h"
 #include "qai_forge/orchestration/IGenerativeOrchestrator.h"
 #include "qai_forge/scheduler/ConversationMemoryCoordinator.h"
 #include "qai_forge/scheduler/GenerativeJob.h"
@@ -11,6 +12,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+
+class IDecisionOrchestrator;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PostTurnWork — opaque deferred-work handle.
@@ -89,13 +92,19 @@ public:
     void attachMemoryCoordinator(
         std::shared_ptr<scheduler::ConversationMemoryCoordinator> coordinator);
 
+    // Masks unsupported runtime capabilities without changing the plugin ABI.
+    void overrideCapabilities(qai_forge::OrchestratorCapabilities capabilities);
+
+    // Apply runtime overrides while preserving plugin defaults.
+    qai_forge::OrchestratorCapabilities capabilities() const;
+
     scheduler::GenerativeJobPtr createJob(
         scheduler::GenerativeJobContext context,
         scheduler::GenerativeCallbacks callbacks) const;
 
     void prepareMigratedJob(scheduler::GenerativeJob& job) const;
 
-    StandardResponse execute(
+    InferenceResult execute(
         scheduler::GenerativeJob& job,
         BackendAdapter& backend) const;
 
@@ -110,5 +119,8 @@ public:
 
 private:
     std::shared_ptr<qai_forge::IGenerativeOrchestrator> impl_;
+    // impl_ owns the object referenced here.
+    IDecisionOrchestrator* decision_impl_ = nullptr;
     std::shared_ptr<scheduler::ConversationMemoryCoordinator> coordinator_;
+    std::optional<qai_forge::OrchestratorCapabilities> capabilities_override_;
 };

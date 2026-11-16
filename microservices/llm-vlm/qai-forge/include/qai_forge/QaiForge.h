@@ -4,6 +4,7 @@
 #pragma once
 
 #include "qai_forge/InternalDTOs.h"
+#include "qai_forge/DecisionDTOs.h"
 #include "qai_forge/dto/TensorDTOs.h"
 #include <functional>
 #include <memory>
@@ -21,6 +22,10 @@
 //   infer()                        → predictive models (classification,
 //                                    detection, segmentation)
 //                                    via the internal inference scheduler
+//   decide()                       → decision models ("System One") — scores
+//                                    caller-supplied options in one forward
+//                                    pass, via the same generative scheduler
+//                                    path as generate()
 //
 // Future modalities (stubs — not yet implemented):
 //   transcribe()   → audio-to-text (ASR)
@@ -173,6 +178,13 @@ public:
      * std::move; to keep using a request afterwards, copy it explicitly.
      */
     TensorInferenceResponse infer(TensorInferenceRequest&& request);
+
+    // ── Decision models ("System One") ─────────────────────────────────────────
+
+    /** Scores fixed options in one pass and returns ordered answers.
+     * Throws GenAIException for unsupported models or inference errors.
+     */
+    DecisionResponse decide(DecisionRequest request);
 
     // ── Future modalities (not yet implemented) ───────────────────────────────
     //

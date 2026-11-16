@@ -50,6 +50,35 @@ struct ActiveRequestGuard {
 private:
     std::atomic<int>& count_;
 };
+
+const char* decisionTypeName(qai_forge::DecisionQuestionType type) {
+    switch (type) {
+        case qai_forge::DecisionQuestionType::Choice: return "choice";
+        case qai_forge::DecisionQuestionType::Score: return "score";
+        case qai_forge::DecisionQuestionType::Noul: return "noul";
+    }
+    return "";
+}
+
+json decisionRequestToWire(
+    const DecisionInferenceRequest& inference) {
+    json payload;
+    payload["state"] = inference.request.state;
+    payload["media_indices"] = inference.media_indices;
+
+    json questions = json::object();
+    for (const auto& question : inference.request.questions) {
+        json item;
+        item["type"] = decisionTypeName(question.type);
+        item["instructions"] = question.instructions;
+        if (!question.option_descriptions.is_null()) {
+            item["criteria"] = question.option_descriptions;
+        }
+        questions[question.name] = std::move(item);
+    }
+    payload["questions"] = std::move(questions);
+    return payload;
+}
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -999,6 +1028,41 @@ void InferenceWorkerManager::executeStructuredRequest(
         execute_cmd["media_refs"] = media_refs;
     }
     sendExecuteAndStream(execute_cmd, event_id, on_token, on_done, on_error);
+}
+
+void InferenceWorkerManager::executeDecisionRequest(
+    const std::string& event_id,
+    const std::string& session_id,
+    const DecisionInferenceRequest& decision,
+    DoneCallback on_done,
+    ErrorCallback on_error) {
+    waitForPendingReset(session_id);
+
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    ActiveRequestGuard active_guard{active_request_count_};
+
+    json media_refs;
+    if (!decision.media.empty()) {
+        try {
+            media_refs = writeMediaToShm(decision.media);
+        } catch (const std::exception& e) {
+            IPCErrorEvent error;
+            error.event_id = event_id;
+            error.session_id = session_id;
+            error.message = e.what();
+            error.code = "media_too_large";
+            on_error(error);
+            return;
+        }
+    }
+
+    json decision_cmd = InferenceProtocol::createDecisionCommand(
+        event_id, decisionRequestToWire(decision), session_id);
+    if (!media_refs.empty()) {
+        decision_cmd["media_refs"] = std::move(media_refs);
+    }
+    // Decision commands return DONE/ERROR and never emit TOKEN events.
+    sendExecuteAndStream(decision_cmd, event_id, TokenCallback{}, on_done, on_error);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

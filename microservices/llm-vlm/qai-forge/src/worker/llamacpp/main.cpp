@@ -59,6 +59,7 @@
 #include <thread>
 #include <algorithm>
 #include <iterator>
+#include <memory>
 #include <unordered_set>
 #include <utility>
 
@@ -83,6 +84,9 @@
 #include "mtmd-helper.h"
 #endif
 
+// Handles one-pass decision scoring via POST /v1/systemone.
+#include "decision/DecisionExec.h"
+
 using json = nlohmann::ordered_json;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -100,12 +104,7 @@ using json = nlohmann::ordered_json;
 
 namespace {
 
-struct MediaRefView {
-    std::size_t index = 0;
-    std::string kind;
-    const uint8_t* data = nullptr;
-    std::size_t len = 0;
-};
+using MediaRefView = qai_forge::llamacpp_decision::DecisionMediaRef;
 
 bool resolveMediaRefs(const json& refs,
                       const uint8_t* shared_memory,
@@ -488,6 +487,9 @@ struct LlamaCppSession {
 #endif
 
     bool loaded = false;
+
+    // Initialized on first use; failures are retried rather than cached.
+    std::unique_ptr<qai_forge::llamacpp_decision::DecisionTypeInfo> decision_type;
 };
 
 static bool sessionSupportsImage(const LlamaCppSession& sess) {
@@ -1080,6 +1082,79 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     sendReady("", sessionSupportsImage(sess), sessionSupportsAudio(sess));
 }
 
+// Scores each decision question in one forward pass per variant.
+
+static qai_forge::llamacpp_decision::DecisionTypeInfo& ensureDecisionType(LlamaCppSession& sess) {
+    if (!sess.decision_type) {
+        sess.decision_type = std::make_unique<qai_forge::llamacpp_decision::DecisionTypeInfo>(
+            qai_forge::llamacpp_decision::initDecisionType(sess.model, sess.vocab));
+    }
+    return *sess.decision_type;
+}
+
+static void handleDecision(LlamaCppSession& sess, const json& cmd) {
+    using namespace qai_forge::llamacpp_decision;
+
+    std::string event_id = cmd.value("event_id", "");
+
+    if (!sess.loaded || !sess.ctx) {
+        sendError(event_id, "Model not loaded");
+        sendReady();
+        return;
+    }
+
+    try {
+        const DecisionTypeInfo& info = ensureDecisionType(sess);
+
+        json decision = cmd.value("decision", json::object());
+        std::vector<DecisionQuestionSpec> questions = parseDecisionQuestions(info, decision);
+        json state = parseDecisionState(info, decision);
+
+        std::vector<MediaRefView> media_refs;
+        std::string media_error;
+        const json media_refs_json = cmd.value("media_refs", json::array());
+        if (!resolveMediaRefs(media_refs_json, g_image_shm_ptr,
+                              g_image_shm_bytes, media_refs, media_error)) {
+            throw std::invalid_argument(media_error);
+        }
+        validateDecisionMedia(info, decision, media_refs);
+
+        DecisionExecContext exec;
+        exec.ctx = sess.ctx;
+        exec.model = sess.model;
+        exec.vocab = sess.vocab;
+#ifdef QAI_FORGE_LLAMACPP_MTMD
+        exec.mtmd_ctx = sess.mtmd_ctx;
+#endif
+
+        long long input_tokens = 0;
+        json decision_payload =
+            executeDecisionRequest(exec, info, questions, state, decision,
+                                   media_refs, input_tokens);
+
+        json done_msg = {
+            {"type", "DONE"},
+            {"event_id", event_id},
+            {"finish_reason", "stop"},
+            {"prompt_positions", input_tokens},
+            {"text_positions", input_tokens},
+            {"image_positions", 0},
+            {"audio_positions", 0},
+            {"completion_tokens", 0},
+            {"decision_payload", decision_payload.dump()}
+        };
+        sendMessage(done_msg);
+    } catch (const DecisionNotImplemented& e) {
+        sendError(event_id, e.what(), "not_implemented");
+    } catch (const std::invalid_argument& e) {
+        sendError(event_id, e.what(), "invalid_request");
+    } catch (const std::exception& e) {
+        sendError(event_id, e.what());
+    }
+
+    sendReady("", sessionSupportsImage(sess), sessionSupportsAudio(sess));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // handleReset — clear the KV cache and send READY
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1244,6 +1319,8 @@ int main() {
 
         if (type == "EXECUTE") {
             handleExecute(sess, cmd);
+        } else if (type == "DECISION") {
+            handleDecision(sess, cmd);
         } else if (type == "RESET") {
             handleReset(sess, cmd);
         } else if (type == "SHUTDOWN") {

@@ -42,6 +42,9 @@ struct IPCDoneEvent {
     int image_positions = 0;
     int audio_positions = 0;
     int completion_tokens = 0;
+
+    // Present only on DONE events for decision requests.
+    std::string decision_payload;
 };
 
 struct IPCErrorEvent {

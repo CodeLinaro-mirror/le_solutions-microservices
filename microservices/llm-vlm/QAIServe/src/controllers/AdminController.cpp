@@ -218,6 +218,11 @@ json modelSummaryJson(const ModelConfig& m, bool include_config_file = false) {
         entry["supports_thinking"]  = m.supports_thinking;
         entry["supports_streaming"] = m.supports_streaming;
         entry["context_size"]       = m.context_size;
+    } else if (m.model_type == "decision") {
+        entry["context_size"]  = m.context_size;
+        entry["decision_type"] = m.decision_type;
+        entry["supports_vision"] = m.supports_vision;
+        entry["supports_audio"] = m.supports_audio;
     }
     if (include_config_file) entry["config_file"] = m.config_file;
     return entry;

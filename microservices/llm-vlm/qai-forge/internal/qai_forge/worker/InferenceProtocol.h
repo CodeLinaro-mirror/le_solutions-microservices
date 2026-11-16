@@ -57,6 +57,9 @@ namespace CommandType {
     constexpr const char* ABORT         = "ABORT";
     constexpr const char* SHUTDOWN      = "SHUTDOWN";
     constexpr const char* CLEAR_SESSION = "CLEAR_SESSION";
+
+    // Decision requests return DONE/ERROR, never streamed TOKEN events.
+    constexpr const char* DECISION      = "DECISION";
 }
 // ── Response types (Worker → Server) ─────────────────────────────────────────
 namespace ResponseType {
@@ -259,6 +262,18 @@ public:
         return cmd;
     }
 
+    // Sends the prebuilt payload; the worker returns DONE or ERROR, not TOKEN.
+    static json createDecisionCommand(const std::string& event_id,
+                                       const json& decision,
+                                       const std::string& session_id = "") {
+        return {
+            {"type", CommandType::DECISION},
+            {"event_id", event_id},
+            {"session_id", session_id},
+            {"decision", decision}
+        };
+    }
+
     // ── Response parsers ──────────────────────────────────────────────────────
 
     static IPCReadyEvent parseReady(const json& msg) {
@@ -285,7 +300,8 @@ public:
             msg.value("text_positions", 0),
             msg.value("image_positions", 0),
             msg.value("audio_positions", 0),
-            msg.value("completion_tokens", 0)
+            msg.value("completion_tokens", 0),
+            msg.value("decision_payload", "")
         };
     }
 

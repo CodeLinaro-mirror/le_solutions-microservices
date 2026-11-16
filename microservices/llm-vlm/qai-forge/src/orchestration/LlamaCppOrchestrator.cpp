@@ -6,9 +6,11 @@
 #include "qai_forge/orchestration/LlamaCppOrchestrator.h"
 #include "qai_forge/adapters/ModelAdapterFactory.h"
 #include "qai_forge/backend/LlamaCppBackend.h"
+#include "qai_forge/decision/DecisionResultFormatter.h"
 #include "qai_forge/managers/MetricsManager.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/reasoning/ReasoningRouter.h"
+#include "qai_forge/utils/AudioUtils.h"
 #include "qai_forge/utils/ImageUtils.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/utils/MediaUtils.h"
@@ -582,6 +584,64 @@ StandardResponse LlamaCppOrchestrator::execute(
     }
 
     return response;
+}
+
+// Scores decision requests in one pass; results arrive in the DONE event.
+DecisionInferenceResult
+LlamaCppOrchestrator::executeDecision(
+    const DecisionExecutionInfo& info,
+    const DecisionInferenceRequest& request,
+    qai_forge::IGenerativeBackend& backend) const {
+    auto* llama_backend = dynamic_cast<LlamaCppBackend*>(&backend);
+    if (!llama_backend) {
+        throw std::runtime_error(
+            "LlamaCppOrchestrator requires LlamaCppBackend");
+    }
+
+    bool inference_error = false;
+    std::string error_message;
+    std::string error_code;
+    IPCDoneEvent done_event;
+
+    llama_backend->decide(
+        info.response_id,
+        info.session_id,
+        request,
+        [&](const IPCDoneEvent& done) {
+            done_event = done;
+        },
+        [&](const IPCErrorEvent& error) {
+            inference_error = true;
+            error_message = error.message;
+            error_code = error.code;
+        });
+
+    backend.resetKvAsync();
+    if (inference_error) {
+        GenAIErrorCode code = GenAIErrorCode::INFERENCE_FAILED;
+        if (error_code == "invalid_request") {
+            code = GenAIErrorCode::INVALID_REQUEST;
+        } else if (error_code == "not_implemented") {
+            code = GenAIErrorCode::NOT_IMPLEMENTED;
+        }
+        throw GenAIException(
+            code, "llama.cpp decision inference failed: " + error_message);
+    }
+
+    try {
+        const auto worker_result =
+            parseDecisionWorkerResult(
+                done_event.decision_payload);
+        return formatDecisionResult(
+            worker_result,
+            request,
+            info.model_id,
+            done_event.prompt_positions);
+    } catch (const std::exception& e) {
+        throw GenAIException(
+            GenAIErrorCode::INFERENCE_FAILED,
+            std::string("llama.cpp decision inference failed: ") + e.what());
+    }
 }
 
 std::optional<qai_forge::ConversationMemorySnapshot>

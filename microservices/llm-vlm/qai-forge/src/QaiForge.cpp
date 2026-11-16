@@ -4,6 +4,8 @@
 #include "qai_forge/QaiForge.h"
 
 #include "qai_forge/backend/BackendFactory.h"
+#include "qai_forge/decision/DecisionInference.h"
+#include "qai_forge/decision/DecisionRequestNormalizer.h"
 #include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/plugin/PluginLoader.h"
 #include "qai_forge/plugin/PluginRegistry.h"
@@ -192,26 +194,34 @@ GenAIException submitErrorToException(const scheduler::SubmitResult& result) {
     return GenAIException(code, message);
 }
 
-void validateSchedulableOrThrow(const CreateChatCompletionRequest& request,
-                                const char* request_kind) {
-    if (request.model.empty()) {
+// Shared by the generative path (generate()/generateStream()) and the
+// decision path (decide()) — both schedule through the same generative pool,
+// so both need the same empty/unregistered/runtime-supported checks. Only
+// the model_type direction differs, so that check is layered on separately
+// by each caller below.
+void validateModelRegisteredOrThrow(const std::string& model,
+                                   const char* request_kind) {
+    if (model.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
             "Request cannot be scheduled: request model is empty");
     }
 
     auto& config_manager = ModelConfigManager::getInstance();
-    if (!config_manager.validateModel(request.model)) {
+    if (!config_manager.validateModel(model)) {
         LOG_WARN("[QaiForge] " << request_kind
-                 << " request rejected: model=" << request.model
+                 << " request rejected: model=" << model
                  << " reason=\"model is not registered\"");
         throw GenAIException(
             GenAIErrorCode::MODEL_NOT_FOUND,
-            "Model '" + request.model +
+            "Model '" + model +
                 "' not found. Check the model registry for available models.");
     }
+}
 
-    const std::string runtime = config_manager.getRuntime(request.model);
+void validateRuntimeSchedulableOrThrow(const std::string& model) {
+    auto& config_manager = ModelConfigManager::getInstance();
+    const std::string runtime = config_manager.getRuntime(model);
     const nlohmann::ordered_json supported_runtimes =
         BackendFactory::supportedRuntimes();
     const nlohmann::ordered_json& generative_runtimes =
@@ -228,6 +238,56 @@ void validateSchedulableOrThrow(const CreateChatCompletionRequest& request,
             GenAIErrorCode::INVALID_REQUEST,
             "Request cannot be scheduled: runtime '" + runtime +
                 "' is not supported by the scheduler");
+    }
+}
+
+void validateCommonSchedulableOrThrow(const std::string& model,
+                                      const char* request_kind,
+                                      bool model_already_registered = false) {
+    if (model_already_registered) {
+        if (model.empty()) {
+            throw GenAIException(
+                GenAIErrorCode::INVALID_REQUEST,
+                "Request cannot be scheduled: request model is empty");
+        }
+    } else {
+        validateModelRegisteredOrThrow(model, request_kind);
+    }
+    validateRuntimeSchedulableOrThrow(model);
+}
+
+void validateSchedulableOrThrow(const CreateChatCompletionRequest& request,
+                                const char* request_kind) {
+    validateCommonSchedulableOrThrow(request.model, request_kind);
+
+    auto& config_manager = ModelConfigManager::getInstance();
+    if (config_manager.getModelType(request.model) == "decision") {
+        throw GenAIException(
+            GenAIErrorCode::INVALID_REQUEST,
+            "Model '" + request.model +
+                "' is a decision model and cannot be used with generative "
+                "inference APIs. Use the decision API (POST /v1/systemone) instead.");
+    }
+}
+
+// Mirror of validateSchedulableOrThrow(), for decide()'s own use of the
+// shared checks — rejects every model_type except "decision" instead of
+// rejecting "decision" specifically.
+void validateDecisionSchedulableOrThrow(const std::string& model,
+                                        const char* request_kind,
+                                        bool model_already_registered = false) {
+    validateCommonSchedulableOrThrow(
+        model, request_kind, model_already_registered);
+
+    auto& config_manager = ModelConfigManager::getInstance();
+    const std::string model_type = config_manager.getModelType(model);
+    if (model_type != "decision") {
+        throw GenAIException(
+            GenAIErrorCode::INVALID_REQUEST,
+            "Model '" + model +
+                "' is not a decision model (model_type='" + model_type +
+                "'). Decision requests require a model whose GGUF header "
+                "declares <architecture>.decision.type.");
     }
 }
 
@@ -248,6 +308,16 @@ bool responseHasToolCalls(const StandardResponse& response) {
     return response.finish_reason == "tool_calls" &&
            response.tool_calls.has_value() &&
            !response.tool_calls.value().empty();
+}
+
+DecisionResponse toDecisionResponse(
+    const DecisionInferenceResult& response) {
+    DecisionResponse result;
+    result.model = response.model;
+    result.input_tokens = response.input_tokens;
+    result.output_tokens = response.output_tokens;
+    result.answers = response.answers;
+    return result;
 }
 
 } // namespace
@@ -435,6 +505,73 @@ struct QaiForge::Impl {
         return future.get();
     }
 
+    DecisionResponse decide(DecisionRequest request) {
+        // Preserve HTTP's early 404 behavior without a controller registry check.
+        const bool model_is_registered = !request.model.empty();
+        if (model_is_registered) {
+            validateModelRegisteredOrThrow(request.model, "Decision");
+        }
+        auto normalized = normalizeDecisionRequest(std::move(request));
+        validateDecisionSchedulableOrThrow(
+            normalized.request.model, "Decision",
+            /*model_already_registered=*/model_is_registered);
+        scheduler::GenerativeJobContext context =
+            prepareDecisionContext(std::move(normalized));
+
+        auto promise = std::make_shared<
+            std::promise<DecisionInferenceResult>>();
+        auto future = promise->get_future();
+        auto callback_mutex = std::make_shared<std::mutex>();
+        auto completed = std::make_shared<bool>(false);
+
+        scheduler::GenerativeCallbacks callbacks;
+        callbacks.on_decision_complete =
+            [promise, callback_mutex, completed, job_id = context.job_id](
+                const DecisionInferenceResult& response) {
+                LOG_INFO("[QaiForge] Decision request completed: job=" << job_id);
+                setPromiseOnce(
+                    promise,
+                    callback_mutex,
+                    completed,
+                    [&response](std::promise<DecisionInferenceResult>& value) {
+                        value.set_value(response);
+                    });
+            };
+        callbacks.on_error =
+            [promise, callback_mutex, completed, job_id = context.job_id](
+                const GenAIException& error) {
+                LOG_WARN("[QaiForge] Decision request failed: job=" << job_id
+                         << " status=" << qai_forge::errors::httpStatusFor(error.code)
+                         << " message=\"" << error.message << "\"");
+                setPromiseOnce(
+                    promise,
+                    callback_mutex,
+                    completed,
+                    [&error](std::promise<DecisionInferenceResult>& value) {
+                        value.set_exception(std::make_exception_ptr(error));
+                    });
+            };
+        callbacks.on_cancelled =
+            [promise, callback_mutex, completed, job_id = context.job_id]() {
+                LOG_WARN("[QaiForge] Decision request cancelled: job=" << job_id);
+                setPromiseOnce(
+                    promise,
+                    callback_mutex,
+                    completed,
+                    [](std::promise<DecisionInferenceResult>& value) {
+                        value.set_exception(std::make_exception_ptr(
+                            GenAIException(
+                                GenAIErrorCode::INTERNAL_ERROR,
+                                "Scheduled decision request was cancelled")));
+                    });
+            };
+
+        scheduler::GenerativeJobPtr job = createJob(
+            std::move(context), std::move(callbacks));
+        submitOrThrow(job, /*previous_response_id=*/"");
+        return toDecisionResponse(future.get());
+    }
+
     void start() {
         std::lock_guard<std::mutex> lock(maintenance_mutex_);
         if (started_) {
@@ -577,7 +714,7 @@ private:
         scheduler::GenerativeJobContext context;
         context.job_id = generatedJobId();
         context.model_id = request.model;
-        context.request = request;
+        context.request = InferenceRequest{request};
         context.caller = options;
         context.kind = kind;
         context.priority = scheduler::JobPriority::ANY_REQUEST;
@@ -646,7 +783,8 @@ private:
                 const scheduler::ToolChainEntry& chain = resolved.entry.value();
                 context.tool_chain_id = chain.chain_id;
                 context.model_id = chain.model_id;
-                context.request.model = chain.model_id;
+                std::get<CreateChatCompletionRequest>(context.request).model =
+                    chain.model_id;
                 context.execution_session_id = chain.session_id;
                 context.priority = scheduler::JobPriority::TOOL_CONTINUATION;
                 context.tool_continuation = true;
@@ -666,7 +804,8 @@ private:
                     }
                     context.tool_chain_id.clear();
                     context.model_id = request.model;
-                    context.request.model = request.model;
+                    std::get<CreateChatCompletionRequest>(context.request).model =
+                        request.model;
                     context.execution_session_id = session_id;
                     context.priority = scheduler::JobPriority::ANY_REQUEST;
                     context.tool_continuation = false;
@@ -682,6 +821,28 @@ private:
         // Conversation-memory turn management (beginTurn/abortTurn/publish)
         // is owned by OrchestratorAdapter::createJob(), which reads
         // context.caller.conversation directly.
+        return context;
+    }
+
+    scheduler::GenerativeJobContext prepareDecisionContext(
+        DecisionInferenceRequest request) {
+        tool_chains_.expireStale();
+
+        scheduler::GenerativeJobContext context;
+        context.job_id = generatedJobId();
+        context.model_id = request.request.model;
+        context.request = InferenceRequest{std::move(request)};
+        context.kind = scheduler::JobKind::HTTP_NON_STREAMING;
+        context.priority = scheduler::JobPriority::ANY_REQUEST;
+        context.runtime_priority = qai_forge::RuntimePriority::NORMAL;
+        context.skip_post_turn_summarization = true;
+
+        const auto& decision =
+            std::get<DecisionInferenceRequest>(context.request);
+        context.execution_session_id = decision.request.user.has_value() &&
+                !decision.request.user->empty()
+            ? *decision.request.user
+            : context.job_id;
         return context;
     }
 
@@ -829,6 +990,21 @@ private:
                     original_callbacks->on_complete(response);
                 }
             };
+        job.callbacks.on_decision_complete =
+            [this,
+             original_callbacks,
+             response_id,
+             job_id,
+             model_id,
+             session_id,
+             previous_chain_id](
+                const DecisionInferenceResult& response) {
+                tool_chains_.closeChain(model_id, previous_chain_id, session_id);
+                active_operations_.finishOperation(response_id, job_id, false);
+                if (original_callbacks->on_decision_complete) {
+                    original_callbacks->on_decision_complete(response);
+                }
+            };
         // Aborting the conversation-memory turn on error/cancellation is
         // handled by OrchestratorAdapter's own callback wrapping
         // (underneath original_callbacks here).
@@ -965,6 +1141,10 @@ void QaiForge::generateStream(
 
 TensorInferenceResponse QaiForge::infer(TensorInferenceRequest&& request) {
     return impl_->infer(std::move(request));
+}
+
+DecisionResponse QaiForge::decide(DecisionRequest request) {
+    return impl_->decide(std::move(request));
 }
 
 void QaiForge::start() {

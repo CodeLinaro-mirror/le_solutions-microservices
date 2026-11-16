@@ -84,11 +84,11 @@ struct ModelConfig {
     // Future values: "litert_lm", "onnxrt"
     std::string runtime = "genie";
 
-    // Model type from metadata.json "model_type" field.
-    // "generative"   — LLM/VLM models (routed to GenerativeOrchestrator)
-    // "predictive" — classification/detection/segmentation (routed to PredictiveOrchestrator)
-    // Defaults to "generative" for backward compatibility with existing bundles.
+    // Model kind: generative, predictive, or decision (/v1/systemone).
     std::string model_type = "generative";
+
+    // Raw GGUF decision type; the worker maps it to llama.cpp enum.
+    std::string decision_type;
 
     // Tensor specs for Predictive AI models (from metadata.json)
     std::vector<ModelTensorSpec> input_specs;

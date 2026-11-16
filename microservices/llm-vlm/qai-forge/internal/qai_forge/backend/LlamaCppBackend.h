@@ -6,6 +6,7 @@
 #ifdef QAI_FORGE_BUILD_LLAMACPP
 
 #include "qai_forge/backend/IGenerativeBackend.h"
+#include "qai_forge/decision/DecisionInference.h"
 #include "qai_forge/backend/IPlacementAwareGenerativeBackend.h"
 #include "qai_forge/execution/ExecutionPlan.h"
 #include "qai_forge/utils/MediaUtils.h"
@@ -123,6 +124,16 @@ public:
         std::function<void(const IPCErrorEvent&)> on_error,
         const std::vector<qai_forge::media::MediaItem>& media = {},
         bool enable_thinking = true);
+
+    /**
+     * Scores a prebuilt decision payload in one pass; reports DONE or ERROR.
+     */
+    virtual void decide(
+        const std::string& event_id,
+        const std::string& session_id,
+        const DecisionInferenceRequest& decision,
+        std::function<void(const IPCDoneEvent&)> on_done,
+        std::function<void(const IPCErrorEvent&)> on_error);
 
     /**
      * Called after context compaction. FULL_RECOMPUTE already clears the KV

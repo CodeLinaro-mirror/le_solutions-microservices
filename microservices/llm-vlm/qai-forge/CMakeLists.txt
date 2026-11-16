@@ -384,6 +384,7 @@ set(QAI_FORGE_SOURCES
     src/utils/AudioUtils.cpp
     src/utils/ImageUtils.cpp
     src/utils/MediaUtils.cpp
+    src/decision/DecisionRequestNormalizer.cpp
     src/utils/PrivilegeDrop.cpp
     src/utils/UseLock.cpp
 
@@ -460,9 +461,14 @@ if(QAI_FORGE_BUILD_LLAMACPP)
     # stays in core — it's a standalone zero-copy header parser with no
     # dependency on the plugin split, and other code may want to use it
     # independently of whether the llamacpp plugin itself loads.
+    # Scoring has no llama.cpp dependency, so the host and worker share it.
     list(APPEND QAI_FORGE_SOURCES
         # GGUF metadata reader (Layer 2 — zero-copy header parser)
         src/utils/GgufMetadataReader.cpp
+        # Decision-model scoring math (Layer 2 — shared with the llamacpp worker)
+        src/decision/DecisionScoring.cpp
+        # Host-side result formatting has no llama.cpp dependency.
+        src/decision/DecisionResultFormatter.cpp
     )
 
     # Define preprocessor macro for conditional compilation. Still needed —
@@ -1385,6 +1391,14 @@ endif() # QAI_FORGE_BUILD_LITERT_LM
 if(QAI_FORGE_BUILD_LLAMACPP AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
     add_executable(llamacpp-inference-worker
         src/worker/llamacpp/main.cpp
+        # DecisionScoring.cpp now lives under src/decision/ — shared verbatim
+        # with libqai_forge.so (see QAI_FORGE_SOURCES above); this worker
+        # still needs decisionNVariants()/decisionNOutputs()/
+        # decisionTemperature() while building its read plan, even though
+        # formatDecisionAnswer() itself now runs host-side.
+        src/decision/DecisionScoring.cpp
+        src/worker/llamacpp/decision/DecisionPrompt.cpp
+        src/worker/llamacpp/decision/DecisionExec.cpp
     )
     # llama.cpp's common-chat library is built with its bundled nlohmann/json
     # (v3.12.0). Keep that header ABI isolated from qai-forge's v3.11.3 target;
@@ -1393,6 +1407,12 @@ if(QAI_FORGE_BUILD_LLAMACPP AND LLAMACPP_LLAMA_LIB AND LLAMACPP_GGML_LIB)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${LLAMACPP_INCLUDE_PATH}
         ${LLAMACPP_INCLUDE_PATH}/ggml/include
+    )
+    # internal/ only for the relocated qai_forge/decision/DecisionScoring.h --
+    # the worker otherwise deliberately never sees internal/qai_forge
+    # (it links the native SDK directly and talks to the host only via IPC).
+    target_include_directories(llamacpp-inference-worker PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/internal
     )
     target_compile_definitions(llamacpp-inference-worker PRIVATE
         QAI_FORGE_BUILD_LLAMACPP

@@ -594,10 +594,16 @@ void InferController::generate(
         callback(makeError(404, "Model '" + model_name + "' not found."));
         return;
     }
-    if (cfg.getModelType(model_name) != "generative") {
-        callback(makeError(400,
-            "Model '" + model_name + "' is a predictive model. "
-            "Use POST /v2/models/" + model_name + "/infer instead."));
+    if (const std::string model_type = cfg.getModelType(model_name); model_type != "generative") {
+        if (model_type == "decision") {
+            callback(makeError(400,
+                "Model '" + model_name + "' is a decision model. "
+                "Use POST /v1/systemone instead."));
+        } else {
+            callback(makeError(400,
+                "Model '" + model_name + "' is a predictive model. "
+                "Use POST /v2/models/" + model_name + "/infer instead."));
+        }
         return;
     }
 
@@ -700,10 +706,16 @@ void InferController::generateStream(
         callback(makeError(404, "Model '" + model_name + "' not found."));
         return;
     }
-    if (cfg.getModelType(model_name) != "generative") {
-        callback(makeError(400,
-            "Model '" + model_name + "' is a predictive model. "
-            "Use POST /v2/models/" + model_name + "/infer instead."));
+    if (const std::string model_type = cfg.getModelType(model_name); model_type != "generative") {
+        if (model_type == "decision") {
+            callback(makeError(400,
+                "Model '" + model_name + "' is a decision model. "
+                "Use POST /v1/systemone instead."));
+        } else {
+            callback(makeError(400,
+                "Model '" + model_name + "' is a predictive model. "
+                "Use POST /v2/models/" + model_name + "/infer instead."));
+        }
         return;
     }
 

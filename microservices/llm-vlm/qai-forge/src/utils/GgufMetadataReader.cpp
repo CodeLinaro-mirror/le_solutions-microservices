@@ -33,6 +33,11 @@ GgufMetadataReader::GgufMetadata GgufMetadataReader::readMetadata(const std::str
     result.chatTemplate = extractString(ctx, "tokenizer.chat_template");
     result.architecture = extractString(ctx, "general.architecture");
 
+    // Only the worker can resolve this value to llama.cpp's decision enum.
+    if (!result.architecture.empty()) {
+        result.decisionType = extractString(ctx, (result.architecture + ".decision.type").c_str());
+    }
+
     // Read context length using architecture-specific key
     // Different architectures use different keys: gemma4.context_length, llama.context_length, etc.
     uint32_t ctx_len = 0;

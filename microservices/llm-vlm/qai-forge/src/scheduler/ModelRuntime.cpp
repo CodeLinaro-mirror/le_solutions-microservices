@@ -180,7 +180,10 @@ void ModelRuntime::start() {
         cancel_watchdog_shutdown_ = false;
     }
     started_ = true;
-    post_turn_worker_->start();
+    // Avoid starting a worker that decision models can never feed.
+    if (orchestrator_->capabilities().supports_post_turn) {
+        post_turn_worker_->start();
+    }
     try {
         executor_thread_ = std::thread(&ModelRuntime::executorLoop, this);
     } catch (...) {
@@ -1073,6 +1076,8 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
 
     const auto job_start = MetricsManager::now();
     std::size_t token_count = 0;
+    std::optional<DecisionInferenceResult>
+        decision_response;
     std::optional<std::chrono::steady_clock::time_point> first_token_time;
     std::optional<std::chrono::steady_clock::time_point> last_token_time;
     float stream_latency_sum_ms = 0.0f;
@@ -1121,7 +1126,24 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
         }
 
         job.trace.mark("backend_execute_start");
-        StandardResponse response = orchestrator_->execute(job, *backend_);
+        InferenceResult execution_result =
+            orchestrator_->execute(job, *backend_);
+        StandardResponse response;
+        if (auto* generation_response =
+                std::get_if<StandardResponse>(&execution_result)) {
+            response = std::move(*generation_response);
+        } else {
+            decision_response = std::move(
+                std::get<DecisionInferenceResult>(
+                    execution_result));
+            response.id = response_id;
+            response.model = decision_response->model;
+            response.role = "assistant";
+            response.finish_reason = "stop";
+            response.prompt_tokens = decision_response->input_tokens;
+            response.completion_tokens = 0;
+            response.total_tokens = response.prompt_tokens;
+        }
         job.trace.mark("backend_execute_end");
         job.callbacks.on_token = original_on_token;
 
@@ -1188,9 +1210,20 @@ bool ModelRuntime::runJob(GenerativeJob& job) {
             MetricsManager::getInstance().recordRequest(model_id_, metrics);
         }
 
-        const bool post_turn_started = beginPostTurn(job, response);
+        const bool post_turn_started = decision_response.has_value()
+            ? false
+            : beginPostTurn(job, response);
 
-        if (job.callbacks.on_complete) {
+        if (decision_response.has_value()) {
+            if (job.callbacks.on_decision_complete) {
+                try {
+                    job.callbacks.on_decision_complete(*decision_response);
+                } catch (...) {
+                    LOG_WARN("[ModelRuntime] Decision completion callback threw: job="
+                             << job.job_id << " model=" << model_id_);
+                }
+            }
+        } else if (job.callbacks.on_complete) {
             if (response.id.empty()) {
                 response.id = response_id;
             }

@@ -638,11 +638,14 @@ void ModelConfigManager::scanModelBundles() {
         try {
             auto meta = GgufMetadataReader::readMetadata(file_path);
 
+            const bool is_decision = meta.isValid && !meta.decisionType.empty();
+
             ModelConfig config;
             config.id                  = model_id;
             config.display_name        = stem;
             config.runtime             = "llamacpp";
-            config.model_type          = "generative";
+            config.model_type          = is_decision ? "decision" : "generative";
+            config.decision_type       = is_decision ? meta.decisionType : "";
             config.config_file         = file_path;
             config.context_size        = meta.isValid ? meta.contextLength : 4096;
 
@@ -657,12 +660,12 @@ void ModelConfigManager::scanModelBundles() {
                 } catch (...) {}
             }
 
-            config.supports_streaming  = true;
-
             // Resolve thinking support/tags by verifying each of the
             // adapter's candidate tags against this file's own GGUF
             // vocabulary — a model-id match alone can't tell which
             // convention a specific file actually uses.
+            // Decision models return results, not token streams.
+            config.supports_streaming  = !is_decision;
             config.supports_thinking   = false;
             config.thinking_start_tag  = "<think>";
             config.thinking_end_tag    = "</think>";
@@ -1411,6 +1414,11 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
                 // path (above), instead of silently inheriting ModelConfig's 4096 default.
                 auto meta = GgufMetadataReader::readMetadata(gguf_path.string());
                 cfg.context_size = meta.isValid ? meta.contextLength : 4096;
+                if (meta.isValid && !meta.decisionType.empty()) {
+                    cfg.model_type = "decision";
+                    cfg.decision_type = meta.decisionType;
+                    cfg.supports_streaming = false;
+                }
                 const char* cap_env_genie = std::getenv("GENAI_CONTEXT_CAPPING");
                 if (cap_env_genie) {
                     try {

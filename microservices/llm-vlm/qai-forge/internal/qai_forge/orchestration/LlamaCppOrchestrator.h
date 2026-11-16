@@ -6,6 +6,7 @@
 #ifdef QAI_FORGE_BUILD_LLAMACPP
 
 #include "qai_forge/orchestration/IGenerativeOrchestrator.h"
+#include "qai_forge/orchestration/IDecisionOrchestrator.h"
 #include "qai_forge/InternalDTOs.h"
 #include <nlohmann/json.hpp>
 #include "qai_forge/utils/MediaUtils.h"
@@ -28,7 +29,8 @@ using json = nlohmann::ordered_json;
 // thinking_start_tag/thinking_end_tag), resolved per-file at discovery
 // time — see ModelConfigManager::scanModelBundles()'s .gguf block.
 // ─────────────────────────────────────────────────────────────────────────────
-class LlamaCppOrchestrator : public qai_forge::IGenerativeOrchestrator {
+class LlamaCppOrchestrator : public qai_forge::IGenerativeOrchestrator,
+                             public IDecisionOrchestrator {
 public:
     LlamaCppOrchestrator() = default;
     ~LlamaCppOrchestrator() override = default;
@@ -47,6 +49,11 @@ public:
         qai_forge::PreparedGenerationState& prepared,
         qai_forge::IGenerativeBackend& backend,
         std::function<void(const StreamChunk&)> on_token) const override;
+
+    DecisionInferenceResult executeDecision(
+        const DecisionExecutionInfo& info,
+        const DecisionInferenceRequest& request,
+        qai_forge::IGenerativeBackend& backend) const override;
 
     std::optional<qai_forge::ConversationMemorySnapshot> postTurn(
         const qai_forge::GenerationJobInfo& info,

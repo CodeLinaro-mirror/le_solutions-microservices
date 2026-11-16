@@ -169,6 +169,12 @@ void ModelsController::listModelsV2(const HttpRequestPtr& /*req*/,
             entry["supports_vision"]   = m.supports_vision;
             entry["supports_thinking"] = m.supports_thinking;
             entry["context_size"]      = m.context_size;
+        } else if (m.model_type == "decision") {
+            entry["context_size"]      = m.context_size;
+            entry["decision_type"]     = m.decision_type;
+            entry["supports_vision"]   = m.supports_vision;
+            entry["supports_audio"]    = m.supports_audio;
+            entry["supports_streaming"]= m.supports_streaming;
         }
         arr.push_back(entry);
     }
@@ -212,6 +218,13 @@ void ModelsController::getModelV2(const HttpRequestPtr& /*req*/,
         if (m->vision_preprocessing.has_value()) {
             resp["vision_preprocessing"] = m->vision_preprocessing.value();
         }
+    } else if (m->model_type == "decision") {
+        // Expose the GGUF subtype so clients can identify unsupported types.
+        resp["context_size"]      = m->context_size;
+        resp["decision_type"]     = m->decision_type;
+        resp["supports_vision"]   = m->supports_vision;
+        resp["supports_audio"]    = m->supports_audio;
+        resp["supports_streaming"]= m->supports_streaming;
     } else {
         // Predictive model: tensor I/O from metadata.json model_files
         resp["inputs"]  = buildTensorSpecs(m->input_specs);

@@ -43,12 +43,14 @@ public:
         std::string chatTemplate;      // Jinja2 chat template from tokenizer.chat_template
         int32_t contextLength;          // Max context window from llama.context_length
         std::string architecture;       // Model architecture from general.architecture
+        std::string decisionType;       // Raw value of <architecture>.decision.type, empty if absent
         bool isValid;                   // True if file was successfully parsed
 
         GgufMetadata()
             : chatTemplate("")
             , contextLength(4096)
             , architecture("")
+            , decisionType("")
             , isValid(false)
         {}
     };
