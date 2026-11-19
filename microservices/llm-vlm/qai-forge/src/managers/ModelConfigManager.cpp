@@ -1327,6 +1327,12 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
             if (v.is_number()) config.tensor_split.push_back(v.get<float>());
         }
     }
+    if (manifest.contains("KvReuse") && manifest["KvReuse"].is_boolean()) {
+        config.kv_reuse = manifest["KvReuse"].get<bool>();
+    }
+    if (manifest.contains("NSeqMax") && manifest["NSeqMax"].is_number_integer()) {
+        config.n_seq_max = std::max(1, manifest["NSeqMax"].get<int>());
+    }
 
     // ── Config / entry file ───────────────────────────────────────────────────
     // qairt bundles carry a Genie-style config. The manifest doesn't name it

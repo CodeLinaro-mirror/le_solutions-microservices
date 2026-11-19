@@ -29,8 +29,6 @@
 //   auto in_specs  = engine.inputSpecs();
 //   auto out_specs = engine.outputSpecs();
 //   engine.infer(inputs, outputs);
-//
-// See docs/unified-inference-service.md for the full design rationale.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**

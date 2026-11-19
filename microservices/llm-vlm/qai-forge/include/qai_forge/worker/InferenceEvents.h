@@ -42,6 +42,10 @@ struct IPCDoneEvent {
     int image_positions = 0;
     int audio_positions = 0;
     int completion_tokens = 0;
+    // KV occupancy after the turn. 0 when the worker does not report it.
+    int n_ctx_used = 0;  // positions used by this session's sequence
+    int n_ctx_seq = 0;   // per-sequence context capacity
+    int n_reused = 0;    // prompt tokens taken from the session's cached KV
 
     // Present only on DONE events for decision requests.
     std::string decision_payload;

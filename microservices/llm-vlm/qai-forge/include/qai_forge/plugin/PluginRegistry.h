@@ -15,7 +15,7 @@
 #include <vector>
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Plugin ABI version — see docs/PLUGIN_DEVELOPMENT.md.
+// Plugin ABI version.
 //
 // Every plugin .so must export a matching
 //   extern "C" const char* qai_forge_plugin_abi_version();
@@ -71,7 +71,7 @@
 // time guarantee. Treat any PR touching the headers listed above as
 // incomplete unless it also bumps this string.
 // ─────────────────────────────────────────────────────────────────────────────
-inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "1.5.0";
+inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "1.6.0";  // 1.6.0: IPCDoneEvent gained n_ctx_used/n_ctx_seq/n_reused
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PluginRegistry — central registry for qai-forge pluggable capabilities.
@@ -90,11 +90,10 @@ inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "1.5.0";
 // Backend/orchestrator registration (registerGenerative/registerPredictive)
 // is likewise callable from any plugin's qai_forge_register_plugin() entry
 // point using only public headers (qai_forge::IGenerativeBackend,
-// qai_forge::IGenerativeOrchestrator, qai_forge::IInferenceBackend) — see
-// docs/PLUGIN_DEVELOPMENT.md for the full contract and a worked example.
+// qai_forge::IGenerativeOrchestrator, qai_forge::IInferenceBackend).
 // Device-placement-aware loading (IPlacementAwareGenerativeBackend /
 // IPlacementAwarePredictiveBackend) remains an internal-only mixin on top
-// of this — see the "Device placement" section of that doc for why.
+// of this.
 // ─────────────────────────────────────────────────────────────────────────────
 
 class BackendAdapter;

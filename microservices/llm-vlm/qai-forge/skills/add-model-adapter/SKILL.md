@@ -112,6 +112,18 @@ matching your parser's existing idiom. Do not assume "my adapter has its
 own parser so this doesn't apply to me" — it applies to every adapter that
 parses model-emitted literal values, JSON-based or not.
 
+**Nested `{...}` / `[...]` values need the same care.** The three branches
+above only cover a value that is itself `True`/`False`/`None`. If your
+grammar hands an embedded object/array literal to `json::parse()`, a
+`True` *inside* it (e.g. `order={"upsell_eligible": True}`) still throws
+`parse_error.101` (observed with `LFM2.5-1.2B-Instruct`). Call
+`ToolCallJsonUtils::parseLooseValue(text)` for those literals instead — it
+tries strict JSON first, then `normalizeLooseJson()` (Python literals,
+single-quoted strings, trailing commas, NaN/Infinity, all quote-aware),
+then the full `parseJsonWithRepair()` chain. Also keep failures local to
+one call (skip the broken call, resync to the next) instead of dropping the
+whole call list — see `LFM2Adapter::parseToolCalls()`.
+
 ## Thinking / reasoning support
 
 `ModelAdapter` has:

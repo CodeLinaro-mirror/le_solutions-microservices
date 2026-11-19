@@ -97,6 +97,46 @@ public:
     std::size_t position() const { return pos_; }
     void advance(std::size_t n) { pos_ += n; }
 
+    // After a failed parseCall() that began at `call_start`, moves to the
+    // start of the next call: scans forward (string- and nesting-aware) past
+    // the end of the broken call's top-level ')' and any following ','.
+    // If no closing ')' exists, moves to the end of the text.
+    void resyncAfterFailure(std::size_t call_start) {
+        std::size_t i = call_start;
+        int depth = 0;
+        bool seen_paren = false;
+        char quote = '\0';
+        bool escaped = false;
+        for (; i < text_.size(); ++i) {
+            const char c = text_[i];
+            if (quote != '\0') {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == quote) {
+                    quote = '\0';
+                }
+                continue;
+            }
+            if (c == '"' || c == '\'') {
+                quote = c;
+            } else if (c == '(' || c == '{' || c == '[') {
+                ++depth;
+                if (c == '(') seen_paren = true;
+            } else if (c == ')' || c == '}' || c == ']') {
+                --depth;
+                if (c == ')' && seen_paren && depth <= 0) {
+                    ++i;
+                    break;
+                }
+            }
+        }
+        pos_ = i;
+        skipWhitespace();
+        if (peek() == ',') ++pos_;
+    }
+
 private:
     const std::string& text_;
     std::size_t pos_;
@@ -130,7 +170,10 @@ private:
                     "LfmCallParser: unbalanced JSON literal at position " +
                     std::to_string(pos_));
             }
-            json parsed = json::parse(text_.substr(pos_, end - pos_ + 1));
+            // Loose parse: models emit Python-repr literals (True/None,
+            // single quotes, trailing commas) inside these literals too.
+            json parsed = ToolCallJsonUtils::parseLooseValue(
+                text_.substr(pos_, end - pos_ + 1));
             pos_ = end + 1;
             return parsed;
         }
@@ -263,10 +306,14 @@ json LFM2Adapter::parseToolCalls(const std::string& response_text,
         }
         std::size_t content_start = open_pos + kOpenTag.size();
         std::size_t close_pos = response_text.find(kCloseTag, content_start);
-        if (close_pos == std::string::npos) {
+        const bool has_close_tag = close_pos != std::string::npos;
+        if (!has_close_tag) {
+            // Output was likely cut by max_tokens or the model skipped the
+            // end tag. Parse to end of text; calls that are incomplete fail
+            // locally below and are dropped.
             LOG_WARN("[LFM2Adapter] Found opening tag without matching "
-                     "closing tag — stopping scan");
-            break;
+                     "closing tag — parsing to end of text");
+            close_pos = response_text.size();
         }
 
         std::string payload = response_text.substr(
@@ -279,34 +326,46 @@ json LFM2Adapter::parseToolCalls(const std::string& response_text,
         std::size_t trim_start = payload.find_first_not_of(" \t\r\n");
         std::size_t trim_end = payload.find_last_not_of(" \t\r\n");
         if (trim_start == std::string::npos) {
+            if (!has_close_tag) break;
             pos = close_pos + kCloseTag.size();
             continue;
         }
         std::string trimmed = payload.substr(trim_start, trim_end - trim_start + 1);
-        if (!trimmed.empty() && trimmed.front() == '[' && trimmed.back() == ']') {
-            trimmed = trimmed.substr(1, trimmed.size() - 2);
+        if (!trimmed.empty() && trimmed.front() == '[') {
+            // Drop the list brackets; the closing one may be missing when
+            // the output was truncated.
+            trimmed.erase(0, 1);
+            if (!trimmed.empty() && trimmed.back() == ']') {
+                trimmed.pop_back();
+            }
         }
 
-        try {
-            LfmCallParser parser(trimmed);
-            while (true) {
-                parser.skipWhitespace();
-                if (parser.position() >= trimmed.size()) {
-                    break;
-                }
-                json call = parser.parseCall();
-                tool_calls.push_back(toOpenAiToolCall(call));
-                parser.skipWhitespace();
-                if (parser.peek() == ',') {
-                    parser.advance(1);
-                    continue;
-                }
+        // Each call is parsed on its own: a malformed call is skipped and
+        // the parser resyncs to the next one instead of dropping the list.
+        LfmCallParser parser(trimmed);
+        while (true) {
+            parser.skipWhitespace();
+            if (parser.position() >= trimmed.size()) {
                 break;
             }
-        } catch (const std::exception& e) {
-            LOG_WARN("[LFM2Adapter] Failed to parse tool call list: " << e.what());
+            const std::size_t call_start = parser.position();
+            try {
+                json call = parser.parseCall();
+                tool_calls.push_back(toOpenAiToolCall(call));
+            } catch (const std::exception& e) {
+                LOG_WARN("[LFM2Adapter] Failed to parse tool call: " << e.what());
+                parser.resyncAfterFailure(call_start);
+                continue;
+            }
+            parser.skipWhitespace();
+            if (parser.peek() == ',') {
+                parser.advance(1);
+                continue;
+            }
+            break;
         }
 
+        if (!has_close_tag) break;
         pos = close_pos + kCloseTag.size();
     }
 

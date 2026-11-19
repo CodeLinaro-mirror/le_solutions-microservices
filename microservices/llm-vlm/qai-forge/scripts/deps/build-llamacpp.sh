@@ -12,7 +12,7 @@ set -eu
 # ============================================================================
 
 DEPLOY_DIR="${DEPLOY_DIR:-/build/deploy}"
-LLAMACPP_VERSION="${LLAMACPP_VERSION:-e486a4b559617dc88bf79978996f6c670b6bbc9d}"
+LLAMACPP_VERSION="${LLAMACPP_VERSION:-8ca5a8008b57aa39f2601546c0d07912045080a5}"
 LLAMACPP_SRC_DIR="${LLAMACPP_SRC_DIR:-/build/llama.cpp}"
 LLAMACPP_INSTALL_DIR="${LLAMACPP_INSTALL_DIR:-/build/llamacpp-install}"
 

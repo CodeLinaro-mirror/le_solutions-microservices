@@ -40,6 +40,18 @@ json parseJsonWithRepair(const std::string& candidate);
 // Non-throwing wrapper around parseJsonWithRepair().
 bool tryParseJsonWithRepair(const std::string& candidate, json& out);
 
+// Rewrites loosely-formatted (Python-repr style) JSON into strict JSON in one
+// quote-aware pass: single-quoted strings -> double-quoted, True/False/None/
+// NaN/Infinity -> true/false/null, and trailing commas before '}' / ']'
+// removed. Contents of double-quoted strings are never modified.
+std::string normalizeLooseJson(const std::string& text);
+
+// Parses a model-emitted object/array literal. Tries strict JSON first, then
+// normalizeLooseJson(), then the full parseJsonWithRepair() chain. Throws if
+// all fail. Custom-grammar adapters (e.g. LFM2) should call this for any
+// nested {...} / [...] value instead of json::parse().
+json parseLooseValue(const std::string& text);
+
 // Scans `text` for one or more balanced JSON objects/arrays, extracting and
 // parsing each (with repair) via findBalancedJsonEnd()/tryParseJsonWithRepair().
 // Returns successfully parsed values in order of appearance; unparseable

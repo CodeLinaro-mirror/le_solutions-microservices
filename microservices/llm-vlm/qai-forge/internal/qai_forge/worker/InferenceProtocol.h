@@ -301,6 +301,9 @@ public:
             msg.value("image_positions", 0),
             msg.value("audio_positions", 0),
             msg.value("completion_tokens", 0),
+            msg.value("n_ctx_used", 0),
+            msg.value("n_ctx_seq", 0),
+            msg.value("n_reused", 0),
             msg.value("decision_payload", "")
         };
     }

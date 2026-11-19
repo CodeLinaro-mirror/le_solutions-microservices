@@ -67,7 +67,11 @@ private:
     // unique_ptr<qai_forge::PreparedGenerationState>.
     struct PreparedState;
 
+    // prepare() drops the oldest turns when the prompt estimate exceeds the
+    // threshold, and keeps dropping until it is at or below the target. The
+    // gap keeps the prompt prefix stable between compactions (KV reuse).
     static constexpr float kCompactionThreshold = 0.70f;
+    static constexpr float kCompactionTarget = 0.50f;
 };
 
 #endif // QAI_FORGE_BUILD_LLAMACPP

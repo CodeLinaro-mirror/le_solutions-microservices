@@ -9,7 +9,7 @@
 # This variant includes Hexagon SDK, DSP toolchain, and cross-compilation setup.
 #
 # Environment Variables:
-#   LLAMACPP_VERSION=e486a4b559617dc88bf79978996f6c670b6bbc9d
+#   LLAMACPP_VERSION=8ca5a8008b57aa39f2601546c0d07912045080a5
 #                                                  llama.cpp version/branch/commit to build.
 #   HEXAGON_SDK_VERSION=6.6.0.0                   Hexagon SDK version
 #   HEXAGON_TOOLS_VERSION=19.0.02                 Hexagon tools version
@@ -31,7 +31,7 @@ fi
 # ─────────────────────────────────────────────────────────────────────────────
 # Defaults
 # ─────────────────────────────────────────────────────────────────────────────
-LLAMACPP_VERSION="${LLAMACPP_VERSION:-e486a4b559617dc88bf79978996f6c670b6bbc9d}"
+LLAMACPP_VERSION="${LLAMACPP_VERSION:-8ca5a8008b57aa39f2601546c0d07912045080a5}"
 HEXAGON_SDK_VERSION="${HEXAGON_SDK_VERSION:-6.6.0.0}"
 HEXAGON_TOOLS_VERSION="${HEXAGON_TOOLS_VERSION:-19.0.02}"
 HEXAGON_ARCH="${HEXAGON_ARCH:-v73}"

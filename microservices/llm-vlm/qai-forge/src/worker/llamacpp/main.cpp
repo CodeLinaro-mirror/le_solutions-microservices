@@ -62,9 +62,11 @@
 #include <memory>
 #include <unordered_set>
 #include <utility>
+#include <deque>
 
 // POSIX
 #include <unistd.h>
+#include <poll.h>
 #include <sys/mman.h>
 
 // llama.cpp direct API
@@ -76,6 +78,8 @@
 #include "common/chat.h"
 #include "common/log.h"
 #include "common/json.h"
+
+#include "KvSlots.h"
 
 // libmtmd: vision/--mmproj support. Only linked in when the build found
 // libmtmd (see qai-forge/CMakeLists.txt) — absent, this worker is text-only.
@@ -399,8 +403,15 @@ static size_t validateUtf8PrefixLen(const std::string& text) {
 // gracefully" from a real protocol/IO error.
 struct ShutdownRequested {};
 
+// Receive buffer shared by readMessage() and pumpSocket(). Commands read
+// while a request is generating (see generationAbortRequested()) wait in
+// g_deferred_cmds until the main loop picks them up.
+static std::string g_read_buf;
+static std::deque<json> g_deferred_cmds;
+static bool g_peer_closed = false;
+
 static json readMessage() {
-    static std::string read_buf;
+    std::string& read_buf = g_read_buf;
     char chunk[65536];
     while (true) {
         size_t newline_pos = read_buf.find('\n');
@@ -462,6 +473,70 @@ static void sendError(const std::string& event_id,
     sendMessage(msg);
 }
 
+// Moves any bytes already waiting on the socket into g_deferred_cmds without
+// blocking. Sets g_peer_closed on EOF or error.
+static void pumpSocket() {
+    struct pollfd pfd;
+    pfd.fd = g_sock_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    while (!g_peer_closed && ::poll(&pfd, 1, 0) > 0) {
+        if (!(pfd.revents & POLLIN)) {
+            g_peer_closed = true;  // POLLHUP / POLLERR without data
+            break;
+        }
+        char chunk[4096];
+        const ssize_t n = ::read(g_sock_fd, chunk, sizeof(chunk));
+        if (n > 0) {
+            g_read_buf.append(chunk, static_cast<size_t>(n));
+        } else if (n == 0 || errno != EINTR) {
+            g_peer_closed = true;
+            break;
+        }
+        pfd.revents = 0;
+    }
+
+    size_t newline_pos;
+    while ((newline_pos = g_read_buf.find('\n')) != std::string::npos) {
+        const std::string line = g_read_buf.substr(0, newline_pos);
+        g_read_buf.erase(0, newline_pos + 1);
+        try {
+            g_deferred_cmds.push_back(json::parse(line));
+        } catch (const std::exception& e) {
+            LOG_WARN("[LlamaCppWorker] Dropping malformed command while generating: " << e.what());
+        }
+    }
+}
+
+// Called once per decode step. Returns true when the running generation
+// should stop: an ABORT for this session (or with no session), a pending
+// SHUTDOWN, a termination signal, or a closed socket. Every ABORT seen is
+// acked with READY on its command_id; other commands stay queued.
+static bool generationAbortRequested(const std::string& session_id) {
+    if (g_shutdown_requested) return true;
+    pumpSocket();
+    bool stop = g_peer_closed;
+    for (auto it = g_deferred_cmds.begin(); it != g_deferred_cmds.end();) {
+        const std::string type = it->value("type", "");
+        if (type == "ABORT") {
+            std::string target;
+            if (it->contains("session_id") && (*it)["session_id"].is_string()) {
+                target = (*it)["session_id"].get<std::string>();
+            }
+            if (target.empty() || target == session_id) {
+                stop = true;
+            }
+            const std::string command_id = it->value("command_id", "");
+            it = g_deferred_cmds.erase(it);
+            sendReady(command_id);
+        } else {
+            if (type == "SHUTDOWN") stop = true;
+            ++it;
+        }
+    }
+    return stop;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // LlamaCppSession — owns the loaded model/context for this worker process
 // ─────────────────────────────────────────────────────────────────────────────
@@ -474,6 +549,15 @@ struct LlamaCppSession {
     bool        clip_npu = false;
     std::string flash_attn_type = "disabled";
     std::vector<float> tensor_split;
+
+    // Per-session KV reuse (sidecar "kv_sessions", 0 = off). When off, every
+    // request starts from a clean context on sequence 0, as before.
+    bool kv_reuse = false;
+    int  n_seq_max = 1;
+    int  kv_checkpoints = 4;           // checkpoints kept per slot
+    bool kv_use_checkpoints = false;   // memory cannot drop a partial range
+    int  n_swa = 0;
+    llamacpp_kv::SlotTable slots;
 
     llama_model*        model = nullptr;
     llama_context*      ctx   = nullptr;
@@ -510,6 +594,56 @@ static bool sessionSupportsAudio(const LlamaCppSession& sess) {
 #endif
 }
 
+// Batch with explicit sequence and positions (llama_batch_get_one is fixed to
+// sequence 0). Only the last token requests logits.
+struct SeqBatch {
+    std::vector<llama_token>   tokens;
+    std::vector<llama_pos>     pos;
+    std::vector<int32_t>       n_seq_id;
+    std::vector<llama_seq_id>  seq_ids;
+    std::vector<llama_seq_id*> seq_id_ptrs;
+    std::vector<int8_t>        logits;
+    llama_batch                batch{};
+
+    void set(const llama_token* data, size_t count, llama_pos start, llama_seq_id seq) {
+        tokens.assign(data, data + count);
+        pos.resize(count);
+        n_seq_id.assign(count, 1);
+        seq_ids.assign(count, seq);
+        seq_id_ptrs.resize(count);
+        logits.assign(count, 0);
+        for (size_t i = 0; i < count; ++i) {
+            pos[i] = start + static_cast<llama_pos>(i);
+            seq_id_ptrs[i] = &seq_ids[i];
+        }
+        if (count > 0) logits[count - 1] = 1;
+        batch = llama_batch{};
+        batch.n_tokens = static_cast<int32_t>(count);
+        batch.token    = tokens.data();
+        batch.pos      = pos.data();
+        batch.n_seq_id = n_seq_id.data();
+        batch.seq_id   = seq_id_ptrs.data();
+        batch.logits   = logits.data();
+    }
+};
+
+// Drops a session's cached KV unless the request completed. An early return
+// after the KV was touched would otherwise leave cached tokens that no longer
+// match it.
+struct KvGuard {
+    LlamaCppSession& sess;
+    size_t           slot;
+    llama_seq_id     seq;
+    bool             committed = false;
+
+    ~KvGuard() {
+        if (sess.kv_reuse && !committed && sess.ctx) {
+            sess.slots.at(slot).resetCache();
+            llama_memory_seq_rm(llama_get_memory(sess.ctx), seq, -1, -1);
+        }
+    }
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // loadModel — parse the JSON sidecar config_file and load the GGUF model
 // ─────────────────────────────────────────────────────────────────────────────
@@ -534,6 +668,11 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     sess.n_gpu_layers  = cfg.value("n_gpu_layers", 0);
     sess.clip_npu        = cfg.value("clip_npu", false);
     sess.flash_attn_type = cfg.value("flash_attn_type", std::string("disabled"));
+    const int kv_sessions = std::clamp(cfg.value("kv_sessions", 0), 0, 16);
+    sess.kv_reuse = kv_sessions > 0;
+    sess.n_seq_max = std::max(kv_sessions, 1);
+    sess.kv_checkpoints = 4;  // fixed: not a user-facing setting
+    sess.slots = llamacpp_kv::SlotTable(static_cast<size_t>(sess.n_seq_max));
     if (cfg.contains("tensor_split") && cfg["tensor_split"].is_array()) {
         for (const auto& v : cfg["tensor_split"]) {
             if (v.is_number()) sess.tensor_split.push_back(v.get<float>());
@@ -579,8 +718,11 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     const int n_threads = hw_threads > 0 ? static_cast<int>(hw_threads) : 4;
 
     llama_context_params ctx_params = llama_context_default_params();
-    ctx_params.n_ctx   = sess.context_size;
-    ctx_params.n_batch = sess.context_size;
+    // context_size is the per-sequence capacity; the context holds n_seq_max
+    // sequences. n_batch covers one full prompt.
+    ctx_params.n_ctx     = sess.context_size * sess.n_seq_max;
+    ctx_params.n_seq_max = sess.n_seq_max;
+    ctx_params.n_batch   = sess.context_size;
     ctx_params.n_threads       = n_threads;
     ctx_params.n_threads_batch = n_threads;
 
@@ -602,6 +744,28 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
         llama_model_free(sess.model);
         sess.model = nullptr;
         return false;
+    }
+
+    // Pick the KV strategy from what the memory supports (not from the model
+    // name): partial sequence removal -> prefix reuse; otherwise checkpoints
+    // of the part of the state that cannot be rolled back.
+    if (sess.kv_reuse) {
+        sess.n_swa = llama_model_n_swa(sess.model);
+        const common_context_seq_rm_type rm = common_context_can_seq_rm(sess.ctx);
+        if (rm == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+            sess.kv_reuse = false;
+            LOG_WARN("[LlamaCppWorker] KV reuse requested but the context has no sequence "
+                     "memory; disabled");
+        } else {
+            sess.kv_use_checkpoints = rm == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                                      rm == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                                      sess.n_swa > 0;
+            LOG_INFO("[LlamaCppWorker] KV reuse on: sessions=" << sess.n_seq_max
+                     << " strategy=" << (sess.kv_use_checkpoints ? "checkpoint" : "prefix")
+                     << " seq_rm_type=" << static_cast<int>(rm)
+                     << " n_swa=" << sess.n_swa
+                     << " checkpoints=" << sess.kv_checkpoints);
+        }
     }
 
     sess.loaded = true;
@@ -656,6 +820,30 @@ static void resetKvCache(LlamaCppSession& sess) {
     }
 }
 
+// Saves the part of the sequence state that cannot be rolled back (recurrent
+// or SWA memory) as a checkpoint covering the first n_tokens tokens.
+static void saveKvCheckpoint(LlamaCppSession& sess, size_t slot_index,
+                             llama_seq_id seq, size_t n_tokens) {
+    const size_t size = llama_state_seq_get_size_ext(
+        sess.ctx, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (size == 0) {
+        LOG_DEBUG("[LlamaCppWorker] KV checkpoint skipped: empty partial state");
+        return;
+    }
+    llamacpp_kv::Checkpoint ckpt;
+    ckpt.n_tokens = static_cast<int64_t>(n_tokens);
+    ckpt.data.resize(size);
+    const size_t written = llama_state_seq_get_data_ext(
+        sess.ctx, ckpt.data.data(), size, seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+    if (written != size) {
+        LOG_WARN("[LlamaCppWorker] KV checkpoint skipped: size mismatch "
+                 << written << "/" << size);
+        return;
+    }
+    sess.slots.at(slot_index).addCheckpoint(
+        std::move(ckpt), static_cast<size_t>(sess.kv_checkpoints));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // handleExecute — render the prompt via the chat template, decode, sample,
 // and stream tokens back over the socket.
@@ -685,7 +873,10 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         repetition_penalty = 1.1f;
     }
 
-    resetKvCache(sess);
+    std::string session_id;
+    if (cmd.contains("session_id") && cmd["session_id"].is_string()) {
+        session_id = cmd["session_id"].get<std::string>();
+    }
 
     std::vector<MediaRefView> media_refs;
     if (cmd.contains("media_refs")) {
@@ -796,13 +987,37 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         return;
     }
 
-    int n_ctx = (int)llama_n_ctx(sess.ctx);
+    // Per-sequence capacity (equals the context size when reuse is off).
+    int n_ctx = (int)llama_n_ctx_seq(sess.ctx);
+
+    // Sequence for this request. With KV reuse each session owns a sequence
+    // and keeps its KV between turns; otherwise the context is cleared and
+    // sequence 0 is used, as before.
+    llama_seq_id seq = 0;
+    size_t slot_index = 0;
+    if (sess.kv_reuse) {
+        bool evicted = false;
+        slot_index = sess.slots.acquire(session_id, &evicted);
+        seq = static_cast<llama_seq_id>(slot_index);
+        if (evicted) {
+            LOG_INFO("[LlamaCppWorker] KV slot " << slot_index << " taken over by session='"
+                     << session_id << "' (least recently used)");
+        }
+    } else {
+        resetKvCache(sess);
+    }
+    KvGuard kv_guard{sess, slot_index, seq};
 
     // ── Prefill: plain tokenize+decode, or mtmd tokenize+eval for images ───
     // `have_pending_batch` tracks whether a batch still needs llama_decode()
     // before the next sample — false right after an mtmd prefill, since
     // mtmd_helper_eval_chunks() already ran decode internally (logits_last).
     std::vector<llama_token> prompt_tokens;
+    std::vector<llama_token> generated_tokens;
+    SeqBatch prompt_batch;
+    SeqBatch step_batch;
+    size_t n_reused = 0;
+    const char* kv_strategy = sess.kv_reuse ? "clear" : "off";
     llama_batch pending_batch{};
     bool have_pending_batch = false;
     int prompt_positions = 0;
@@ -872,10 +1087,20 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             return;
         }
 
+        // Media chunks cannot be verified token by token: start this session's
+        // sequence from scratch and leave its cached tokens empty.
+        if (sess.kv_reuse) {
+            llama_memory_seq_rm(llama_get_memory(sess.ctx), seq, -1, -1);
+            sess.slots.at(slot_index).resetCache();
+            LOG_INFO("[LlamaCppWorker] KV: session='" << session_id << "' seq=" << seq
+                     << " strategy=clear reused=0/" << prompt_positions
+                     << " fallback='media request'");
+        }
+
         llama_pos new_n_past = 0;
         int32_t eval_res = mtmd_helper_eval_chunks(
             sess.mtmd_ctx, sess.ctx, mtmd_chunks.ptr.get(),
-            /*n_past=*/0, /*seq_id=*/0, /*n_batch=*/(int32_t)llama_n_batch(sess.ctx),
+            /*n_past=*/0, /*seq_id=*/seq, /*n_batch=*/(int32_t)llama_n_batch(sess.ctx),
             /*logits_last=*/true, &new_n_past);
         if (eval_res != 0) {
             sendError(event_id, "mtmd_helper_eval_chunks failed (code " + std::to_string(eval_res) + ")");
@@ -917,8 +1142,82 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             return;
         }
 
-        pending_batch = llama_batch_get_one(prompt_tokens.data(), (int32_t)prompt_tokens.size());
-        have_pending_batch = true;
+        // Choose how much of this session's resident KV can be kept. The
+        // strategy follows what the memory supports, probed from the actual
+        // operations: continue as is, drop the tail (partial seq_rm), restore
+        // a checkpoint, or clear. Any failure falls back to a full clear.
+        size_t reuse = 0;
+        std::string kv_fallback;
+        if (sess.kv_reuse) {
+            auto& slot = sess.slots.at(slot_index);
+            auto* mem = llama_get_memory(sess.ctx);
+            slot.dropCheckpointsAfter(llamacpp_kv::commonPrefix(slot.tokens, prompt_tokens));
+            reuse = llamacpp_kv::reusablePrefix(slot.tokens, prompt_tokens);
+            kv_strategy = "clear";
+            bool kept = false;
+            if (reuse > 0) {
+                if (reuse == slot.tokens.size()) {
+                    // The resident KV already holds exactly this prefix.
+                    if (static_cast<size_t>(llama_memory_seq_pos_max(mem, seq) + 1) == reuse) {
+                        kv_strategy = "prefix";
+                        kept = true;
+                    } else {
+                        kv_fallback = "resident length mismatch";
+                    }
+                } else if (!sess.kv_use_checkpoints) {
+                    if (llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(reuse), -1)) {
+                        kv_strategy = "prefix";
+                        kept = true;
+                    } else {
+                        kv_fallback = "partial seq_rm failed";
+                    }
+                }
+                if (!kept) {
+                    const llamacpp_kv::Checkpoint* ck = slot.findCheckpoint(reuse);
+                    if (ck == nullptr) {
+                        if (kv_fallback.empty()) kv_fallback = "no checkpoint";
+                    } else {
+                        const size_t ck_tokens = static_cast<size_t>(ck->n_tokens);
+                        const size_t n_read = llama_state_seq_set_data_ext(
+                            sess.ctx, ck->data.data(), ck->data.size(), seq,
+                            LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                        if (n_read == ck->data.size() &&
+                            llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(ck_tokens), -1)) {
+                            reuse = ck_tokens;
+                            kv_strategy = "checkpoint";
+                            kept = true;
+                        } else {
+                            kv_fallback = "checkpoint restore failed";
+                            slot.checkpoints.clear();
+                        }
+                    }
+                }
+            }
+            if (!kept) {
+                llama_memory_seq_rm(mem, seq, -1, -1);
+                reuse = 0;
+                slot.tokens.clear();
+            }
+            LOG_INFO("[LlamaCppWorker] KV: session='" << session_id << "' seq=" << seq
+                     << " strategy=" << kv_strategy
+                     << " reused=" << reuse << "/" << prompt_tokens.size()
+                     << " fallback='" << kv_fallback << "'");
+        }
+        n_reused = reuse;
+
+        // Prefill the tail here so a checkpoint can be taken at the prompt end.
+        prompt_batch.set(prompt_tokens.data() + reuse, prompt_tokens.size() - reuse,
+                         static_cast<llama_pos>(reuse), seq);
+        if (llama_decode(sess.ctx, prompt_batch.batch) != 0) {
+            sendError(event_id, "llama_decode failed");
+            sendReady();
+            return;
+        }
+        if (sess.kv_reuse && sess.kv_use_checkpoints) {
+            saveKvCheckpoint(sess, slot_index, seq, prompt_tokens.size());
+        }
+        // have_pending_batch stays false: logits for the first sample below
+        // come from the prefill above.
     }
 
     // ── Build the sampler chain for this request ───────────────────────────
@@ -951,7 +1250,11 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     size_t sent_chars = 0;
 
     while (true) {
-        int n_ctx_used = (int)llama_memory_seq_pos_max(llama_get_memory(sess.ctx), 0) + 1;
+        if (generationAbortRequested(session_id)) {
+            finish_reason = "abort";
+            break;
+        }
+        int n_ctx_used = (int)llama_memory_seq_pos_max(llama_get_memory(sess.ctx), seq) + 1;
         if (have_pending_batch) {
             if (n_ctx_used + pending_batch.n_tokens > n_ctx) {
                 finish_reason = "length";
@@ -976,6 +1279,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             finish_reason = "stop";
             break;
         }
+        generated_tokens.push_back(new_token);
 
         char piece_buf[256];
         int piece_len = llama_token_to_piece(sess.vocab, new_token, piece_buf, sizeof(piece_buf), 0, true);
@@ -1010,11 +1314,35 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
             break;
         }
 
-        pending_batch = llama_batch_get_one(&new_token, 1);
+        // Next position = tokens already in this sequence's KV.
+        const llama_pos next_pos =
+            llama_memory_seq_pos_max(llama_get_memory(sess.ctx), seq) + 1;
+        step_batch.set(&new_token, 1, next_pos, seq);
+        pending_batch = step_batch.batch;
         have_pending_batch = true;
     }
 
     common_sampler_free(sampler);
+
+    // Record which tokens are now in this session's KV so the next turn can
+    // reuse the matching prefix. Media requests leave the cache empty. The
+    // last sampled token may not have been decoded, so trim to the real length.
+    if (sess.kv_reuse) {
+        auto& slot = sess.slots.at(slot_index);
+        if (use_mtmd) {
+            slot.resetCache();
+        } else {
+            const llama_pos kv_len =
+                llama_memory_seq_pos_max(llama_get_memory(sess.ctx), seq) + 1;
+            std::vector<llama_token> resident = prompt_tokens;
+            resident.insert(resident.end(), generated_tokens.begin(), generated_tokens.end());
+            resident.resize(std::min(resident.size(),
+                                     static_cast<size_t>(std::max<llama_pos>(kv_len, 0))));
+            slot.dropCheckpointsAfter(resident.size());
+            slot.tokens = std::move(resident);
+        }
+    }
+    kv_guard.committed = true;
 
     // Generation stopped with no further tokens to complete a pending
     // multi-byte sequence (shouldn't normally happen) — flush it anyway via
@@ -1074,7 +1402,11 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         {"text_positions", text_positions},
         {"image_positions", image_positions},
         {"audio_positions", audio_positions},
-        {"completion_tokens", n_generated}
+        {"completion_tokens", n_generated},
+        {"n_ctx_used", (int)llama_memory_seq_pos_max(llama_get_memory(sess.ctx), seq) + 1},
+        {"n_ctx_seq", (int)llama_n_ctx_seq(sess.ctx)},
+        {"n_reused", (int)n_reused},
+        {"kv_strategy", kv_strategy}
     };
     sendMessage(done_msg);
 
@@ -1101,6 +1433,14 @@ static void handleDecision(LlamaCppSession& sess, const json& cmd) {
         sendError(event_id, "Model not loaded");
         sendReady();
         return;
+    }
+
+    // The decision pass clears the whole context and decodes on sequence 0,
+    // which destroys every session's cached KV. Forget the slots so the next
+    // EXECUTE starts from an honest, empty state instead of trusting tokens
+    // that are no longer resident.
+    if (sess.kv_reuse) {
+        sess.slots.releaseAll();
     }
 
     try {
@@ -1162,7 +1502,20 @@ static void handleDecision(LlamaCppSession& sess, const json& cmd) {
 static void handleReset(LlamaCppSession& sess, const json& cmd) {
     std::string command_id = cmd.value("command_id", "");
     LOG_DEBUG("[LlamaCppWorker] RESET command_id=" << command_id);
-    resetKvCache(sess);
+    std::string session_id;
+    if (cmd.contains("session_id") && cmd["session_id"].is_string()) {
+        session_id = cmd["session_id"].get<std::string>();
+    }
+    if (sess.kv_reuse && !session_id.empty() && sess.ctx) {
+        // Free only this session's sequence; other sessions keep their KV.
+        if (const auto slot = sess.slots.release(session_id)) {
+            llama_memory_seq_rm(llama_get_memory(sess.ctx),
+                                static_cast<llama_seq_id>(*slot), -1, -1);
+        }
+    } else {
+        sess.slots.releaseAll();
+        resetKvCache(sess);
+    }
     sendReady(command_id);
 }
 
@@ -1292,7 +1645,13 @@ int main() {
     while (true) {
         json cmd;
         try {
-            cmd = readMessage();
+            // Commands that arrived while a request was generating come first.
+            if (!g_deferred_cmds.empty()) {
+                cmd = std::move(g_deferred_cmds.front());
+                g_deferred_cmds.pop_front();
+            } else {
+                cmd = readMessage();
+            }
         } catch (const ShutdownRequested&) {
             // SIGTERM/SIGINT observed while blocked in read() (EINTR) —
             // fall through to the same cleanup block used by an explicit
@@ -1326,6 +1685,10 @@ int main() {
         } else if (type == "SHUTDOWN") {
             LOG_INFO("[LlamaCppWorker] SHUTDOWN received — exiting");
             break;
+        } else if (type == "ABORT") {
+            // Nothing is generating: ack so the parent does not time out and
+            // escalate to killing the worker.
+            sendReady(cmd.value("command_id", ""));
         } else if (type == "SAVE_KV") {
             // KV save/restore not yet supported for llamacpp (MVP scope)
             std::string command_id = cmd.value("command_id", "");

@@ -45,9 +45,9 @@ LlamaCppWorkerManager& LlamaCppBackend::worker() {
 BackendCapabilities LlamaCppBackend::capabilities() const {
     auto& cfg = ModelConfigManager::getInstance();
     return BackendCapabilities{
-        // MVP: full merged message history is re-rendered and re-decoded
-        // every EXECUTE (KV cache cleared at the start of handleExecute()) —
-        // no incremental KV reuse across turns yet.
+        // Full merged message history is re-rendered every EXECUTE; with KV
+        // reuse on, the worker keeps the matching prefix per session and
+        // decodes only the rest (off: KV cleared at the start of each EXECUTE).
         .context_strategy             = ContextStrategy::FULL_RECOMPUTE,
         .context_window               = current_model_id_.empty()
                                             ? 4096
@@ -131,6 +131,42 @@ std::string LlamaCppBackend::writeWorkerConfigFile(const std::string& model_id,
         cfg["tensor_split"] = model_config.tensor_split;
     }
 
+    // Per-session KV reuse: per-model manifest KvReuse / NSeqMax. Operator
+    // overrides: GENAI_LLAMACPP_KV_REUSE (1 = on, anything else = off) and
+    // GENAI_LLAMACPP_N_SEQ_MAX (sessions that keep KV); empty values are
+    // ignored. The per-session checkpoint count is fixed inside the worker.
+    bool kv_reuse = model_config.kv_reuse;
+    int n_seq_max = model_config.n_seq_max;
+    if (const char* env = std::getenv("GENAI_LLAMACPP_KV_REUSE"); env && env[0] != '\0') {
+        const std::string value(env);
+        kv_reuse = value == "1";
+        if (value != "1" && value != "0") {
+            LOG_WARN("[LlamaCppBackend] GENAI_LLAMACPP_KV_REUSE='" << value
+                     << "' is not 1 or 0; treating as off");
+        }
+    }
+    if (const char* env = std::getenv("GENAI_LLAMACPP_N_SEQ_MAX"); env && env[0] != '\0') {
+        try {
+            n_seq_max = std::stoi(env);
+        } catch (...) {
+            LOG_WARN("[LlamaCppBackend] GENAI_LLAMACPP_N_SEQ_MAX='" << env
+                     << "' is not an integer; keeping " << n_seq_max);
+        }
+    }
+    if (n_seq_max > 16) {
+        // The worker clamps kv_sessions to 16; say so instead of silently capping.
+        LOG_WARN("[LlamaCppBackend] N_SEQ_MAX=" << n_seq_max
+                 << " exceeds the worker limit of 16; it will be capped");
+    }
+    kv_reuse_ = kv_reuse;
+    if (kv_reuse_) {
+        // The worker reads the session count (0 = off). It may still turn
+        // reuse off at load if the context has no sequence memory.
+        cfg["kv_sessions"] = std::max(1, n_seq_max);
+        LOG_INFO("[LlamaCppBackend] KV reuse on: model=" << model_id
+                 << " sessions=" << std::max(1, n_seq_max));
+    }
+
     std::ofstream out(sidecar_path);
     if (!out) {
         throw std::runtime_error(
@@ -200,6 +236,7 @@ void LlamaCppBackend::unloadModel(bool force) {
     }
 
     current_model_id_.clear();
+    kv_reuse_ = false;
     loaded_worker_supports_image_ = false;
     loaded_worker_supports_audio_ = false;
 }
@@ -362,11 +399,37 @@ void LlamaCppBackend::resetKv(const std::string& session_id) {
 // terminateWorker() / forceKillActiveWorker()
 // -----------------------------------------------------------------------------
 
+void LlamaCppBackend::clearSession(const std::string& session_id) {
+    // An empty id would make the worker clear every session's KV.
+    if (!kv_reuse_ || session_id.empty() || !worker_ || !worker_->isWorkerRunning()) {
+        return;
+    }
+    try {
+        worker_->sendReset(session_id);
+    } catch (const std::exception& e) {
+        LOG_WARN("[LlamaCppBackend] clearSession failed: session=" << session_id
+                 << " error=" << e.what());
+    }
+}
+
+bool LlamaCppBackend::sendAbort(const std::string& session_id) {
+    if (!worker_ || !worker_->isWorkerRunning()) {
+        return false;
+    }
+    try {
+        return worker_->sendAbort(session_id);
+    } catch (const std::exception& e) {
+        LOG_WARN("[LlamaCppBackend] sendAbort failed: " << e.what());
+        return false;
+    }
+}
+
 void LlamaCppBackend::terminateWorker(bool force) {
     if (worker_) {
         worker_->terminateWorker(force);
     }
     current_model_id_.clear();
+    kv_reuse_ = false;
     loaded_worker_supports_image_ = false;
     loaded_worker_supports_audio_ = false;
 }

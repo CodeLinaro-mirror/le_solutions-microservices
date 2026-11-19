@@ -251,6 +251,129 @@ bool tryParseJsonWithRepair(const std::string& candidate, json& out) {
     }
 }
 
+std::string normalizeLooseJson(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+
+    auto isIdentChar = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+    };
+    auto matchWord = [&](std::size_t i, const char* word) {
+        const std::size_t n = std::char_traits<char>::length(word);
+        if (text.compare(i, n, word) != 0) return std::size_t{0};
+        if (i > 0 && isIdentChar(text[i - 1])) return std::size_t{0};
+        if (i + n < text.size() && isIdentChar(text[i + n])) return std::size_t{0};
+        return n;
+    };
+
+    enum class Mode { Outside, DoubleQuoted, SingleQuoted };
+    Mode mode = Mode::Outside;
+    bool escaped = false;
+
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+
+        if (mode == Mode::DoubleQuoted) {
+            out.push_back(c);
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                mode = Mode::Outside;
+            }
+            continue;
+        }
+
+        if (mode == Mode::SingleQuoted) {
+            if (escaped) {
+                escaped = false;
+                // \' is not a valid JSON escape; emit a bare apostrophe.
+                if (c == '\'') {
+                    out.push_back('\'');
+                } else {
+                    out.push_back('\\');
+                    out.push_back(c);
+                }
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '\'') {
+                out.push_back('"');
+                mode = Mode::Outside;
+            } else if (c == '"') {
+                out += "\\\"";
+            } else {
+                out.push_back(c);
+            }
+            continue;
+        }
+
+        // Outside any string.
+        if (c == '"') {
+            mode = Mode::DoubleQuoted;
+            out.push_back(c);
+            continue;
+        }
+        if (c == '\'') {
+            mode = Mode::SingleQuoted;
+            out.push_back('"');
+            continue;
+        }
+        if (c == ',') {
+            // Drop a trailing comma before a closing brace/bracket.
+            std::size_t j = i + 1;
+            while (j < text.size() &&
+                   std::isspace(static_cast<unsigned char>(text[j]))) {
+                ++j;
+            }
+            if (j < text.size() && (text[j] == '}' || text[j] == ']')) {
+                continue;
+            }
+            out.push_back(c);
+            continue;
+        }
+
+        struct Word { const char* from; const char* to; };
+        static const Word kWords[] = {
+            {"True", "true"}, {"False", "false"}, {"None", "null"},
+            {"NaN", "null"}, {"Infinity", "null"},
+        };
+        bool replaced = false;
+        for (const auto& w : kWords) {
+            const std::size_t n = matchWord(i, w.from);
+            if (n > 0) {
+                // "-Infinity": drop the sign already emitted.
+                if (std::string(w.from) == "Infinity" && !out.empty() &&
+                    out.back() == '-') {
+                    out.pop_back();
+                }
+                out += w.to;
+                i += n - 1;
+                replaced = true;
+                break;
+            }
+        }
+        if (replaced) continue;
+
+        out.push_back(c);
+    }
+    return out;
+}
+
+json parseLooseValue(const std::string& text) {
+    try {
+        return json::parse(text);
+    } catch (...) {
+        // fall through to repair
+    }
+    try {
+        return json::parse(normalizeLooseJson(text));
+    } catch (...) {
+        // fall through to the full repair chain
+    }
+    return parseJsonWithRepair(text);
+}
+
 std::vector<json> extractAllJsonObjects(const std::string& text) {
     std::vector<json> results;
 

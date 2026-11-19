@@ -102,6 +102,14 @@ services:
       - MAX_REPLICAS_PER_MODEL=${MAX_REPLICAS_PER_MODEL:-1}
       - MAX_PRIORITY_DRIVEN_REPLICAS_PER_MODEL=${MAX_PRIORITY_DRIVEN_REPLICAS_PER_MODEL:-0}
 
+      # Advanced (llama.cpp per-session KV reuse; off by default). Override the per-model
+      # manifest KvReuse / NSeqMax. Uncomment to use:
+      #   GENAI_LLAMACPP_KV_REUSE=1     only the value 1 turns it on (true/yes count as off); 0 = off
+      #   GENAI_LLAMACPP_N_SEQ_MAX=2    sessions that keep KV at once (not parallel decoding);
+      #                                 KV memory grows as context_size x N
+      # - GENAI_LLAMACPP_KV_REUSE=${GENAI_LLAMACPP_KV_REUSE:-}
+      # - GENAI_LLAMACPP_N_SEQ_MAX=${GENAI_LLAMACPP_N_SEQ_MAX:-}
+
       - SNPE_DELEGATE=${SNPE_DELEGATE:-dsp}
       - LITERT_HW_ACCELERATORS=${LITERT_HW_ACCELERATORS:-5}
 

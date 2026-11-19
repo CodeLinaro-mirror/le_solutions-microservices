@@ -200,6 +200,7 @@ int evictLlamaCppMultimodalHistory(
     int active_context,
     int requested_output_positions,
     float compaction_threshold,
+    float compaction_target,
     float audio_positions_per_second,
     int image_positions_per_item) {
     if (active_context <= 0) {
@@ -216,7 +217,18 @@ int evictLlamaCppMultimodalHistory(
     int evicted_messages = 0;
     MultimodalInputEstimate estimate = estimateMultimodalInput(
         messages, tools, media, audio_positions_per_second, image_positions_per_item);
-    while (estimate.total() > planning_input_budget) {
+    if (estimate.total() <= planning_input_budget) {
+        return 0;
+    }
+
+    // Hysteresis: once the threshold is crossed, evict down to a lower target
+    // so the next turns fit without evicting again. Evicting only to the
+    // threshold would change the prompt prefix on almost every request and
+    // defeat KV reuse.
+    const int eviction_floor = std::min(
+        planning_input_budget,
+        static_cast<int>(active_context * std::max(0.0f, compaction_target)));
+    while (estimate.total() > eviction_floor) {
         const auto range = oldestCompleteTurn(messages);
         if (range.first >= range.second) {
             break;
@@ -305,6 +317,7 @@ std::unique_ptr<qai_forge::PreparedGenerationState> LlamaCppOrchestrator::prepar
         active_context,
         max_tokens,
         kCompactionThreshold,
+        kCompactionTarget,
         config.audio_positions_per_second,
         config.image_positions_per_item);
     if (evicted_messages > 0) {
@@ -493,7 +506,12 @@ StandardResponse LlamaCppOrchestrator::execute(
         prepared->media,
         prepared->enable_thinking);
 
-    backend.resetKvAsync();
+    // With KV reuse the session keeps its KV for the next turn; the worker
+    // verifies the cached tokens against the next prompt. After an error the
+    // worker already dropped what it could not trust, but reset to be safe.
+    if (!llama_backend->kvReuseEnabled() || inference_error) {
+        backend.resetKvAsync();
+    }
     if (inference_error) {
         GenAIErrorCode code = GenAIErrorCode::INFERENCE_FAILED;
         if (error_code == "unsupported_modality") {

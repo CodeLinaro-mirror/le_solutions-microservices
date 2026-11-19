@@ -136,14 +136,27 @@ public:
         std::function<void(const IPCErrorEvent&)> on_error);
 
     /**
-     * Called after context compaction. FULL_RECOMPUTE already clears the KV
-     * cache on every EXECUTE, so this is a no-op — kept for interface parity.
+     * No-op: the worker compares each prompt with the cached tokens, so a
+     * compacted prompt just shortens the reused prefix.
      */
     void onContextCompacted() override {}
+
+    /** True when the loaded model keeps per-session KV between turns. */
+    bool kvReuseEnabled() const noexcept { return kv_reuse_; }
+
+    /**
+     * Stops the running generation of one session without killing the worker
+     * (the worker polls for ABORT between decode steps), so other sessions
+     * keep their KV.
+     */
+    bool sendAbort(const std::string& session_id) override;
 
     void saveKv(const std::string& name, const std::string& session_id = "")    override;
     void restoreKv(const std::string& name, const std::string& session_id = "") override;
     void resetKv(const std::string& session_id = "")                            override;
+
+    /** Frees the session's KV slot in the worker (no-op when reuse is off). */
+    void clearSession(const std::string& session_id) override;
 
     void terminateWorker(bool force = false) override;
     bool forceKillActiveWorker() override;
@@ -166,6 +179,7 @@ private:
                                       const ModelConfig& model_config);
 
     std::string current_model_id_;
+    bool kv_reuse_ = false;
     bool loaded_worker_supports_image_ = false;
     bool loaded_worker_supports_audio_ = false;
     std::unique_ptr<LlamaCppWorkerManager> worker_;
