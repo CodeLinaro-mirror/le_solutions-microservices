@@ -130,6 +130,16 @@ struct Lane {
     bool executing = false;
     bool failed = false;
     bool reinitializing = false;
+    // KV reuse: the lane is idle but still holds `session_id`'s KV, so that
+    // session's next turn can reuse it. Cleared when the lane is taken by
+    // another session (needs_reset) or reset.
+    bool retained = false;
+    // Reset the dialog before the next query (set when a retained lane is
+    // taken over by another session).
+    bool needs_reset = false;
+    // Prompt of the last successful turn on this lane (KV reuse only). Used to
+    // detect a follow-up that shares nothing with the resident KV.
+    std::string last_prompt;
     // Set by the sweep thread, under both g_lanes_mutex and mutex, at the
     // instant it selects this idle lane for eviction — closes the race
     // where acquireLane() could otherwise grab the lane in the gap between
@@ -155,6 +165,9 @@ static std::string g_config_file;
 static std::string g_sampler_config;
 static int g_priority = 100; // GENIE_DIALOG_PRIORITY_NORMAL default
 static int g_max_slots = 1;
+// KV reuse (INIT "kv_reuse"): queries use REWIND and a finished turn leaves its
+// lane retained instead of waiting for the parent's RESET.
+static bool g_kv_reuse = false;
 static std::chrono::milliseconds g_idle_timeout{90000};
 
 // ── Lane growth (builder thread) ─────────────────────────────────────────────
@@ -176,15 +189,29 @@ static std::atomic<bool> g_sweep_stop{false};
 static std::mutex g_sweep_cv_mutex;
 static std::condition_variable g_sweep_cv;
 
+// A follow-up sharing fewer leading characters than this is treated as sharing
+// no KV, and the lane is reset first.
+static constexpr size_t kMinSharedPrefixChars = 16;
+
+static size_t commonPrefixLength(const std::string& a, const std::string& b) {
+    const size_t limit = std::min(a.size(), b.size());
+    size_t n = 0;
+    while (n < limit && a[n] == b[n]) ++n;
+    return n;
+}
+
 static void laneLoop(Lane* lane) {
     for (;;) {
         std::unique_ptr<Request> request;
+        bool reset_first = false;
         {
             std::unique_lock<std::mutex> lock(lane->mutex);
             lane->cv.wait(lock, [lane] { return lane->stop || lane->request != nullptr; });
             if (lane->stop && !lane->request) return;
             request = std::move(lane->request);
             lane->executing = true;
+            reset_first = lane->needs_reset;
+            lane->needs_reset = false;
         }
 
         std::string accumulated;
@@ -192,6 +219,24 @@ static void laneLoop(Lane* lane) {
         std::string error_message;
         bool success = false;
         try {
+            // Taken over from another session: drop that session's KV first.
+            // Also when the prompt shares no real prefix with the resident KV:
+            // on a shared engine, REWIND would then decode it after the old
+            // KV instead of replacing it.
+            if (!reset_first && g_kv_reuse && !lane->last_prompt.empty()) {
+                const size_t shared = commonPrefixLength(lane->last_prompt, request->prompt);
+                const bool no_prefix = shared < kMinSharedPrefixChars;
+                LOG_INFO("[llmWorker] KV_PREFIX lane_id=" << lane->lane_id
+                         << " session=" << request->session_id
+                         << " shared_chars=" << shared
+                         << " prompt_chars=" << request->prompt.size()
+                         << " reset=" << (no_prefix ? 1 : 0));
+                if (no_prefix) reset_first = true;
+            }
+            if (reset_first) {
+                lane->engine->reset();
+                lane->last_prompt.clear();
+            }
             lane->engine->generate(request->prompt, request->config,
                 [request = request.get(), &accumulated, &finish_reason](
                     const std::string& token, const std::string& finish) {
@@ -219,11 +264,22 @@ static void laneLoop(Lane* lane) {
             error_message = e.what();
         }
 
-        // Generation is complete, but the lane remains reserved until the
-        // parent sends the asynchronous session RESET command.
+        // Generation is complete. Without KV reuse the lane stays reserved
+        // until the parent sends the asynchronous session RESET. With reuse a
+        // successful turn leaves the lane retained: free to be taken over,
+        // but holding this session's KV for its next turn.
         {
             std::lock_guard<std::mutex> lock(lane->mutex);
             lane->executing = false;
+            if (g_kv_reuse) {
+                if (success) lane->last_prompt = request->prompt;
+                else lane->last_prompt.clear();
+            }
+            if (g_kv_reuse && success) {
+                lane->busy = false;
+                lane->retained = true;
+                lane->idle_since = std::chrono::steady_clock::now();
+            }
         }
 
         if (success) {
@@ -237,32 +293,72 @@ static void laneLoop(Lane* lane) {
     }
 }
 
+// A lane that can take a new request. Caller holds the lane's mutex.
+static bool laneUsable(const Lane& lane) {
+    return !lane.busy && !lane.failed && !lane.reinitializing && !lane.request &&
+           !lane.evicting;
+}
+
+// Order: (1) the lane retaining this session's KV, (2) an empty lane, (3) with
+// the pool at capacity, the least recently used retained lane, which is reset
+// before use. Returns null if none: the caller then grows the pool or fails.
 static Lane* acquireLane(const std::string& session_id) {
     std::lock_guard<std::mutex> lock(g_lanes_mutex);
+
+    auto take = [&](Lane& lane, const char* reason) {
+        lane.busy = true;
+        lane.retained = false;
+        lane.session_id = session_id;
+        LOG_INFO("[llmWorker] LANE_ACQUIRE lane_id=" << lane.lane_id
+                 << " session=" << session_id << " reason=" << reason
+                 << " lane_count=" << g_lanes.size());
+        return &lane;
+    };
+
+    if (g_kv_reuse && !session_id.empty()) {
+        for (auto& lane : g_lanes) {
+            std::lock_guard<std::mutex> lane_lock(lane->mutex);
+            if (laneUsable(*lane) && lane->retained && lane->session_id == session_id) {
+                return take(*lane, "kv_reuse");
+            }
+        }
+    }
     for (auto& lane : g_lanes) {
         std::lock_guard<std::mutex> lane_lock(lane->mutex);
-        if (!lane->busy && !lane->failed && !lane->reinitializing && !lane->request &&
-            !lane->evicting) {
-            lane->busy = true;
-            lane->session_id = session_id;
-            LOG_INFO("[llmWorker] LANE_ACQUIRE lane_id=" << lane->lane_id
-                     << " session=" << session_id
-                     << " lane_count=" << g_lanes.size());
-            return lane.get();
+        if (laneUsable(*lane) && !lane->retained) {
+            return take(*lane, "empty");
+        }
+    }
+    if (g_kv_reuse && static_cast<int>(g_lanes.size()) >= g_max_slots) {
+        Lane* lru = nullptr;
+        for (auto& lane : g_lanes) {
+            std::lock_guard<std::mutex> lane_lock(lane->mutex);
+            if (laneUsable(*lane) && lane->retained &&
+                (!lru || lane->idle_since < lru->idle_since)) {
+                lru = lane.get();
+            }
+        }
+        if (lru) {
+            std::lock_guard<std::mutex> lane_lock(lru->mutex);
+            lru->needs_reset = true;
+            return take(*lru, "kv_takeover");
         }
     }
     return nullptr;
 }
 
-static Lane* findLane(const std::string& session_id) {
+// With include_retained, also matches an idle lane retaining the session's KV.
+static Lane* findLane(const std::string& session_id, bool include_retained = false) {
     std::lock_guard<std::mutex> lock(g_lanes_mutex);
     for (auto& lane : g_lanes) {
         std::lock_guard<std::mutex> lane_lock(lane->mutex);
-        if (lane->busy && lane->session_id == session_id) return lane.get();
+        if (lane->session_id == session_id &&
+            (lane->busy || (include_retained && lane->retained))) {
+            return lane.get();
+        }
     }
     return nullptr;
 }
-
 static std::unique_ptr<Request> buildRequestFromCmd(const json& cmd,
                                                       const std::string& event_id,
                                                       const std::string& session_id) {
@@ -278,6 +374,7 @@ static std::unique_ptr<Request> buildRequestFromCmd(const json& cmd,
     request->config.presence_penalty = cmd.value("presence_penalty", 0.0f);
     request->config.frequency_penalty = cmd.value("frequency_penalty", 0.0f);
     request->config.bypass_think_filter = cmd.value("bypass_think_filter", false);
+    request->config.kv_rewind = g_kv_reuse;
     return request;
 }
 
@@ -509,6 +606,7 @@ int main() {
             // Only the first lane is built eagerly; the rest grow on demand
             // (see builderLoop) up to g_max_slots as concurrency requires.
             g_max_slots = std::max(1, cmd.value("max_slots", 1));
+            g_kv_reuse = cmd.value("kv_reuse", false);
             g_idle_timeout = std::chrono::milliseconds(
                 std::max(1000, cmd.value("idle_timeout_ms", 90000)));
             g_model = cmd.value("model", "");
@@ -579,7 +677,7 @@ int main() {
         } else if (type == "RESET") {
             const std::string cid = cmd.value("command_id", "");
             const std::string session_id = cmd.value("session_id", "");
-            Lane* lane = findLane(session_id);
+            Lane* lane = findLane(session_id, /*include_retained=*/true);
             if (!lane) {
                 send_message({{"type","ERROR"},{"command_id",cid},
                               {"message","No lane found for session"}});
@@ -587,7 +685,7 @@ int main() {
             }
             if (lane) {
                 std::lock_guard<std::mutex> lock(lane->mutex);
-                if (lane->busy && !lane->executing && !lane->request) {
+                if ((lane->busy || lane->retained) && !lane->executing && !lane->request) {
                     if (lane->failed || lane->reinitializing) {
                         send_message({{"type","ERROR"},{"command_id",cid},
                                       {"message","Lane requires reinitialization"}});
@@ -597,6 +695,7 @@ int main() {
                         const unsigned long long lane_id = lane->lane_id;
                         lane->engine->reset();
                         lane->busy = false;
+                        lane->retained = false;
                         lane->failed = false;
                         lane->session_id.clear();
                         lane->idle_since = std::chrono::steady_clock::now();

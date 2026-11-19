@@ -101,14 +101,16 @@ public:
                                    const std::string& config_file,
                                    const std::string& sampler_config,
                                    int max_slots,
-                                   bool streaming = true) {
+                                   bool streaming = true,
+                                   bool kv_reuse = false) {
         return {
             {"type", CommandType::INIT},
             {"model", model_id},
             {"config_file", config_file},
             {"sampler_config", sampler_config},
             {"streaming", streaming},
-            {"max_slots", max_slots}
+            {"max_slots", max_slots},
+            {"kv_reuse", kv_reuse}
         };
     }
 

@@ -49,9 +49,11 @@ struct ModelConfig {
     std::string flash_attn_type;            // "auto" | "disabled" | "" (unset, defaults to disabled)
     std::optional<int> gpu_layers;          // per-model n_gpu_layers override, unset if absent
     std::vector<float> tensor_split;        // per-device split ratios, empty if absent
-    // llama.cpp per-session KV reuse (geniex.json KvReuse / NSeqMax). Off by
-    // default. n_seq_max is how many sessions keep KV at once (not parallel
-    // decoding), each costing a context of KV memory.
+    // Per-session KV reuse. llama.cpp: geniex.json KvReuse / NSeqMax, off by
+    // default; n_seq_max is how many sessions keep KV at once (not parallel
+    // decoding), each costing a context of KV memory. GenIE LLMs: on by
+    // default (metadata genie.kv_reuse = false turns it off); lanes come from
+    // batching max-slots.
     bool kv_reuse = false;
     int n_seq_max = 1;
 

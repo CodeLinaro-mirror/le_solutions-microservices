@@ -284,8 +284,12 @@ LlmEngine::~LlmEngine() = default;
 void LlmEngine::generate(const std::string& prompt,
                           const GenerationConfig& config,
                           TokenCallback callback) {
+    // GenIE asserts temp > 0 (the worker aborts otherwise), so a client's
+    // temperature 0 (greedy) becomes a tiny positive value, which is nearly greedy.
+    const float temperature = config.temperature > 0.0f ? config.temperature : 1e-3f;
+
     // ── Apply sampler config if non-default ───────────────────────────────────
-    if (config.temperature != 1.0f || config.top_p != 1.0f || config.top_k > 0 ||
+    if (temperature != 1.0f || config.top_p != 1.0f || config.top_k > 0 ||
         config.presence_penalty != 0.0f || config.frequency_penalty != 0.0f) {
         // Lazy-initialize sampler handle
         if (!m_impl->sampler_handle) {
@@ -305,9 +309,9 @@ void LlmEngine::generate(const std::string& prompt,
             GenieSamplerConfig_createFromJson(sc_json.c_str(), &sc_handle);
 
         if (sc_handle) {
-            if (config.temperature != 1.0f)
+            if (temperature != 1.0f)
                 GenieSamplerConfig_setParam(sc_handle, "temp",
-                    std::to_string(config.temperature).c_str());
+                    std::to_string(temperature).c_str());
             if (config.top_p != 1.0f)
                 GenieSamplerConfig_setParam(sc_handle, "top-p",
                     std::to_string(config.top_p).c_str());
@@ -338,7 +342,7 @@ void LlmEngine::generate(const std::string& prompt,
     int32_t status = GenieDialog_query(
         m_impl->dialog_handle,
         prompt.c_str(),
-        GENIE_DIALOG_SENTENCE_COMPLETE,
+        config.kv_rewind ? GENIE_DIALOG_SENTENCE_REWIND : GENIE_DIALOG_SENTENCE_COMPLETE,
         dialogCallback,
         &ctx);
 

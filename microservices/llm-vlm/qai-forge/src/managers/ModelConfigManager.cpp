@@ -1062,16 +1062,42 @@ ModelConfig ModelConfigManager::parseMetadataJson(const json& metadata, const st
                 }
                 return false;
             };
+            // Genie passes "batching" through unvalidated, so a typo is
+            // silently ignored. Warn on keys the scheduler does not read.
+            auto warnUnknownBatchingKeys = [&](const json& engine_config) {
+                static const std::set<std::string> kKnownKeys{
+                    "max-slots", "mixed-prefill-decode",
+                    "prefill-chunk-size", "coalesce-window-us"};
+                if (!engine_config.is_object() || !engine_config.contains("batching") ||
+                    !engine_config["batching"].is_object()) {
+                    return;
+                }
+                for (const auto& item : engine_config["batching"].items()) {
+                    if (!kKnownKeys.count(item.key())) {
+                        LOG_WARN("[ModelConfigManager] " << config.config_file
+                                 << ": unknown engine.batching key '" << item.key()
+                                 << "' (ignored by Genie)");
+                    }
+                }
+            };
             if (engine.is_array()) {
-                for (const auto& engine_config : engine)
+                for (const auto& engine_config : engine) {
                     config.shared_engine = config.shared_engine || hasSharedEngine(engine_config);
+                    warnUnknownBatchingKeys(engine_config);
+                }
             } else {
                 config.shared_engine = hasSharedEngine(engine);
+                warnUnknownBatchingKeys(engine);
             }
         } catch (...) {
             config.max_slots = 1;
             config.shared_engine = false;
         }
+    }
+
+    // GenIE KV reuse is on unless the bundle's genie section sets kv_reuse=false.
+    if (config.runtime == "genie") {
+        config.kv_reuse = genie.value("kv_reuse", true);
     }
 
     config.memory_requirement_mb = calculateMemoryFromBinFiles(bundle_path, metadata.value("model_files", json::object()));
@@ -1322,16 +1348,16 @@ std::vector<ModelConfig> ModelConfigManager::parseGenieXJson(const json& manifes
     if (manifest.contains("GpuLayers") && manifest["GpuLayers"].is_number_integer()) {
         config.gpu_layers = manifest["GpuLayers"].get<int>();
     }
-    if (manifest.contains("TensorSplit") && manifest["TensorSplit"].is_array()) {
-        for (const auto& v : manifest["TensorSplit"]) {
-            if (v.is_number()) config.tensor_split.push_back(v.get<float>());
-        }
-    }
     if (manifest.contains("KvReuse") && manifest["KvReuse"].is_boolean()) {
         config.kv_reuse = manifest["KvReuse"].get<bool>();
     }
     if (manifest.contains("NSeqMax") && manifest["NSeqMax"].is_number_integer()) {
         config.n_seq_max = std::max(1, manifest["NSeqMax"].get<int>());
+    }
+    if (manifest.contains("TensorSplit") && manifest["TensorSplit"].is_array()) {
+        for (const auto& v : manifest["TensorSplit"]) {
+            if (v.is_number()) config.tensor_split.push_back(v.get<float>());
+        }
     }
 
     // ── Config / entry file ───────────────────────────────────────────────────

@@ -77,6 +77,12 @@ services:
       - MAX_REPLICAS_PER_MODEL=${MAX_REPLICAS_PER_MODEL:-1}
       - MAX_PRIORITY_DRIVEN_REPLICAS_PER_MODEL=${MAX_PRIORITY_DRIVEN_REPLICAS_PER_MODEL:-0}
 
+      # GenIE LLM per-session KV reuse is on by default (a bundle can turn it off with
+      # genie.kv_reuse=false). This overrides the bundle for all GenIE LLMs:
+      #   GENAI_GENIE_KV_REUSE=0   turn KV reuse off     GENAI_GENIE_KV_REUSE=1   force it on
+      # Empty or unset leaves the bundle in charge; any other value is ignored with a warning.
+      - GENAI_GENIE_KV_REUSE=${GENAI_GENIE_KV_REUSE:-}
+
       # Advanced (llama.cpp per-session KV reuse; off by default). Override the per-model
       # manifest KvReuse / NSeqMax. Uncomment to use:
       #   GENAI_LLAMACPP_KV_REUSE=1     only the value 1 turns it on (true/yes count as off); 0 = off

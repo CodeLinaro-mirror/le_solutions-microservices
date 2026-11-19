@@ -113,6 +113,10 @@ public:
     // Set the effective concurrency selected by the backend before startup.
     void setMaxSlots(int max_slots);
 
+    // LLM worker: keep each session's KV between turns (REWIND queries,
+    // retained lanes). Set by the backend before startup.
+    void setKvReuse(bool kv_reuse) { kv_reuse_ = kv_reuse; }
+
     /**
      * Set provider-specific fields to merge into the next INIT command.
      * Consumed (and cleared) by startWorker() on the next worker launch.
@@ -333,6 +337,7 @@ private:
     // The backend supplies the effective value; VLM and LiteRT-LM are forced to 1. Governs
     // LLM max_slots_ controls session concurrency; VLM shared memory is single-slot.
     int max_slots_ = 1;
+    bool kv_reuse_ = false;
 
     // ── Watchdog ───────────────────────────────────────────────────────────
     // Background thread that kills the worker if it stops producing IPC

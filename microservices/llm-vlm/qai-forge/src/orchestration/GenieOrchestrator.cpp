@@ -71,6 +71,18 @@ std::string generateEventId() {
     return oss.str();
 }
 
+// With KV reuse the session keeps its KV for the next turn (Genie matches the
+// next prompt against it), so reset only after a failed turn, when the KV
+// state is unknown. Without reuse, reset after every turn.
+void resetKvUnlessReused(qai_forge::IGenerativeBackend& backend,
+                         const std::string& session_id,
+                         bool failed) {
+    const auto* genie_backend = dynamic_cast<const GenIEBackend*>(&backend);
+    if (failed || !genie_backend || !genie_backend->kvReuseEnabled()) {
+        backend.resetKvAsync(session_id);
+    }
+}
+
 json canonicalConversationMessages(const json& messages) {
     json canonical = json::array();
     if (!messages.is_array()) {
@@ -927,7 +939,7 @@ StandardResponse GenieOrchestrator::executeBlockingPrepared(
     }
 
     // ── Eager background KV reset ─────────────────────────────────────────────
-    backend.resetKvAsync(info.session_id);
+    resetKvUnlessReused(backend, info.session_id, had_error);
 
     if (had_error) {
         if (error_msg == kGenieContextExceededMarker) {
@@ -1158,7 +1170,7 @@ StandardResponse GenieOrchestrator::executeStreamingPrepared(
     }
 
     // ── Eager background KV reset ─────────────────────────────────────────────
-    backend.resetKvAsync(info.session_id);
+    resetKvUnlessReused(backend, info.session_id, had_error);
 
     if (had_error) {
         if (error_msg == kGenieContextExceededMarker) {
@@ -1629,9 +1641,10 @@ void GenieOrchestrator::postTurnProcessing(
              << overhead_tokens << ", target=" << eviction_target << ")");
 
     // ── Step 1: Summarize eviction batch ─────────────────────────────────────
-    // The KV cache was reset by resetKvAsync() before this call.
-    // generateSummary() calls backend.generate() which calls waitForPendingReset()
-    // internally, ensuring the KV is clean before the summarization inference.
+    // Without KV reuse the KV was reset after the turn; with reuse it still holds
+    // the conversation, and the summary prompt rewinds past the mismatch. Either
+    // way the KV is reset after each inference below.
+    // generateSummary() calls backend.generate(), which waits for any pending reset.
     try {
         auto [summary_text, summary_tokens] = generateSummary(
             session, eviction_batch, model_id, max_summary_tok, backend);

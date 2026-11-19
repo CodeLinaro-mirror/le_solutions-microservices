@@ -27,6 +27,10 @@ struct GenerationConfig {
     // When false (default), think blocks are silently filtered inside LlmEngine.
     // Layer 2's ReasoningRouter handles routing when this is true.
     bool  bypass_think_filter = false;
+
+    // When true, the query uses GENIE_DIALOG_SENTENCE_REWIND: Genie matches the
+    // prompt against the tokens already in KV and decodes only the rest.
+    bool  kv_rewind = false;
 };
 
 // ── Image buffer ──────────────────────────────────────────────────────────────

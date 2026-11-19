@@ -397,8 +397,12 @@ void VlmEngine::generate(const std::string& prompt,
                           const std::vector<ImageBuffer>& images,
                           const GenerationConfig& config,
                           TokenCallback callback) {
+    // GenIE asserts temp > 0 (the worker aborts otherwise), so a client's
+    // temperature 0 (greedy) becomes a tiny positive value, which is nearly greedy.
+    const float temperature = config.temperature > 0.0f ? config.temperature : 1e-3f;
+
     // ── Apply sampler config if non-default ───────────────────────────────────
-    if (config.temperature != 1.0f || config.top_p != 1.0f || config.top_k > 0 ||
+    if (temperature != 1.0f || config.top_p != 1.0f || config.top_k > 0 ||
         config.presence_penalty != 0.0f || config.frequency_penalty != 0.0f) {
         if (!m_impl->sampler_handle)
             GenieNode_getSampler(m_impl->text_generator_node, &m_impl->sampler_handle);
@@ -413,9 +417,9 @@ void VlmEngine::generate(const std::string& prompt,
             GenieSamplerConfig_createFromJson(sc_json.c_str(), &sc_handle);
 
         if (sc_handle) {
-            if (config.temperature != 1.0f)
+            if (temperature != 1.0f)
                 GenieSamplerConfig_setParam(sc_handle, "temp",
-                    std::to_string(config.temperature).c_str());
+                    std::to_string(temperature).c_str());
             if (config.top_p != 1.0f)
                 GenieSamplerConfig_setParam(sc_handle, "top-p",
                     std::to_string(config.top_p).c_str());

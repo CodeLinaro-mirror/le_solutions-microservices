@@ -201,6 +201,9 @@ private:
     InferenceWorkerManager& llmWorker();
     VlmInferenceWorkerManager& vlmWorker();
     int effectiveMaxConcurrent(const std::string& model_id) const;
+    // True when the LLM keeps each session's KV between turns (default for
+    // GenIE LLMs; the bundle's genie.kv_reuse=false turns it off).
+    bool kvReuseFor(const std::string& model_id) const;
 
     void loadModel(
         const std::string& model_id,
@@ -211,6 +214,14 @@ private:
     // Updated by ensureWorkerRunning() on each request.
     std::string current_model_id_;
     std::atomic<bool> current_is_vlm_{false};
+
+public:
+    /** True when the loaded LLM keeps per-session KV between turns. */
+    bool kvReuseEnabled() const {
+        return !current_model_id_.empty() && !current_is_vlm_.load() &&
+               kvReuseFor(current_model_id_);
+    }
+private:
 
     std::unique_ptr<InferenceWorkerManager>    llm_worker_;
     std::unique_ptr<VlmInferenceWorkerManager> vlm_worker_;

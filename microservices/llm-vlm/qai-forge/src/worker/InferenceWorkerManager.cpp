@@ -362,7 +362,8 @@ void InferenceWorkerManager::startWorker(
     }
 
     // Send INIT command
-    json init_cmd = InferenceProtocol::createInitCommand(model_id, config_file, sampler_config, max_slots_);
+    json init_cmd = InferenceProtocol::createInitCommand(
+        model_id, config_file, sampler_config, max_slots_, /*streaming=*/true, kv_reuse_);
     if (init_options_.is_object()) {
         for (const auto& [key, value] : init_options_.items()) {
             init_cmd[key] = value;

@@ -25,12 +25,37 @@
 #include "qai_forge/worker/VlmInferenceWorkerManager.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/utils/Logger.h"
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 
 namespace {
+
+// GENAI_GENIE_KV_REUSE overrides the per-bundle genie.kv_reuse setting for all
+// GenIE LLMs: "1" forces KV reuse on, "0" forces it off. Unset or empty leaves
+// the bundle in charge. Any other value is ignored with a warning, because
+// reuse is on by default and a typo must not silently turn it off. Evaluated
+// once; the result is logged once.
+std::optional<bool> genieKvReuseOverride() {
+    static const std::optional<bool> override_value = []() -> std::optional<bool> {
+        const char* env = std::getenv("GENAI_GENIE_KV_REUSE");
+        if (!env || env[0] == '\0') {
+            return std::nullopt;
+        }
+        const std::string value(env);
+        if (value == "1" || value == "0") {
+            LOG_INFO("[GenIEBackend] GENAI_GENIE_KV_REUSE=" << value
+                     << " overrides the bundle's genie.kv_reuse for GenIE LLMs");
+            return value == "1";
+        }
+        LOG_WARN("[GenIEBackend] GENAI_GENIE_KV_REUSE='" << value
+                 << "' is not 1 or 0; ignoring it and using the bundle setting");
+        return std::nullopt;
+    }();
+    return override_value;
+}
 
 // Extracts the placed HTP device id from a GenIE ExecutionPlan. Throws for
 // malformed, non-GenIE, or automatic (no physical target) plans.
@@ -135,6 +160,14 @@ int GenIEBackend::effectiveMaxConcurrent(const std::string& model_id) const {
     const bool is_vlm = cfg.supportsVision(model_id);
     const bool shared_engine = cfg.hasSharedEngine(model_id);
     return (!is_vlm && max_slots > 1 && shared_engine) ? max_slots : 1;
+}
+
+bool GenIEBackend::kvReuseFor(const std::string& model_id) const {
+    if (const auto forced = genieKvReuseOverride()) {
+        return *forced;
+    }
+    const auto config = ModelConfigManager::getInstance().getModelConfig(model_id);
+    return config && config->kv_reuse;
 }
 
 BackendCapabilities GenIEBackend::capabilities() const {
@@ -297,6 +330,7 @@ void GenIEBackend::ensureWorkerRunning(const std::string& model_id,
     } else {
         LOG_DEBUG("[GenIEBackend] ensureWorkerRunning: LLM model=" << model_id);
         llmWorker().setMaxSlots(max_concurrent);
+        llmWorker().setKvReuse(kvReuseFor(model_id));
         llmWorker().ensureWorkerRunning(model_id, config_file, sampler_file, validator);
     }
 }
