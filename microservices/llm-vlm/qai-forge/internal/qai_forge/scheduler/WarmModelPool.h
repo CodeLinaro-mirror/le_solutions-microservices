@@ -54,6 +54,20 @@ struct WarmModelPoolConfig {
     // to one replica across turns; eviction is per-replica (EvictionPolicy
     // reasons on full RuntimeId).
     size_t max_replicas_per_model = 1;
+    // MAX_REPLICAS_PER_MODEL=auto: the pool resolves the cap to the HTP count
+    // times max_replicas_per_htp.
+    bool auto_replicas = false;
+    // Internal (not env-configurable). Replicas of one model that may share an
+    // HTP: they are time-sliced by the Hexagon scheduler, so a second one only
+    // helps by overlapping host work with device work. Set by the scheduler.
+    size_t max_replicas_per_htp = 1;
+    // Internal. Add a replica when the routed replica has no free slot; only
+    // active when max_replicas_per_model > 1.
+    bool proactive_scale_out = true;
+    std::chrono::milliseconds scale_out_cooldown = std::chrono::seconds(5);
+    // Internal. Idle timeout for replicas added by scale-out; the first
+    // replica keeps idle_timeout.
+    std::chrono::milliseconds extra_replica_idle_timeout = std::chrono::seconds(60);
     // Of the replicas allowed by max_replicas_per_model, at most this many
     // may be created solely to give a distinct RuntimePriority tier its own
     // replica (as opposed to being created because existing replicas are
@@ -97,6 +111,8 @@ struct ModelPoolRuntimeSnapshot {
     // the sole HIGH/CRITICAL replica when an equally-idle LOW/NORMAL one
     // exists (plan section 7).
     qai_forge::RuntimePriority native_priority = qai_forge::RuntimePriority::NORMAL;
+    // Added by proactive scale-out; expires after extra_replica_idle_timeout.
+    bool scaled_out = false;
 };
 
 struct ModelPoolSnapshot {
@@ -216,7 +232,29 @@ private:
         // priority promotion). New tier-matching submissions no longer
         // land here.
         bool retiring_for_priority = false;
+        // Added by proactive scale-out (shorter idle timeout).
+        bool scaled_out = false;
     };
+
+    // Proactive scale-out: when the replica a request is routed to has no
+    // free slot, warm up one more replica on an idle HTP. The request still
+    // goes to the existing replica. Activation runs from the event loop
+    // (outside mutex_), so it is queued in pending_warmups_.
+    void maybeScaleOutLocked(
+        const std::string& model_id,
+        qai_forge::RuntimePriority priority,
+        std::chrono::steady_clock::time_point now,
+        const std::vector<RuntimeCandidate>& candidates,
+        const qai_forge::execution::RuntimeId& chosen);
+    // Room for one more replica without evicting any other model.
+    bool hasCapacityWithoutEvictionLocked(const std::string& model_id) const;
+    struct PendingWarmup {
+        qai_forge::execution::RuntimeId runtime_id;
+        ModelLoadCoordinator::LoadReservation reservation;
+    };
+    std::vector<PendingWarmup> pending_warmups_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        last_scale_out_;
 
     // Sticky session -> replica mapping. Required because stateful
     // backends (GenIE/LlamaCpp/LiteRT-LM) hold live per-session KV-cache
@@ -258,6 +296,11 @@ private:
     void refreshTimedStateLocked(std::chrono::steady_clock::time_point now);
     void handleRuntimeStateChanged(const qai_forge::execution::RuntimeId& runtime_id,
                                 ModelRuntimeState state);
+
+    // Publishes each resident replica's queued + running load to the
+    // placement gateway (throttled), so new replicas land on the least busy HTP.
+    void publishLoadLocked(std::chrono::steady_clock::time_point now);
+    std::chrono::steady_clock::time_point last_load_publish_{};
 
     // Resolves (and lazily creates, up to max_replicas_per_model) the
     // replica this reserve() call should be routed to.

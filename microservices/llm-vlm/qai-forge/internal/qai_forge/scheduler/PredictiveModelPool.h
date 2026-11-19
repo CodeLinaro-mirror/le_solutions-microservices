@@ -147,11 +147,38 @@ private:
         // land here. Mirrors WarmModelPool::RuntimeRecord::
         // retiring_for_priority.
         bool retiring_for_priority = false;
+        // True if added by proactive scale-out (uses the shorter
+        // extra_replica_idle_timeout).
+        bool scaled_out = false;
+        // True if the pool created and warmed this replica without a job
+        // (scale-out or minimum replicas). Such a replica is dropped if its
+        // warm-up fails.
+        bool pool_created = false;
     };
+
+    // Proactive scale-out: when the replica a request is routed to has no
+    // free slot, warm up one more replica on an idle HTP. The request still
+    // goes to the existing replica.
+    void maybeScaleOutLocked(
+        const std::string& model_id,
+        qai_forge::RuntimePriority priority,
+        const std::vector<RuntimeCandidate>& candidates,
+        const qai_forge::execution::RuntimeId& chosen);
+    // Room for one more replica without evicting any other model.
+    bool hasCapacityWithoutEvictionLocked(const std::string& model_id) const;
+    // Drops pool-created replicas whose warm-up failed.
+    void reapFailedScaledOutLocked();
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        last_scale_out_;
 
     void evictIfNeeded(const std::string& model_id_to_load);
     bool ensureCapacityLocked(const std::string& model_id_to_load);
     void evictIdleModels();
+    // Publishes each resident replica's queued + running load to the
+    // placement gateway (throttled), so new replicas land on the least busy HTP.
+    void publishLoadLocked();
+    std::chrono::steady_clock::time_point last_load_publish_{};
+
     RuntimeRecord& routeOrCreateRuntimeLocked(
         const std::string& model_id,
         qai_forge::RuntimePriority priority = qai_forge::RuntimePriority::NORMAL);

@@ -4,6 +4,7 @@
 #include "qai_forge/scheduler/PredictiveModelPool.h"
 #include "qai_forge/backend/BackendFactory.h"
 #include "qai_forge/backend/PredictiveBackendAdapter.h"
+#include "qai_forge/scheduler/ScaleOutPolicy.h"
 #include "qai_forge/InternalDTOs.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/managers/SystemResourceManager.h"
@@ -81,6 +82,9 @@ PredictiveModelPool::PredictiveModelPool(
     if (!placement_) {
         placement_ = PlacementAdmissionGateway::createDefault();
     }
+    config_.max_replicas_per_model = placement_->resolveMaxReplicas(
+        config_.max_replicas_per_model, config_.auto_replicas,
+        config_.max_replicas_per_htp);
     if (config_.max_replicas_per_model == 0) {
         config_.max_replicas_per_model = 1;
     }
@@ -508,7 +512,10 @@ void PredictiveModelPool::evictIdleModels() {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 now - record.runtime->lastUsedAt());
 
-        if (idle_duration >= config_.idle_timeout) {
+        const auto idle_limit = record.scaled_out
+            ? std::min(config_.idle_timeout, config_.extra_replica_idle_timeout)
+            : config_.idle_timeout;
+        if (idle_duration >= idle_limit) {
             LOG_INFO("[PredictiveModelPool] Model '" << runtime_id.model_id
                      << "' replica=" << runtime_id.replica_id
                      << " idle for " << idle_duration.count()
@@ -583,10 +590,133 @@ void PredictiveModelPool::reaperLoop() {
     }
 }
 
+void PredictiveModelPool::publishLoadLocked() {
+    constexpr auto kPublishInterval = std::chrono::milliseconds(50);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_load_publish_ < kPublishInterval) {
+        return;
+    }
+    last_load_publish_ = now;
+
+    std::vector<HtpLoadTracker::ReplicaLoad> loads;
+    loads.reserve(runtimes_.size());
+    for (const auto& [runtime_id, record] : runtimes_) {
+        const size_t running = record.runtime->hasRunningJobRelaxed() ? 1 : 0;
+        loads.push_back({runtime_id,
+                         static_cast<uint32_t>(
+                             record.runtime->queueDepthRelaxed() + running)});
+    }
+    placement_->loadTracker().publish("predictive", std::move(loads));
+}
+
+bool PredictiveModelPool::hasCapacityWithoutEvictionLocked(
+    const std::string& model_id) const {
+    if (pending_reclaims_ > 0 || load_coordinator_->isMemoryTransitionActive()) {
+        return false;
+    }
+    // The model is already active, so only memory limits another replica
+    // (MAX_ACTIVE_MODELS counts distinct models, not replicas).
+    return availableMemoryMb() >=
+           modelMemoryMb(model_id) + config_.memory_headroom_mb;
+}
+
+void PredictiveModelPool::reapFailedScaledOutLocked() {
+    std::vector<qai_forge::execution::RuntimeId> failed;
+    for (const auto& [runtime_id, record] : runtimes_) {
+        if (record.pool_created &&
+            record.reservation_count == 0 &&
+            record.runtime->stateRelaxed() == ModelRuntimeState::Failed) {
+            failed.push_back(runtime_id);
+        }
+    }
+    for (const auto& runtime_id : failed) {
+        auto it = runtimes_.find(runtime_id);
+        std::unique_ptr<PredictiveModelRuntime> victim =
+            std::move(it->second.runtime);
+        runtimes_.erase(it);
+        auto bucket_it = replicas_by_model_.find(runtime_id.model_id);
+        if (bucket_it != replicas_by_model_.end()) {
+            auto& bucket = bucket_it->second;
+            bucket.erase(std::remove(bucket.begin(), bucket.end(), runtime_id),
+                         bucket.end());
+            if (bucket.empty()) {
+                replicas_by_model_.erase(bucket_it);
+            }
+        }
+        LOG_WARN("[PredictiveModelPool] Dropping pool-created replica that failed "
+                 "to load: model=" << runtime_id.model_id
+                 << " replica=" << runtime_id.replica_id);
+        ++pending_reclaims_;
+        enqueueForTeardown(std::move(victim));
+    }
+}
+
+void PredictiveModelPool::maybeScaleOutLocked(
+    const std::string& model_id,
+    qai_forge::RuntimePriority priority,
+    const std::vector<RuntimeCandidate>& candidates,
+    const qai_forge::execution::RuntimeId& chosen) {
+    if (!config_.proactive_scale_out || config_.max_replicas_per_model < 2) {
+        return;
+    }
+    const auto replicas_it = replicas_by_model_.find(model_id);
+    if (replicas_it == replicas_by_model_.end()) {
+        return;
+    }
+
+    ScaleOutInput input;
+    for (const RuntimeCandidate& candidate : candidates) {
+        if (candidate.runtime_id == chosen) {
+            input.best = &candidate;
+            break;
+        }
+    }
+    input.replicas = replicas_it->second.size();
+    input.max_replicas = config_.max_replicas_per_model;
+    for (const auto& runtime_id : replicas_it->second) {
+        const auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end() || !it->second.pool_created) {
+            continue;
+        }
+        const ModelRuntimeState state = it->second.runtime->stateRelaxed();
+        if (state != ModelRuntimeState::Idle &&
+            state != ModelRuntimeState::Running &&
+            state != ModelRuntimeState::Failed) {
+            input.replica_warming = true;
+        }
+    }
+    input.now = std::chrono::steady_clock::now();
+    const auto last_it = last_scale_out_.find(model_id);
+    if (last_it != last_scale_out_.end()) {
+        input.last_scale_out = last_it->second;
+    }
+    input.cooldown = config_.scale_out_cooldown;
+    input.target_available = [&] {
+        return placement_->hasRoomTarget(model_id, config_.max_replicas_per_htp);
+    };
+    input.capacity_available = [&] { return hasCapacityWithoutEvictionLocked(model_id); };
+    if (!shouldScaleOut(input)) {
+        return;
+    }
+
+    const uint64_t next_replica_id = replicas_it->second.back().replica_id + 1;
+    RuntimeRecord& record = createRuntimeLocked(
+        qai_forge::execution::RuntimeId{model_id, next_replica_id}, priority, false);
+    record.scaled_out = true;
+    record.pool_created = true;
+    record.runtime->prewarm();
+    last_scale_out_[model_id] = input.now;
+    LOG_INFO("[PredictiveModelPool] Scale-out: model=" << model_id
+             << " replica=" << next_replica_id << " (replica "
+             << chosen.replica_id << " has no free slot)");
+}
+
 PredictiveModelPool::RuntimeRecord&
 PredictiveModelPool::routeOrCreateRuntimeLocked(
     const std::string& model_id,
     qai_forge::RuntimePriority priority) {
+    publishLoadLocked();
+    reapFailedScaledOutLocked();
     auto replicas_it = replicas_by_model_.find(model_id);
     if (replicas_it == replicas_by_model_.end() ||
         replicas_it->second.empty()) {
@@ -611,6 +741,8 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(
             queue_depth >= config_.max_queue_depth_per_model) {
             continue;
         }
+        // Queued jobs approximate samples; good enough for ranking.
+        const size_t batch_capacity = record.runtime->batchCapacityRelaxed();
         candidates.push_back(RuntimeCandidate{
             runtime_id,
             toRoutingState(record.runtime->stateRelaxed()),
@@ -618,6 +750,8 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(
             record.runtime->hasRunningJobRelaxed(),
             record.runtime->healthyRelaxed(),
             record.native_priority,
+            batch_capacity,
+            batch_capacity > queue_depth ? batch_capacity - queue_depth : 0,
         });
     }
 
@@ -625,6 +759,7 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(
     PriorityAwareRoutingPolicy exact_policy(priority);
     const auto exact_chosen = exact_policy.choose(candidates);
     if (exact_chosen) {
+        maybeScaleOutLocked(model_id, priority, candidates, *exact_chosen);
         auto it = runtimes_.find(*exact_chosen);
         if (it != runtimes_.end()) {
             return it->second;

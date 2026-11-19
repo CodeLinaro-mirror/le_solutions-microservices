@@ -159,6 +159,17 @@ void PredictiveModelRuntime::start() {
              << " replica=" << runtime_id_.replica_id);
 }
 
+void PredictiveModelRuntime::prewarm() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_requested_) {
+            return;
+        }
+        prewarm_requested_ = true;
+    }
+    cv_.notify_one();
+}
+
 size_t PredictiveModelRuntime::requestBatchSize(
     const TensorInferenceRequest& request) {
     if (request.inputs.empty() || request.inputs.front().shape.empty() ||
@@ -343,9 +354,24 @@ void PredictiveModelRuntime::executorLoop() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this]() {
-                return stop_requested_ || !queue_.empty();
+                return stop_requested_ || !queue_.empty() || prewarm_requested_;
             });
             if (stop_requested_) break;
+
+            if (queue_.empty()) {
+                // Warm-up only: load the model so this replica can accept work.
+                prewarm_requested_ = false;
+                lock.unlock();
+                try {
+                    ensureModelLoaded();
+                } catch (const std::exception& error) {
+                    LOG_WARN("[PredictiveModelRuntime] Prewarm failed: model="
+                             << model_id_ << " replica=" << runtime_id_.replica_id
+                             << " message=\"" << error.what() << "\"");
+                }
+                continue;
+            }
+            prewarm_requested_ = false;
 
             const auto anchor_enqueued_at = queue_.front().enqueued_at;
             PredictiveJobPtr first = std::move(queue_.front().job);
@@ -718,9 +744,12 @@ void PredictiveModelRuntime::ensureModelLoaded() {
             plan.priority = native_priority_;
             qai_forge::execution::RuntimeLaunchRequest launch_request{
                 runtime_id_, model_id_, plan};
-            backend_->initialize(launch_request);
-            // (unchanged call site — PredictiveBackendAdapter::initialize()
-            // takes the same RuntimeLaunchRequest signature)
+            try {
+                backend_->initialize(launch_request);
+            } catch (...) {
+                placement_->reportLoadFailure(plan);
+                throw;
+            }
             placement_reservation_ = std::move(placement_admission.reservation);
             if (!backend_->isHealthy()) {
                 throw std::runtime_error(

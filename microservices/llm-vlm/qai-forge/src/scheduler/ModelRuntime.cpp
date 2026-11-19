@@ -506,6 +506,7 @@ ModelRuntimeAdmissionSnapshot ModelRuntime::admissionSnapshot() const {
     const size_t occupied = running_jobs_.size() + post_turn_sessions_.size();
     snapshot.available_capacity =
         max_concurrent_ > occupied ? max_concurrent_ - occupied : 0;
+    snapshot.max_concurrent = max_concurrent_;
     return snapshot;
 }
 
@@ -750,7 +751,12 @@ void ModelRuntime::executorLoop() {
                     plan.priority = native_priority_;
                     qai_forge::execution::RuntimeLaunchRequest launch_request{
                         runtime_id_, model_id_, plan};
-                    backend_->loadModel(launch_request);
+                    try {
+                        backend_->loadModel(launch_request);
+                    } catch (...) {
+                        placement_->reportLoadFailure(plan);
+                        throw;
+                    }
                     placement_reservation_ =
                         std::move(placement_admission.reservation);
                     reservation.release();

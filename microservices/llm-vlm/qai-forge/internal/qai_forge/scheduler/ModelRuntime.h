@@ -69,6 +69,8 @@ struct ModelRuntimeAdmissionSnapshot {
     // promotion destination instead of promoting a fixed one job per tick
     // regardless of real batch capacity.
     size_t available_capacity = 0;
+    // Backend's concurrent-job bound (1 for exclusive backends).
+    size_t max_concurrent = 1;
 };
 
 struct ModelRuntimeEvents {

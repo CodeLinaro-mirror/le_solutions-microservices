@@ -206,6 +206,10 @@ bool EvictionPolicy::isIdleTimeoutExpired(
     const ModelPoolRuntimeSnapshot& runtime,
     const EvictionPolicyConfig& config,
     std::chrono::steady_clock::time_point now) {
+    const auto idle_limit =
+        (runtime.scaled_out && config.extra_replica_idle_timeout.count() > 0)
+            ? std::min(config.idle_timeout, config.extra_replica_idle_timeout)
+            : config.idle_timeout;
     return config.idle_timeout.count() > 0 &&
            runtime.state == ModelRuntimeState::Idle &&
            runtime.active_reserved &&
@@ -214,7 +218,7 @@ bool EvictionPolicy::isIdleTimeoutExpired(
            !runtime.tool_lease_active &&
            runtime.queue.total() == 0 &&
            runtime.idle_since.has_value() &&
-           now - runtime.idle_since.value() >= config.idle_timeout;
+           now - runtime.idle_since.value() >= idle_limit;
 }
 
 bool EvictionPolicy::isEvictableIdleRuntime(

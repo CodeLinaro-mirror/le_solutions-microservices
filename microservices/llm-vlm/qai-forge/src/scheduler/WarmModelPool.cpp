@@ -4,6 +4,7 @@
 #include "qai_forge/scheduler/WarmModelPool.h"
 
 #include "qai_forge/scheduler/EvictionPolicy.h"
+#include "qai_forge/scheduler/ScaleOutPolicy.h"
 #include "qai_forge/backend/BackendFactory.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/managers/SystemResourceManager.h"
@@ -152,6 +153,9 @@ WarmModelPool::WarmModelPool(WarmModelPoolConfig config,
     if (config_.tool_response_timeout.count() <= 0) {
         config_.tool_response_timeout = std::chrono::seconds(30);
     }
+    config_.max_replicas_per_model = placement_->resolveMaxReplicas(
+        config_.max_replicas_per_model, config_.auto_replicas,
+        config_.max_replicas_per_htp);
     if (config_.max_replicas_per_model == 0) {
         config_.max_replicas_per_model = 1;
     }
@@ -636,6 +640,7 @@ ModelPoolSnapshot WarmModelPool::snapshotLocked() const {
             record.idle_since,
             record.native_priority,
         });
+        snapshot.runtimes.back().scaled_out = record.scaled_out;
     }
 
     return snapshot;
@@ -791,6 +796,37 @@ std::vector<WarmModelPool::PoolAction> WarmModelPool::planActionsLocked(
         }
     }
 
+    // Scaled-out replicas whose warm-up failed are dropped (nothing queued
+    // on them: they only accept work once loaded).
+    for (auto& entry : runtimes_) {
+        RuntimeRecord& record = entry.second;
+        if (record.scaled_out && !record.retiring_for_priority &&
+            record.state == ModelRuntimeState::Failed &&
+            record.reservation_count == 0) {
+            actions.push_back(PoolAction{
+                PoolActionType::Retire,
+                record.runtime->runtimeId(),
+                record.runtime.get(),
+                {},
+            });
+        }
+    }
+
+    // Warm-ups queued by maybeScaleOutLocked(): activate each new replica.
+    for (PendingWarmup& warmup : pending_warmups_) {
+        auto it = runtimes_.find(warmup.runtime_id);
+        if (it == runtimes_.end()) {
+            continue;  // replica gone; the reservation releases on destruction
+        }
+        actions.push_back(PoolAction{
+            PoolActionType::Activate,
+            warmup.runtime_id,
+            it->second.runtime.get(),
+            std::move(warmup.reservation),
+        });
+    }
+    pending_warmups_.clear();
+
     if (!actions.empty()) {
         return actions;
     }
@@ -806,6 +842,7 @@ std::vector<WarmModelPool::PoolAction> WarmModelPool::planActionsLocked(
         config_.idle_timeout,
         config_.cold_model_fairness_wait,
         config_.memory_headroom_mb,
+        config_.extra_replica_idle_timeout,
     };
     input.available_memory_mb = availableMemoryMb();
     input.now = now;
@@ -1047,10 +1084,114 @@ void WarmModelPool::handleRuntimeStateChanged(
     cv_.notify_one();
 }
 
+void WarmModelPool::publishLoadLocked(
+    std::chrono::steady_clock::time_point now) {
+    constexpr auto kPublishInterval = std::chrono::milliseconds(50);
+    if (now - last_load_publish_ < kPublishInterval) {
+        return;
+    }
+    last_load_publish_ = now;
+
+    std::vector<HtpLoadTracker::ReplicaLoad> loads;
+    loads.reserve(runtimes_.size());
+    for (const auto& [runtime_id, record] : runtimes_) {
+        const ModelRuntimeAdmissionSnapshot admission =
+            record.runtime->admissionSnapshot();
+        const size_t occupied =
+            admission.max_concurrent > admission.available_capacity
+                ? admission.max_concurrent - admission.available_capacity
+                : 0;
+        loads.push_back({runtime_id,
+                         static_cast<uint32_t>(admission.queue.total() + occupied)});
+    }
+    placement_->loadTracker().publish("generative", std::move(loads));
+}
+
+bool WarmModelPool::hasCapacityWithoutEvictionLocked(
+    const std::string& model_id) const {
+    if (load_coordinator_->isMemoryTransitionActive()) {
+        return false;
+    }
+    // The model is already active, so only memory limits another replica
+    // (MAX_ACTIVE_MODELS counts distinct models, not replicas).
+    return availableMemoryMb() >=
+           modelMemoryMb(model_id) + config_.memory_headroom_mb;
+}
+
+void WarmModelPool::maybeScaleOutLocked(
+    const std::string& model_id,
+    qai_forge::RuntimePriority priority,
+    std::chrono::steady_clock::time_point now,
+    const std::vector<RuntimeCandidate>& candidates,
+    const qai_forge::execution::RuntimeId& chosen) {
+    if (!config_.proactive_scale_out || config_.max_replicas_per_model < 2) {
+        return;
+    }
+    const auto replicas_it = replicas_by_model_.find(model_id);
+    if (replicas_it == replicas_by_model_.end()) {
+        return;
+    }
+
+    ScaleOutInput input;
+    for (const RuntimeCandidate& candidate : candidates) {
+        if (candidate.runtime_id == chosen) {
+            input.best = &candidate;
+            break;
+        }
+    }
+    input.replicas = replicas_it->second.size();
+    input.max_replicas = config_.max_replicas_per_model;
+    for (const auto& runtime_id : replicas_it->second) {
+        const auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end() || !it->second.scaled_out) {
+            continue;
+        }
+        const ModelRuntimeState state = it->second.state;
+        if (state != ModelRuntimeState::Idle &&
+            state != ModelRuntimeState::Running &&
+            state != ModelRuntimeState::Failed) {
+            input.replica_warming = true;
+        }
+    }
+    input.now = now;
+    const auto last_it = last_scale_out_.find(model_id);
+    if (last_it != last_scale_out_.end()) {
+        input.last_scale_out = last_it->second;
+    }
+    input.cooldown = config_.scale_out_cooldown;
+    input.target_available = [&] {
+        return placement_->hasRoomTarget(model_id, config_.max_replicas_per_htp);
+    };
+    input.capacity_available = [&] { return hasCapacityWithoutEvictionLocked(model_id); };
+    if (!shouldScaleOut(input)) {
+        return;
+    }
+
+    // Reserve memory first; if the reservation fails nothing is created.
+    ModelLoadCoordinator::LoadReservation reservation =
+        load_coordinator_->tryAcquire(model_id, modelMemoryMb(model_id));
+    if (!reservation) {
+        return;
+    }
+    const uint64_t next_replica_id = replicas_it->second.back().replica_id + 1;
+    const qai_forge::execution::RuntimeId new_id{model_id, next_replica_id};
+    RuntimeRecord& record = getOrCreateRuntimeLocked(new_id, now, priority, false);
+    record.scaled_out = true;
+    record.active_reserved = true;
+    pending_warmups_.push_back(PendingWarmup{new_id, std::move(reservation)});
+    last_scale_out_[model_id] = now;
+    event_pending_ = true;
+    cv_.notify_one();
+    LOG_INFO("[WarmModelPool] Scale-out: model=" << model_id
+             << " replica=" << next_replica_id << " (replica "
+             << chosen.replica_id << " has no free slot)");
+}
+
 WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
     const std::string& model_id,
     std::chrono::steady_clock::time_point now,
     qai_forge::RuntimePriority priority) {
+    publishLoadLocked(now);
     auto replicas_it = replicas_by_model_.find(model_id);
     if (replicas_it == replicas_by_model_.end() ||
         replicas_it->second.empty()) {
@@ -1079,6 +1220,8 @@ WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
             admission.has_running_job,
             admission.healthy,
             record.native_priority,
+            admission.max_concurrent,
+            admission.available_capacity,
         });
     }
 
@@ -1086,6 +1229,7 @@ WarmModelPool::RuntimeRecord& WarmModelPool::routeOrCreateRuntimeLocked(
     PriorityAwareRoutingPolicy exact_policy(priority);
     const auto exact_chosen = exact_policy.choose(candidates);
     if (exact_chosen) {
+        maybeScaleOutLocked(model_id, priority, now, candidates, *exact_chosen);
         auto it = runtimes_.find(*exact_chosen);
         if (it != runtimes_.end()) {
             return it->second;
@@ -1424,9 +1568,10 @@ WarmModelPool::nextPolicyDeadlineLocked(
             !record.tool_lease.active() &&
             record.idle_since &&
             !runtimeHasQueuedWorkLocked(record)) {
-            next_deadline = std::min(
-                next_deadline,
-                *record.idle_since + config_.idle_timeout);
+            const auto idle_limit = record.scaled_out
+                ? std::min(config_.idle_timeout, config_.extra_replica_idle_timeout)
+                : config_.idle_timeout;
+            next_deadline = std::min(next_deadline, *record.idle_since + idle_limit);
         }
 
         const bool is_cold_waiting =

@@ -59,6 +59,10 @@ public:
     PredictiveModelRuntime& operator=(PredictiveModelRuntime&&) = delete;
 
     void start();
+
+    // Loads the model without a job, so the replica can accept work as soon
+    // as it is ready. A failed load is logged and leaves the replica Failed.
+    void prewarm();
     bool enqueue(PredictiveJobPtr job, size_t max_queue_depth);
 
     // Pops and returns every currently-queued job (FIFO order), leaving the
@@ -112,6 +116,11 @@ public:
     bool healthyRelaxed() const noexcept {
         return healthy_relaxed_.load(std::memory_order_relaxed);
     }
+    // Samples per batch; 1 until the first computation.
+    size_t batchCapacityRelaxed() const noexcept {
+        const size_t cached = cached_batch_capacity_.load(std::memory_order_relaxed);
+        return cached > 0 ? cached : 1;
+    }
 
 private:
     void executorLoop();
@@ -159,6 +168,7 @@ private:
 
     bool started_ = false;
     bool stop_requested_ = false;
+    bool prewarm_requested_ = false;  // guarded by mutex_
     bool backend_started_ = false;
     bool use_lock_written_ = false;
     ModelRuntimeState state_ = ModelRuntimeState::NotResident;

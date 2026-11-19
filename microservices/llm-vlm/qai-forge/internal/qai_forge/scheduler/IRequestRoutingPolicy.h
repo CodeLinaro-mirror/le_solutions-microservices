@@ -49,6 +49,10 @@ struct RuntimeCandidate {
     bool healthy = false;
     // Priority this replica was created/loaded with.
     qai_forge::RuntimePriority native_priority = qai_forge::RuntimePriority::NORMAL;
+    // Concurrent-job bound and free slots right now. max_concurrent == 0
+    // means the pool did not report capacity.
+    size_t max_concurrent = 0;
+    size_t available_capacity = 0;
 };
 
 class IRequestRoutingPolicy {

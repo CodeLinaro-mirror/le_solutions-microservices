@@ -24,6 +24,8 @@ struct EvictionPolicyConfig {
     std::chrono::milliseconds idle_timeout{0};
     std::chrono::milliseconds cold_model_fairness_wait{0};
     long memory_headroom_mb = 1024;
+    // Idle timeout for scaled-out replicas (0 = same as idle_timeout).
+    std::chrono::milliseconds extra_replica_idle_timeout{0};
 };
 
 struct EvictionPolicyInput {

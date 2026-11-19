@@ -3,6 +3,8 @@
 
 #include "qai_forge/scheduler/IRequestRoutingPolicy.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 
 namespace scheduler {
@@ -26,11 +28,48 @@ int statePriority(RuntimeCandidateState state) {
     }
 }
 
-// Shared tiebreak: least queue depth, then Idle over Running, then
-// lowest replica_id. Used by both LeastQueueDepthRoutingPolicy and the
-// priority-aware policies below once their priority filter narrows
-// candidates down.
-const RuntimeCandidate* pickLeastQueueDepth(
+// Capacity not reported (max_concurrent == 0) counts as "has room".
+bool hasFreeSlot(const RuntimeCandidate& c) {
+    return c.max_concurrent == 0 || c.available_capacity > 0;
+}
+
+size_t occupiedSlots(const RuntimeCandidate& c) {
+    return c.max_concurrent > c.available_capacity
+        ? c.max_concurrent - c.available_capacity
+        : 0;
+}
+
+// True if `a` is a better target than `b` on load alone: a replica with a
+// free slot, then fewer queued jobs, then lower occupancy (busy/slots, so
+// load spreads across replicas), then Idle over Running, then lowest
+// replica_id.
+bool lessLoaded(const RuntimeCandidate& a, const RuntimeCandidate& b) {
+    const bool a_free = hasFreeSlot(a);
+    const bool b_free = hasFreeSlot(b);
+    if (a_free != b_free) {
+        return a_free;
+    }
+    if (a.queue_depth != b.queue_depth) {
+        return a.queue_depth < b.queue_depth;
+    }
+    // Compare occupied_a/max_a < occupied_b/max_b without division.
+    const uint64_t a_max = std::max<size_t>(a.max_concurrent, 1);
+    const uint64_t b_max = std::max<size_t>(b.max_concurrent, 1);
+    const uint64_t a_cross = occupiedSlots(a) * b_max;
+    const uint64_t b_cross = occupiedSlots(b) * a_max;
+    if (a_cross != b_cross) {
+        return a_cross < b_cross;
+    }
+    if (statePriority(a.state) != statePriority(b.state)) {
+        return statePriority(a.state) < statePriority(b.state);
+    }
+    return a.runtime_id.replica_id < b.runtime_id.replica_id;
+}
+
+// Best accepting candidate by lessLoaded(). Used by LeastQueueDepthRoutingPolicy
+// and by the priority-aware policies once their priority filter has narrowed
+// the candidates.
+const RuntimeCandidate* pickLeastLoaded(
     const std::vector<RuntimeCandidate>& candidates,
     bool (*accepts)(const RuntimeCandidate&)) {
     const RuntimeCandidate* best = nullptr;
@@ -38,23 +77,7 @@ const RuntimeCandidate* pickLeastQueueDepth(
         if (!accepts(candidate)) {
             continue;
         }
-        if (!best) {
-            best = &candidate;
-            continue;
-        }
-        if (candidate.queue_depth != best->queue_depth) {
-            if (candidate.queue_depth < best->queue_depth) {
-                best = &candidate;
-            }
-            continue;
-        }
-        if (statePriority(candidate.state) != statePriority(best->state)) {
-            if (statePriority(candidate.state) < statePriority(best->state)) {
-                best = &candidate;
-            }
-            continue;
-        }
-        if (candidate.runtime_id.replica_id < best->runtime_id.replica_id) {
+        if (!best || lessLoaded(candidate, *best)) {
             best = &candidate;
         }
     }
@@ -75,7 +98,7 @@ int priorityDistance(qai_forge::RuntimePriority a, qai_forge::RuntimePriority b)
 std::optional<qai_forge::execution::RuntimeId>
 LeastQueueDepthRoutingPolicy::choose(
     const std::vector<RuntimeCandidate>& candidates) const {
-    const RuntimeCandidate* best = pickLeastQueueDepth(candidates, acceptsAny);
+    const RuntimeCandidate* best = pickLeastLoaded(candidates, acceptsAny);
     if (!best) {
         return std::nullopt;
     }
@@ -96,7 +119,7 @@ PriorityAwareRoutingPolicy::choose(
             exact_match.push_back(candidate);
         }
     }
-    const RuntimeCandidate* best = pickLeastQueueDepth(exact_match, acceptsAny);
+    const RuntimeCandidate* best = pickLeastLoaded(exact_match, acceptsAny);
     if (!best) {
         return std::nullopt;
     }
@@ -140,19 +163,7 @@ ClosestPriorityRoutingPolicy::choose(
             }
             continue;
         }
-        if (candidate.queue_depth != best->queue_depth) {
-            if (candidate.queue_depth < best->queue_depth) {
-                best = &candidate;
-            }
-            continue;
-        }
-        if (statePriority(candidate.state) != statePriority(best->state)) {
-            if (statePriority(candidate.state) < statePriority(best->state)) {
-                best = &candidate;
-            }
-            continue;
-        }
-        if (candidate.runtime_id.replica_id < best->runtime_id.replica_id) {
+        if (lessLoaded(candidate, *best)) {
             best = &candidate;
         }
     }

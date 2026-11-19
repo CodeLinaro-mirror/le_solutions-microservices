@@ -8,6 +8,7 @@
 #include "qai_forge/execution/ExecutionProviderRegistry.h"
 #include "qai_forge/resources/ResourceManager.h"
 #include "qai_forge/resources/TopologyRegistry.h"
+#include "qai_forge/scheduler/HtpLoadTracker.h"
 
 #include <cstdint>
 #include <memory>
@@ -101,6 +102,30 @@ public:
         return topology_;
     }
 
+    // Number of HTP nodes in the topology (0 when the topology is unknown).
+    size_t htpCount() const;
+
+    // Resolves the replica cap: "auto" -> HTP count x max_replicas_per_htp
+    // (1 if unknown). Warns when more than one replica is requested but the
+    // topology is unknown, since placement cannot balance across HTPs then.
+    size_t resolveMaxReplicas(size_t configured, bool auto_replicas,
+                              size_t max_replicas_per_htp) const;
+
+    // Pools publish replica load here; placement ranks HTPs by it.
+    HtpLoadTracker& loadTracker() const noexcept { return load_tracker_; }
+
+    // True when the model's provider can place on more than one HTP and one
+    // can take another replica: no recent load failure, fewer than
+    // `max_replicas_per_htp` replicas of this model, and either already
+    // hosting this model or carrying no tracked work (a first replica is not
+    // co-located with other models' work).
+    bool hasRoomTarget(const std::string& model_id, size_t max_replicas_per_htp) const;
+
+    // Call when a backend load failed on `plan`. Its HTPs rank last for a
+    // short cooldown (a soft preference; they are still tried if nothing
+    // else is left).
+    void reportLoadFailure(const qai_forge::execution::ExecutionPlan& plan) const;
+
 private:
     std::shared_ptr<qai_forge::execution::IExecutionProvider> providerFor(
         const std::string& model_id) const;
@@ -114,6 +139,7 @@ private:
     qai_forge::execution::ExecutionProviderRegistry providers_;
     std::shared_ptr<qai_forge::resources::ResourceManager> resource_manager_;
     qai_forge::execution::ExecutionPlanResolver resolver_;
+    mutable HtpLoadTracker load_tracker_;
 };
 
 }  // namespace scheduler

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace scheduler {
@@ -105,6 +106,16 @@ InferenceSchedulerConfig configFromEnvironment() {
         max_replicas_per_model;
     config.predictive_pool_config.max_replicas_per_model =
         max_replicas_per_model;
+    // MAX_REPLICAS_PER_MODEL=auto: the pools resolve it to (HTP count x
+    // replicas per HTP) once the topology is known. Replicas of a predictive
+    // model overlap host work with device work, so two per HTP pay off;
+    // a generative replica is device-bound, so one per HTP.
+    const char* replicas_env = std::getenv("MAX_REPLICAS_PER_MODEL");
+    const bool auto_replicas = replicas_env && std::string(replicas_env) == "auto";
+    config.generative_pool_config.auto_replicas = auto_replicas;
+    config.predictive_pool_config.auto_replicas = auto_replicas;
+    config.generative_pool_config.max_replicas_per_htp = 1;
+    config.predictive_pool_config.max_replicas_per_htp = 2;
 
     // Max replicas created solely for priority diversity (vs. load).
     // Default 1 (see WarmModelPoolConfig::max_priority_driven_replicas_per_model);
