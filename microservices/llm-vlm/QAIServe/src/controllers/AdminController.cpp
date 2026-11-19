@@ -417,6 +417,65 @@ void maybeUpgradeMmprojPrecision(const std::string& repo,
     }
 }
 
+// Writes policy-driven ClipNpu/FlashAttnType into geniex.json for VLM
+// bundles. Best-effort: failures are logged, never fail the fetch job.
+void maybeApplyClipEnginePolicy(const std::string& repo,
+                                 const std::string& model_dir,
+                                 const std::string& current_mmproj_path) {
+    if (current_mmproj_path.empty()) return;  // not a VLM bundle
+
+    std::string repo_lower = repo;
+    std::transform(repo_lower.begin(), repo_lower.end(), repo_lower.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    const bool clip_npu = repo_lower.find("qwen") != std::string::npos ||
+                          repo_lower.find("lfm3") != std::string::npos;
+
+    fs::path geniex_json_path = fs::path(model_dir) / "geniex.json";
+    try {
+        std::ifstream fin(geniex_json_path);
+        json manifest = json::parse(fin);
+        fin.close();
+
+        if (!manifest.contains("MMProjFile") || !manifest["MMProjFile"].is_object()) {
+            return;  // not a VLM bundle (or malformed manifest)
+        }
+        json& mmproj = manifest["MMProjFile"];
+        if (mmproj.value("Name", std::string()).empty()) {
+            return;  // LLM bundles carry an empty MMProjFile placeholder
+        }
+
+        // Idempotency: skip rewrite if already in the desired state.
+        // FlashAttnType only applies when clip_npu is true.
+        const bool flash_attn_ok = clip_npu
+            ? mmproj.value("FlashAttnType", std::string()) == "auto"
+            : !mmproj.contains("FlashAttnType");
+        if (mmproj.value("ClipNpu", false) == clip_npu && flash_attn_ok) {
+            return;
+        }
+
+        mmproj["ClipNpu"] = clip_npu;
+        if (clip_npu) {
+            mmproj["FlashAttnType"] = "auto";
+        } else {
+            mmproj.erase("FlashAttnType");
+        }
+
+        std::ofstream fout(geniex_json_path);
+        fout << manifest.dump(2);
+
+        std::cout << "[AdminController] CLIP engine policy: '" << repo << "' -> ClipNpu="
+                  << (clip_npu ? "true" : "false") << "\n";
+
+        // Refresh the in-memory registry so this process's ModelConfig
+        // reflects the new fields without a restart.
+        ModelConfigManager::getInstance().scanModelBundles();
+
+    } catch (const std::exception& e) {
+        std::cout << "[AdminController] CLIP engine policy: failed to update geniex.json for '"
+                  << repo << "': " << e.what() << " - skipping\n";
+    }
+}
+
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -520,7 +579,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
         }
     }
 
-        // Reject up front if the destination bundle directory already exists —
+    // Reject up front if the destination bundle directory already exists —
     // extractZip() only checks this after the download completes, which
     // wastes a full download just to fail. Only applies to AI Hub where the
     // install path is deterministic. For GenieX, the SDK handles idempotency
@@ -740,6 +799,15 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         maybeUpgradeMmprojPrecision(model, paths.model_dir, paths.mmproj_path);
                     } catch (const std::exception& e) {
                         std::cout << "[AdminController] mmproj upgrade: unexpected exception, "
+                                     "ignoring: " << e.what() << "\n";
+                    }
+
+                    // Best-effort: write ClipNpu/FlashAttnType policy into
+                    // geniex.json for VLM bundles, based on model family.
+                    try {
+                        maybeApplyClipEnginePolicy(model, paths.model_dir, paths.mmproj_path);
+                    } catch (const std::exception& e) {
+                        std::cout << "[AdminController] CLIP engine policy: unexpected exception, "
                                      "ignoring: " << e.what() << "\n";
                     }
 

@@ -19,6 +19,8 @@
 
 using json = nlohmann::ordered_json;
 
+struct ModelConfig;  // qai_forge/managers/ModelConfigManager.h
+
 // -----------------------------------------------------------------------------
 // LlamaCppBackend — qai_forge::IGenerativeBackend for llama.cpp (direct libllama worker)
 //
@@ -27,11 +29,12 @@ using json = nlohmann::ordered_json;
 //
 // Key design decisions:
 //   - loadModel() writes a small JSON sidecar file {model_path, context_size,
-//     n_gpu_layers, mmproj_path} to /tmp/configs — ModelConfigManager's GGUF
-//     auto-discovery sets ModelConfig::config_file to the raw .gguf path
-//     directly (there is no processed-bundle step for bare .gguf files the
-//     way there is for GenIE bundles), so the sidecar has to be synthesized
-//     here rather than read from an existing processed config.
+//     n_gpu_layers, mmproj_path, clip_npu, flash_attn_type, tensor_split}
+//     to /tmp/configs — ModelConfigManager's GGUF auto-discovery sets
+//     ModelConfig::config_file to the raw .gguf path directly (there is no
+//     processed-bundle step for bare .gguf files the way there is for GenIE
+//     bundles), so the sidecar has to be synthesized here rather than read
+//     from an existing processed config.
 //   - unloadModel() always uses SIGKILL (force=true), matching GenIEBackend/
 //     LiteRTLMBackend's rationale for clean resource reclamation.
 //   - forceKillActiveWorker() delegates to the worker manager's native
@@ -143,18 +146,13 @@ private:
     LlamaCppWorkerManager& worker();
 
     /**
-     * Write the {model_path, context_size, n_gpu_layers, mmproj_path} JSON
-     * sidecar the worker's loadModel() parses, to
-     * /tmp/configs/<model_id>.llamacpp.json.
-     * @param gguf_path    Absolute path to the .gguf file (ModelConfig::config_file).
-     * @param mmproj_path  Absolute path to the paired mmproj GGUF, or empty
-     *                     if the model has no vision projector.
+     * Writes the {model_path, context_size, n_gpu_layers, mmproj_path, clip_npu,
+     * flash_attn_type, tensor_split} sidecar to /tmp/configs/<model_id>.llamacpp.json
+     * for the worker's loadModel() to parse.
      * @return Absolute path to the written sidecar file.
      */
     std::string writeWorkerConfigFile(const std::string& model_id,
-                                      const std::string& gguf_path,
-                                      int context_size,
-                                      const std::string& mmproj_path);
+                                      const ModelConfig& model_config);
 
     std::string current_model_id_;
     bool loaded_worker_supports_image_ = false;

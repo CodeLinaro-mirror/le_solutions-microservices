@@ -91,24 +91,19 @@ void LlamaCppBackend::loadModel(
 // -----------------------------------------------------------------------------
 
 std::string LlamaCppBackend::writeWorkerConfigFile(const std::string& model_id,
-                                                    const std::string& gguf_path,
-                                                    int context_size,
-                                                    const std::string& mmproj_path) {
+                                                    const ModelConfig& model_config) {
     const fs::path dir = "/tmp/configs";
     std::error_code ec;
     fs::create_directories(dir, ec);
 
     const fs::path sidecar_path = dir / (model_id + ".llamacpp.json");
 
-    // Default matches the old llama-server invocation's "--n-gpu-layers 999"
-    // (offload as many layers as the backend will accept). Overridable per
-    // deployment via GENAI_LLAMACPP_NGL - some MoE GGUFs (e.g. 32-expert
-    // models) pack enough weight into the layers assigned to a single HTP
-    // device that llama.cpp's HTP*-REPACK buffer allocation exceeds the
-    // Hexagon FastRPC/ION single-mapping limit (~1GiB) and fails to load;
-    // lowering n_gpu_layers shrinks that per-device buffer by leaving some
-    // layers on CPU.
+    // Default 999 (offload everything); per-model GpuLayers overrides it;
+    // GENAI_LLAMACPP_NGL (operator debug escape hatch) overrides both.
     int n_gpu_layers = 999;
+    if (model_config.gpu_layers.has_value()) {
+        n_gpu_layers = model_config.gpu_layers.value();
+    }
     const char* ngl_env = std::getenv("GENAI_LLAMACPP_NGL");
     if (ngl_env) {
         try {
@@ -120,12 +115,20 @@ std::string LlamaCppBackend::writeWorkerConfigFile(const std::string& model_id,
              << " (GENAI_LLAMACPP_NGL=" << (ngl_env ? ngl_env : "<unset>") << ")");
 
     json cfg = {
-        {"model_path", gguf_path},
-        {"context_size", context_size},
+        {"model_path", model_config.config_file},
+        {"context_size", model_config.context_size},
         {"n_gpu_layers", n_gpu_layers},
     };
-    if (!mmproj_path.empty()) {
-        cfg["mmproj_path"] = mmproj_path;
+    if (!model_config.mmproj_path.empty()) {
+        cfg["mmproj_path"] = model_config.mmproj_path;
+        // Unset ClipNpu (bundle predates this feature) defaults to CPU.
+        cfg["clip_npu"] = model_config.clip_npu.value_or(false);
+        if (!model_config.flash_attn_type.empty()) {
+            cfg["flash_attn_type"] = model_config.flash_attn_type;
+        }
+    }
+    if (!model_config.tensor_split.empty()) {
+        cfg["tensor_split"] = model_config.tensor_split;
     }
 
     std::ofstream out(sidecar_path);
@@ -152,12 +155,9 @@ void LlamaCppBackend::loadModel(const std::string& model_id) {
             "Model '" + model_id + "' not found. Check the model registry for available models.");
     }
 
-    // model_config->config_file is the raw .gguf path for llamacpp models
-    // (see ModelConfigManager's GGUF auto-discovery) — not the sidecar the
-    // worker expects, so build the sidecar here.
-    const std::string sidecar_path =
-        writeWorkerConfigFile(model_id, model_config->config_file,
-                              model_config->context_size, model_config->mmproj_path);
+    // config_file is the raw .gguf path (GGUF auto-discovery), not the
+    // sidecar the worker expects — build it here.
+    const std::string sidecar_path = writeWorkerConfigFile(model_id, *model_config);
 
     LOG_INFO("[LlamaCppBackend] loadModel: model=" << model_id
              << " gguf=" << model_config->config_file
