@@ -136,7 +136,8 @@ struct LiteRTEngine::Impl {
 LiteRTEngine::LiteRTEngine(const std::string& model_file,
                            const std::string& dispatch_lib_dir,
                            const std::string& compiler_plugin_dir,
-                           int hw_accelerators)
+                           int hw_accelerators,
+                           int priority_value)
     : impl_(std::make_unique<Impl>())
 {
     auto& m = *impl_;
@@ -177,6 +178,11 @@ LiteRTEngine::LiteRTEngine(const std::string& model_file,
                         qcom_options,
                         kLiteRtQualcommHtpPerformanceModeBurst),
                     "LrtQualcommOptionsSetHtpPerformanceMode");
+        checkStatus(LrtQualcommOptionsSetGraphPriority(
+                        qcom_options,
+                        static_cast<LrtQualcommOptionsGraphPriority>(
+                            priority_value)),
+                    "LrtQualcommOptionsSetGraphPriority");
 
         const char* identifier = nullptr;
         void* payload = nullptr;

@@ -381,15 +381,21 @@ int main() {
                 }
 
                 std::optional<uint32_t> selected_device_id;
+                int priority_value = 100; // QNN_PRIORITY_NORMAL default
                 if (msg.contains("qnn")) {
-                    if (!msg["qnn"].is_object() ||
-                        !msg["qnn"].contains("device_id") ||
-                        !msg["qnn"]["device_id"].is_number_unsigned() ||
-                        !msg["qnn"].value("require_exact", false)) {
+                    if (!msg["qnn"].is_object()) {
                         throw std::runtime_error(
-                            "invalid exact QNN placement options in LOAD_MODEL");
+                            "invalid qnn placement options in LOAD_MODEL");
                     }
-                    selected_device_id = msg["qnn"]["device_id"].get<uint32_t>();
+                    priority_value = msg["qnn"].value("qnn_priority", 100);
+                    if (msg["qnn"].contains("device_id")) {
+                        if (!msg["qnn"]["device_id"].is_number_unsigned() ||
+                            !msg["qnn"].value("require_exact", false)) {
+                            throw std::runtime_error(
+                                "invalid exact QNN placement options in LOAD_MODEL");
+                        }
+                        selected_device_id = msg["qnn"]["device_id"].get<uint32_t>();
+                    }
                 }
 
                 auto slot = std::make_unique<ModelSlot>();
@@ -398,7 +404,8 @@ int main() {
                 slot->shm_dir_bytes = shm_dir_bytes;
                 slot->shm_fd = fd;
                 slot->engine = std::make_unique<QNNEngine>(
-                    model_file, backend_lib, sys_lib, selected_device_id);
+                    model_file, backend_lib, sys_lib, selected_device_id,
+                    priority_value);
 
                 json ready = {
                     {"type", "READY"},

@@ -83,6 +83,11 @@ struct OipInferRequest {
     std::string                        id;       // optional request ID
     std::vector<OipTensorInput>        inputs;
     std::vector<OipRequestedOutput>    outputs;  // requested outputs (empty = all, no shm)
+    // Optional top-level "priority": "low"|"normal"|"high"|"critical".
+    // Mirrors OipGenerateParameters::priority — baked into the predictive
+    // replica at model-load time (see qai_forge::RuntimePriority), not a
+    // per-request override. Empty = default NORMAL.
+    std::string                        priority;
 };
 
 struct OipInferResponse {
@@ -105,6 +110,9 @@ struct OipGenerateParameters {
     bool  stream         = false;
     // Optional Genie memory scope for structured-message requests.
     std::string user;
+    // Optional: "low"|"normal"|"high"|"critical". Baked into the replica
+    // at model-load time (not a per-turn override). Empty = default NORMAL.
+    std::string priority;
 
     static OipGenerateParameters fromJson(const nlohmann::json& j);
 };

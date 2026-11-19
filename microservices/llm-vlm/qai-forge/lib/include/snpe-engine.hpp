@@ -57,7 +57,10 @@ public:
      */
     SNPEEngine(const std::string&              model_file,
                const std::string&              delegate = "dsp",
-               const std::vector<std::string>& output_tensors = {});
+               const std::vector<std::string>& output_tensors = {},
+               // Raw Snpe_ExecutionPriorityHint_t value (0 = NORMAL).
+               // Avoids leaking SNPE SDK types into this public header.
+               int priority_value = 0);
 
     ~SNPEEngine();
 

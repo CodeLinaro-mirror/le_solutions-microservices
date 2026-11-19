@@ -276,6 +276,19 @@ bool EvictionPolicy::waitingLess(
     return lhs.runtime->runtime_id.key() < rhs.runtime->runtime_id.key();
 }
 
+int EvictionPolicy::priorityEvictionRank(qai_forge::RuntimePriority priority) {
+    // Lower rank = evicted first. LOW/NORMAL replicas are preferred
+    // eviction victims over HIGH/CRITICAL ones when otherwise tied on
+    // idle duration (plan section 7).
+    switch (priority) {
+        case qai_forge::RuntimePriority::LOW:      return 0;
+        case qai_forge::RuntimePriority::NORMAL:   return 1;
+        case qai_forge::RuntimePriority::HIGH:     return 2;
+        case qai_forge::RuntimePriority::CRITICAL: return 3;
+    }
+    return 1;
+}
+
 bool EvictionPolicy::victimLess(
     const EvictionCandidate& lhs,
     const EvictionCandidate& rhs) {
@@ -289,6 +302,16 @@ bool EvictionPolicy::victimLess(
     if (lhs.runtime->last_used_at != rhs.runtime->last_used_at) {
         return lhs.runtime->last_used_at < rhs.runtime->last_used_at;
     }
+
+    // Secondary signal: on an idle-time tie, prefer evicting the
+    // lower-priority replica first — avoids reclaiming the sole HIGH/
+    // CRITICAL replica when an equally-idle LOW/NORMAL one exists.
+    const int lhs_rank = priorityEvictionRank(lhs.runtime->native_priority);
+    const int rhs_rank = priorityEvictionRank(rhs.runtime->native_priority);
+    if (lhs_rank != rhs_rank) {
+        return lhs_rank < rhs_rank;
+    }
+
     return lhs.runtime->runtime_id.key() < rhs.runtime->runtime_id.key();
 }
 

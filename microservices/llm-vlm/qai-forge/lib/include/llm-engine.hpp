@@ -24,9 +24,11 @@
 class LlmEngine {
 public:
     // Loads the model. Throws std::runtime_error on failure.
+    // priority_value: raw GenieDialog_Priority_t value (100 = NORMAL default).
     LlmEngine(const std::string& model_id,
               const std::string& config_path,
-              const std::string& sampler_config_path = "sampler.json");
+              const std::string& sampler_config_path = "sampler.json",
+              int priority_value = 100);
     ~LlmEngine();
 
     // Non-copyable, non-movable (owns GenIE handles)

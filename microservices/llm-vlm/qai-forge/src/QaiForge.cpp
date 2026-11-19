@@ -424,6 +424,7 @@ struct QaiForge::Impl {
         scheduler::PredictiveScheduleMetadata metadata{
             job->job_id,
             job->model_id,
+            job->runtime_priority,
         };
         scheduler::PredictiveRuntimeHandle handle = scheduler_.reserve(metadata);
         const scheduler::SubmitResult result = handle.submit(job);
@@ -579,6 +580,7 @@ private:
         context.caller = options;
         context.kind = kind;
         context.priority = scheduler::JobPriority::ANY_REQUEST;
+        context.runtime_priority = request.priority;
         context.skip_post_turn_summarization =
             !options.conversation.has_value();
 
@@ -737,6 +739,7 @@ private:
             job->model_id,
             job->session_id,
             job->priority,
+            job->requested_runtime_priority,
         };
 
         try {

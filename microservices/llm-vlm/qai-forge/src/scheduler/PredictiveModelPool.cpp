@@ -94,8 +94,22 @@ PredictiveModelPool::~PredictiveModelPool() {
     }
 }
 
+void PredictiveModelPool::start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (started_) {
+        return;
+    }
+    shutdown_requested_ = false;
+    event_pending_ = true;
+    started_ = true;
+    event_thread_ = std::thread(&PredictiveModelPool::eventLoop, this);
+    cv_.notify_one();
+    LOG_INFO("[PredictiveModelPool] Started background event loop");
+}
+
 PredictiveModelRuntime* PredictiveModelPool::reserve(
-    const std::string& model_id) {
+    const std::string& model_id,
+    qai_forge::RuntimePriority priority) {
     if (model_id.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
@@ -116,7 +130,7 @@ PredictiveModelRuntime* PredictiveModelPool::reserve(
         evictIfNeeded(model_id);
     }
 
-    RuntimeRecord& record = routeOrCreateRuntimeLocked(model_id);
+    RuntimeRecord& record = routeOrCreateRuntimeLocked(model_id, priority);
     ++record.reservation_count;
     return record.runtime.get();
 }
@@ -152,13 +166,51 @@ SubmitResult PredictiveModelPool::submit(
                     job->model_id + "'",
             };
         }
+
+        RuntimeRecord& record = it->second;
+
+        // reserve() may have resolved a runtime whose tier does not match
+        // what the caller requested (fallback/closest-match routing, or a
+        // stale reservation pointing at a retiring_for_priority record).
+        // Route those to the priority backlog instead of enqueuing on a
+        // mismatched runtime. Mirrors WarmModelPool::submit()'s
+        // tier-mismatch check.
+        if (record.native_priority != job->runtime_priority) {
+            std::deque<PredictiveJobPtr>& backlog =
+                priority_backlogs_[job->model_id][job->runtime_priority];
+            if (config_.max_queue_depth_per_model > 0 &&
+                backlog.size() >= config_.max_queue_depth_per_model) {
+                return SubmitResult{
+                    SubmitStatus::REJECTED_QUEUE_FULL,
+                    job->job_id,
+                    "Priority backlog is full for model '" + job->model_id + "'",
+                };
+            }
+            backlog.push_back(job);
+            event_pending_ = true;
+            LOG_INFO("[PredictiveModelPool] Backlogged job: job=" << job->job_id
+                     << " model=" << job->model_id
+                     << " requested_tier="
+                     << static_cast<int>(job->runtime_priority)
+                     << " reserved_replica="
+                     << record.runtime->runtimeId().replica_id
+                     << " reserved_tier="
+                     << static_cast<int>(record.native_priority));
+            cv_.notify_one();
+            return SubmitResult{
+                SubmitStatus::QUEUED,
+                job->job_id,
+                "queued (priority backlog)",
+            };
+        }
+
         if (!runtime->enqueue(job, config_.max_queue_depth_per_model)) {
-            // The runtime may have filled between reserve() and submit().
-            // Re-route once under the pool lock so concurrent submissions can
-            // use a newly-created replica when the cap permits it.
+            // Runtime may have filled between reserve() and submit(). Retry
+            // with the same priority tier the original replica used.
             const auto original_runtime_id = runtime->runtimeId();
+            const qai_forge::RuntimePriority retry_priority = record.native_priority;
             RuntimeRecord& retry_record =
-                routeOrCreateRuntimeLocked(job->model_id);
+                routeOrCreateRuntimeLocked(job->model_id, retry_priority);
             PredictiveModelRuntime* retry_runtime = retry_record.runtime.get();
             if (retry_runtime != runtime &&
                 retry_runtime->enqueue(job, config_.max_queue_depth_per_model)) {
@@ -234,6 +286,7 @@ ModelPoolSnapshot PredictiveModelPool::snapshot() const {
             runtime_snap.idle_since = runtime_snap.last_used_at;
         }
         runtime_snap.healthy = detailed.healthy;
+        runtime_snap.native_priority = record.native_priority;
 
         snap.runtimes.push_back(runtime_snap);
     }
@@ -242,6 +295,7 @@ ModelPoolSnapshot PredictiveModelPool::snapshot() const {
 }
 
 void PredictiveModelPool::stop(bool force) {
+    bool should_join_event_thread = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -250,9 +304,23 @@ void PredictiveModelPool::stop(bool force) {
         }
 
         shutdown_requested_ = true;
-        if (owns_load_coordinator_) {
-            load_coordinator_->shutdown();
-        }
+        event_pending_ = true;
+        should_join_event_thread =
+            event_thread_.joinable() &&
+            event_thread_.get_id() != std::this_thread::get_id();
+    }
+
+    if (owns_load_coordinator_) {
+        load_coordinator_->shutdown();
+    }
+    cv_.notify_one();
+
+    if (should_join_event_thread) {
+        event_thread_.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
         LOG_INFO("[PredictiveModelPool] Stopping pool (force=" << force
                  << ", active_models=" << runtimes_.size() << ")");
 
@@ -271,6 +339,7 @@ void PredictiveModelPool::stop(bool force) {
 
         runtimes_.clear();
         replicas_by_model_.clear();
+        started_ = false;
         LOG_INFO("[PredictiveModelPool] Pool stopped");
     }
 
@@ -474,12 +543,14 @@ void PredictiveModelPool::reaperLoop() {
 }
 
 PredictiveModelPool::RuntimeRecord&
-PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
+PredictiveModelPool::routeOrCreateRuntimeLocked(
+    const std::string& model_id,
+    qai_forge::RuntimePriority priority) {
     auto replicas_it = replicas_by_model_.find(model_id);
     if (replicas_it == replicas_by_model_.end() ||
         replicas_it->second.empty()) {
         return createRuntimeLocked(
-            qai_forge::execution::RuntimeId{model_id, 0});
+            qai_forge::execution::RuntimeId{model_id, 0}, priority, false);
     }
 
     std::vector<RuntimeCandidate> candidates;
@@ -490,6 +561,9 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
             continue;
         }
         const RuntimeRecord& record = it->second;
+        if (record.retiring_for_priority) {
+            continue;
+        }
         const size_t queue_depth = record.runtime->queueDepthRelaxed();
 
         if (config_.max_queue_depth_per_model > 0 &&
@@ -502,22 +576,154 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
             queue_depth,
             record.runtime->hasRunningJobRelaxed(),
             record.runtime->healthyRelaxed(),
+            record.native_priority,
         });
     }
 
-    const auto chosen = routing_policy_->choose(candidates);
-    if (chosen) {
-        auto it = runtimes_.find(*chosen);
+    // 1. Exact priority match among accepting candidates.
+    PriorityAwareRoutingPolicy exact_policy(priority);
+    const auto exact_chosen = exact_policy.choose(candidates);
+    if (exact_chosen) {
+        auto it = runtimes_.find(*exact_chosen);
         if (it != runtimes_.end()) {
             return it->second;
         }
     }
 
-    // Growing a replica still consumes a resident-runtime slot, so it must
-    // respect max_active_models the same way the first replica of a model
-    // does in reserve() — otherwise a hot model's replica growth can push
-    // the pool past its configured capacity. If no slot can be freed, fall
-    // through to the existing-replica fallback below instead of growing.
+    // Backlog-reclaim: if this exact tier already has a non-empty backlog,
+    // prefer creating/claiming a dedicated replica for it now rather than
+    // falling through to victim-selection or closest-match. Mirrors
+    // WarmModelPool's §4.4 backlog-reclaim check.
+    auto backlog_model_it = priority_backlogs_.find(model_id);
+    const bool has_own_backlog =
+        backlog_model_it != priority_backlogs_.end() &&
+        backlog_model_it->second.count(priority) > 0 &&
+        !backlog_model_it->second.at(priority).empty();
+
+    // 2. No exact match — grow a priority-driven replica if both the
+    // overall replica cap, the priority-driven sub-budget, and memory/
+    // model-count capacity allow it.
+    size_t priority_driven_count = 0;
+    for (const auto& runtime_id : replicas_it->second) {
+        auto it = runtimes_.find(runtime_id);
+        if (it != runtimes_.end() && it->second.priority_driven) {
+            ++priority_driven_count;
+        }
+    }
+    if (replicas_it->second.size() < config_.max_replicas_per_model &&
+        (has_own_backlog ||
+         priority_driven_count < config_.max_priority_driven_replicas_per_model) &&
+        ensureCapacityLocked(model_id)) {
+        replicas_it = replicas_by_model_.find(model_id);
+        const uint64_t next_replica_id =
+            (replicas_it == replicas_by_model_.end() ||
+             replicas_it->second.empty())
+                ? 0
+                : replicas_it->second.back().replica_id + 1;
+        return createRuntimeLocked(
+            qai_forge::execution::RuntimeId{model_id, next_replica_id},
+            priority, true);
+    }
+
+    // A higher tier can promote by retiring one lower-priority replica of
+    // this model. The running job finishes naturally; the victim's queued
+    // work is flushed once into the priority backlog rather than handed
+    // off pairwise. Gated behind an explicit opt-in
+    // (max_priority_driven_replicas_per_model > 0) so deployments that
+    // never touch priority-driven replicas see no victim/eviction
+    // behavior at all, even at the single-replica default cap. Mirrors
+    // WarmModelPool::routeOrCreateRuntimeLocked()'s victim-selection gate.
+    if (config_.max_priority_driven_replicas_per_model > 0 &&
+        (priority_driven_count >=
+             config_.max_priority_driven_replicas_per_model ||
+         replicas_it->second.size() >= config_.max_replicas_per_model)) {
+        RuntimeRecord* victim = nullptr;
+        for (const auto& runtime_id : replicas_it->second) {
+            auto it = runtimes_.find(runtime_id);
+            if (it == runtimes_.end()) {
+                continue;
+            }
+            RuntimeRecord& record = it->second;
+            if (static_cast<int>(record.native_priority) >=
+                    static_cast<int>(priority) ||
+                record.retiring_for_priority ||
+                record.reservation_count != 0 ||
+                record.runtime->stateRelaxed() == ModelRuntimeState::Loading ||
+                record.runtime->stateRelaxed() == ModelRuntimeState::Evicting ||
+                record.runtime->stateRelaxed() == ModelRuntimeState::Failed ||
+                record.runtime->stateRelaxed() == ModelRuntimeState::Stopped) {
+                continue;
+            }
+            if (!victim ||
+                static_cast<int>(record.native_priority) <
+                    static_cast<int>(victim->native_priority) ||
+                (record.native_priority == victim->native_priority &&
+                 record.runtime->lastUsedAt() < victim->runtime->lastUsedAt())) {
+                victim = &record;
+            }
+        }
+
+        // Check capacity before mutating the victim, so a failed call
+        // doesn't strand it in retiring_for_priority forever.
+        if (victim) {
+            const qai_forge::execution::RuntimeId victim_runtime_id =
+                victim->runtime->runtimeId();
+            if (ensureCapacityLocked(model_id)) {
+                // May have evicted the victim itself; re-resolve by id.
+                auto victim_it = runtimes_.find(victim_runtime_id);
+                if (victim_it != runtimes_.end()) {
+                    RuntimeRecord& victim_record = victim_it->second;
+                    const qai_forge::RuntimePriority victim_tier =
+                        victim_record.native_priority;
+                    std::vector<PredictiveJobPtr> drained =
+                        victim_record.runtime->drainQueuedJobs();
+                    if (!drained.empty()) {
+                        std::deque<PredictiveJobPtr>& backlog =
+                            priority_backlogs_[model_id][victim_tier];
+                        for (PredictiveJobPtr& job : drained) {
+                            if (!job) {
+                                continue;
+                            }
+                            backlog.push_back(job);
+                        }
+                        LOG_INFO("[PredictiveModelPool] Flushed victim queue to backlog: model="
+                                 << model_id
+                                 << " victim_replica=" << victim_runtime_id.replica_id
+                                 << " victim_tier=" << static_cast<int>(victim_tier)
+                                 << " jobs=" << drained.size());
+                    }
+                    victim_record.retiring_for_priority = true;
+                }
+
+                replicas_it = replicas_by_model_.find(model_id);
+                const uint64_t next_replica_id =
+                    (replicas_it == replicas_by_model_.end() ||
+                     replicas_it->second.empty())
+                        ? 0
+                        : replicas_it->second.back().replica_id + 1;
+                RuntimeRecord& target = createRuntimeLocked(
+                    qai_forge::execution::RuntimeId{model_id, next_replica_id},
+                    priority, true);
+                event_pending_ = true;
+                cv_.notify_one();
+                return target;
+            }
+        }
+    }
+
+    // 3. Priority-driven budget exhausted — closest-priority-match
+    // fallback among existing accepting candidates.
+    ClosestPriorityRoutingPolicy closest_policy(priority);
+    const auto closest_chosen = closest_policy.choose(candidates);
+    if (closest_chosen) {
+        auto it = runtimes_.find(*closest_chosen);
+        if (it != runtimes_.end()) {
+            return it->second;
+        }
+    }
+
+    // 4. No candidate can accept at all — fall back to today's
+    // load-driven replica growth (orthogonal to the priority budget).
     if (replicas_it->second.size() < config_.max_replicas_per_model &&
         ensureCapacityLocked(model_id)) {
         replicas_it = replicas_by_model_.find(model_id);
@@ -527,7 +733,8 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
                 ? 0
                 : replicas_it->second.back().replica_id + 1;
         return createRuntimeLocked(
-            qai_forge::execution::RuntimeId{model_id, next_replica_id});
+            qai_forge::execution::RuntimeId{model_id, next_replica_id},
+            priority, false);
     }
 
     RuntimeRecord* fallback = firstReplicaRecordLocked(model_id);
@@ -536,11 +743,13 @@ PredictiveModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
     }
 
     return createRuntimeLocked(
-        qai_forge::execution::RuntimeId{model_id, 0});
+        qai_forge::execution::RuntimeId{model_id, 0}, priority, false);
 }
 
 PredictiveModelPool::RuntimeRecord& PredictiveModelPool::createRuntimeLocked(
-    const qai_forge::execution::RuntimeId& runtime_id) {
+    const qai_forge::execution::RuntimeId& runtime_id,
+    qai_forge::RuntimePriority priority,
+    bool priority_driven) {
 
     LOG_INFO("[PredictiveModelPool] Creating runtime for model '"
              << runtime_id.model_id << "' replica=" << runtime_id.replica_id);
@@ -555,6 +764,20 @@ PredictiveModelPool::RuntimeRecord& PredictiveModelPool::createRuntimeLocked(
         throw;
     }
 
+    // ModelRuntimeEvents::on_state_changed is defined in terms of model_id
+    // alone. Capture this replica's full RuntimeId by value so the
+    // callback can report state changes against the correct replica.
+    // Mirrors WarmModelPool::getOrCreateRuntimeLocked()'s wrapping — needed
+    // so handleRuntimeStateChanged() can drive same-tier backlog drain on
+    // Idle transitions (§4.4 analog) and retirement watch.
+    ModelRuntimeEvents events = runtime_events_;
+    const qai_forge::execution::RuntimeId captured_runtime_id = runtime_id;
+    events.on_state_changed =
+        [this, captured_runtime_id](const std::string& /*model_id*/,
+                                    ModelRuntimeState state) {
+            handleRuntimeStateChanged(captured_runtime_id, state);
+        };
+
     // The pool queries runtime state directly instead of mirroring it through
     // callbacks, which avoids callback re-entry while the pool mutex is held.
     auto runtime = std::make_unique<PredictiveModelRuntime>(
@@ -564,14 +787,17 @@ PredictiveModelPool::RuntimeRecord& PredictiveModelPool::createRuntimeLocked(
         load_coordinator_,
         modelMemoryMb(runtime_id.model_id),
         placement_,
-        runtime_events_,
-        runtime_id.replica_id);
+        std::move(events),
+        runtime_id.replica_id,
+        priority);
 
     runtime->start();
 
     // Insert into map
     RuntimeRecord record;
     record.runtime = std::move(runtime);
+    record.native_priority = priority;
+    record.priority_driven = priority_driven;
 
     auto [it, inserted] = runtimes_.emplace(runtime_id, std::move(record));
     if (!inserted) {
@@ -647,6 +873,310 @@ long PredictiveModelPool::modelMemoryMb(const std::string& model_id) const {
 
     // Default estimate for predictive models
     return 512;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Priority backlog / promotion — background event loop
+// ─────────────────────────────────────────────────────────────────────────────
+
+void PredictiveModelPool::eventLoop() {
+    std::unique_lock<std::mutex> lock(mutex_);
+
+    while (!shutdown_requested_) {
+        const auto now = std::chrono::steady_clock::now();
+
+        const bool retired_any = retireDrainedVictimsLocked();
+        if (retired_any) {
+            event_pending_ = true;
+            continue;
+        }
+
+        promoteBacklogsLocked(now);
+
+        const auto next_deadline = nextPromotionDeadlineLocked(now);
+        if (next_deadline == std::chrono::steady_clock::time_point::max()) {
+            cv_.wait(lock, [this]() {
+                return shutdown_requested_ || event_pending_;
+            });
+        } else {
+            cv_.wait_until(lock, next_deadline, [this]() {
+                return shutdown_requested_ || event_pending_;
+            });
+        }
+        event_pending_ = false;
+    }
+}
+
+bool PredictiveModelPool::retireDrainedVictimsLocked() {
+    std::vector<qai_forge::execution::RuntimeId> to_retire;
+    for (auto& entry : runtimes_) {
+        RuntimeRecord& record = entry.second;
+        if (!record.retiring_for_priority) {
+            continue;
+        }
+        if (record.runtime->queueDepthRelaxed() == 0 &&
+            !record.runtime->hasRunningJobRelaxed() &&
+            record.reservation_count == 0) {
+            to_retire.push_back(entry.first);
+        }
+    }
+
+    for (const auto& runtime_id : to_retire) {
+        auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end()) {
+            continue;
+        }
+        LOG_INFO("[PredictiveModelPool] Retiring drained victim replica: model="
+                 << runtime_id.model_id << " replica=" << runtime_id.replica_id);
+        // Hand off to the reaper thread rather than calling stop()
+        // synchronously here: stop() drives a state-change notification
+        // (handleRuntimeStateChanged) that re-locks mutex_ on this same
+        // thread, which would deadlock since eventLoop() calls this
+        // function while already holding mutex_. Mirrors
+        // evictIfNeeded()/evictIdleModels()'s existing erase-then-
+        // enqueueForTeardown pattern.
+        std::unique_ptr<PredictiveModelRuntime> victim =
+            std::move(it->second.runtime);
+        runtimes_.erase(it);
+        auto bucket_it = replicas_by_model_.find(runtime_id.model_id);
+        if (bucket_it != replicas_by_model_.end()) {
+            auto& bucket = bucket_it->second;
+            bucket.erase(
+                std::remove(bucket.begin(), bucket.end(), runtime_id),
+                bucket.end());
+            if (bucket.empty()) {
+                replicas_by_model_.erase(bucket_it);
+            }
+        }
+        ++pending_reclaims_;
+        enqueueForTeardown(std::move(victim));
+    }
+
+    return !to_retire.empty();
+}
+
+PredictiveModelPool::RuntimeRecord*
+PredictiveModelPool::nearestResidentAboveLocked(
+    const std::string& model_id,
+    qai_forge::RuntimePriority tier) {
+    const auto* replicas = replicasForModelLocked(model_id);
+    if (!replicas) {
+        return nullptr;
+    }
+
+    RuntimeRecord* best = nullptr;
+    for (const auto& runtime_id : *replicas) {
+        auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end()) {
+            continue;
+        }
+        RuntimeRecord& record = it->second;
+        if (record.retiring_for_priority ||
+            static_cast<int>(record.native_priority) <=
+                static_cast<int>(tier)) {
+            continue;
+        }
+        const ModelRuntimeState state = record.runtime->stateRelaxed();
+        if (state != ModelRuntimeState::Idle &&
+            state != ModelRuntimeState::Running) {
+            continue;
+        }
+        if (!best ||
+            static_cast<int>(record.native_priority) <
+                static_cast<int>(best->native_priority)) {
+            best = &record;
+        }
+    }
+    return best;
+}
+
+void PredictiveModelPool::promoteBacklogsLocked(
+    std::chrono::steady_clock::time_point now) {
+    for (auto& model_entry : priority_backlogs_) {
+        const std::string& model_id = model_entry.first;
+        auto& tiers = model_entry.second;
+
+        // Tiers are ordered high->low (std::greater<>) so they're visited
+        // highest-backlogged-tier-first for this model_id. Never stop after
+        // the first successful promotion — each tier may have a different
+        // destination replica with independent open capacity.
+        for (auto& tier_entry : tiers) {
+            const qai_forge::RuntimePriority source_tier = tier_entry.first;
+            std::deque<PredictiveJobPtr>& backlog = tier_entry.second;
+            if (backlog.empty()) {
+                continue;
+            }
+
+            RuntimeRecord* destination =
+                nearestResidentAboveLocked(model_id, source_tier);
+            if (!destination) {
+                // No resident tier above this backlog exists yet. Stop
+                // scanning this model_id's remaining (lower) tiers this
+                // pass — same rationale as WarmModelPool's analog.
+                break;
+            }
+
+            const PredictiveAdmissionSnapshot admission =
+                destination->runtime->admissionSnapshot();
+            const size_t room = admission.batch_capacity > admission.queued_samples
+                ? admission.batch_capacity - admission.queued_samples
+                : 0;
+
+            auto last_it = last_promotion_time_.find(model_id);
+            const bool interval_elapsed =
+                last_it == last_promotion_time_.end() ||
+                now - last_it->second >=
+                    config_.priority_backlog_promotion_interval;
+
+            size_t promoted = 0;
+            if (room > 0) {
+                // Greedily promote from the front of this tier's backlog
+                // (preserving FIFO) while each next job's own sample count
+                // still fits in the remaining room. Stop at the first job
+                // that doesn't fit — never skip ahead and reorder.
+                size_t remaining_room = room;
+                while (!backlog.empty()) {
+                    const PredictiveJobPtr& front = backlog.front();
+                    const size_t job_samples =
+                        PredictiveModelRuntime::requestBatchSize(
+                            front->prepared);
+                    const size_t effective_samples =
+                        job_samples > 0 ? job_samples : 1;
+                    if (effective_samples > remaining_room) {
+                        break;
+                    }
+                    PredictiveJobPtr job = backlog.front();
+                    backlog.pop_front();
+                    destination->runtime->enqueue(
+                        job, config_.max_queue_depth_per_model);
+                    remaining_room -= effective_samples;
+                    ++promoted;
+                    LOG_INFO("[PredictiveModelPool] Promoted backlogged job: job="
+                             << job->job_id
+                             << " model=" << model_id
+                             << " source_tier=" << static_cast<int>(source_tier)
+                             << " destination_replica="
+                             << destination->runtime->runtimeId().replica_id
+                             << " destination_tier="
+                             << static_cast<int>(destination->native_priority)
+                             << " samples=" << job_samples);
+                }
+            } else if (interval_elapsed && !backlog.empty()) {
+                // Fairness floor: destination is fully batched right now,
+                // but don't let the backlog starve indefinitely — trickle
+                // exactly one job on the timer.
+                PredictiveJobPtr job = backlog.front();
+                backlog.pop_front();
+                destination->runtime->enqueue(
+                    job, config_.max_queue_depth_per_model);
+                ++promoted;
+                LOG_INFO("[PredictiveModelPool] Promoted backlogged job (fairness floor): job="
+                         << job->job_id
+                         << " model=" << model_id
+                         << " source_tier=" << static_cast<int>(source_tier)
+                         << " destination_replica="
+                         << destination->runtime->runtimeId().replica_id
+                         << " destination_tier="
+                         << static_cast<int>(destination->native_priority));
+            }
+
+            if (promoted > 0) {
+                last_promotion_time_[model_id] = now;
+                event_pending_ = true;
+            }
+        }
+    }
+}
+
+std::chrono::steady_clock::time_point
+PredictiveModelPool::nextPromotionDeadlineLocked(
+    std::chrono::steady_clock::time_point now) const {
+    auto next_deadline = std::chrono::steady_clock::time_point::max();
+
+    for (const auto& model_entry : priority_backlogs_) {
+        bool has_backlog = false;
+        for (const auto& tier_entry : model_entry.second) {
+            if (!tier_entry.second.empty()) {
+                has_backlog = true;
+                break;
+            }
+        }
+        if (!has_backlog) {
+            continue;
+        }
+        auto last_it = last_promotion_time_.find(model_entry.first);
+        const auto base = last_it != last_promotion_time_.end()
+            ? last_it->second
+            : now;
+        next_deadline = std::min(
+            next_deadline, base + config_.priority_backlog_promotion_interval);
+    }
+
+    return next_deadline;
+}
+
+void PredictiveModelPool::handleRuntimeStateChanged(
+    const qai_forge::execution::RuntimeId& runtime_id,
+    ModelRuntimeState state) {
+    bool should_notify = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end()) {
+            return;
+        }
+
+        RuntimeRecord& record = it->second;
+
+        // First time this replica becomes resident (reaches Idle): if its
+        // own tier already has a backlog (built up while this replica was
+        // still loading — e.g. the backlog-reclaim path in
+        // routeOrCreateRuntimeLocked()), drain it in one shot. Same-tier
+        // backlog -> newly-resident same-tier replica is not a cross-tier
+        // promotion, just the queue these jobs always belonged in becoming
+        // available. Mirrors WarmModelPool's §4.4 analog.
+        if (state == ModelRuntimeState::Idle) {
+            auto model_it = priority_backlogs_.find(runtime_id.model_id);
+            if (model_it != priority_backlogs_.end()) {
+                auto tier_it = model_it->second.find(record.native_priority);
+                if (tier_it != model_it->second.end() &&
+                    !tier_it->second.empty()) {
+                    std::deque<PredictiveJobPtr>& backlog = tier_it->second;
+                    size_t drained = 0;
+                    while (!backlog.empty()) {
+                        PredictiveJobPtr job = backlog.front();
+                        backlog.pop_front();
+                        if (!record.runtime->enqueue(
+                                job, config_.max_queue_depth_per_model)) {
+                            // Queue full — push back and stop; remainder
+                            // stays backlogged for a later promotion pass.
+                            backlog.push_front(job);
+                            break;
+                        }
+                        ++drained;
+                    }
+                    if (drained > 0) {
+                        LOG_INFO("[PredictiveModelPool] Drained same-tier backlog into newly-resident replica: model="
+                                 << runtime_id.model_id
+                                 << " replica=" << runtime_id.replica_id
+                                 << " tier=" << static_cast<int>(record.native_priority)
+                                 << " jobs=" << drained);
+                    }
+                }
+            }
+        }
+
+        // Any state change (including a retiring_for_priority replica
+        // finally draining its queue/running job) warrants waking the
+        // event loop so retireDrainedVictimsLocked()/promoteBacklogsLocked()
+        // can react promptly instead of waiting for the next periodic tick.
+        event_pending_ = true;
+        should_notify = true;
+    }
+
+    if (should_notify) {
+        cv_.notify_one();
+    }
 }
 
 } // namespace scheduler

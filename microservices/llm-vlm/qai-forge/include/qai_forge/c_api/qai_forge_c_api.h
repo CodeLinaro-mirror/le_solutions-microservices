@@ -43,11 +43,14 @@ typedef void (*qai_forge_stream_cb_t)(const char* chunk_json, void* user_data);
 //                         "temperature":           1.0,    // optional
 //                         "top_p":                 1.0,    // optional
 //                         "top_k":                 40,     // optional
-//                         "user":                  "sid"   // optional memory scope
+//                         "user":                  "sid",  // optional memory scope
+//                         "priority":              "high"  // optional: "low"|"normal"|"high"|"critical"
 //                       }
 //                       Callers provide the complete messages array on every
 //                       request. user scopes optional Genie runtime memory; it
 //                       does not provide or replace conversation history.
+//                       priority is baked into the replica at model-load time
+//                       (not a per-turn override) — see RuntimePriority.h.
 //   response_json_out — On success: heap-allocated JSON string. Caller MUST free
 //                       with qai_forge_free_string(). NULL on error.
 //                       {

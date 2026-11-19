@@ -53,6 +53,7 @@ struct SNPEFunctions {
     Snpe_ErrorCode_t (*SNPEBuilderSetRuntimeProcessorOrder)(Snpe_SNPEBuilder_Handle_t, Snpe_RuntimeList_Handle_t) = nullptr;
     Snpe_ErrorCode_t (*SNPEBuilderSetUseUserSuppliedBuffers)(Snpe_SNPEBuilder_Handle_t, int) = nullptr;
     Snpe_ErrorCode_t (*SNPEBuilderSetPerformanceProfile)(Snpe_SNPEBuilder_Handle_t, Snpe_PerformanceProfile_t) = nullptr;
+    Snpe_ErrorCode_t (*SNPEBuilderSetExecutionPriorityHint)(Snpe_SNPEBuilder_Handle_t, Snpe_ExecutionPriorityHint_t) = nullptr;
     Snpe_SNPE_Handle_t (*SNPEBuilderBuild)(Snpe_SNPEBuilder_Handle_t) = nullptr;
 
     // SNPE interpreter
@@ -204,7 +205,8 @@ static size_t snpeEncodingBytes(Snpe_UserBufferEncoding_ElementType_t t) {
 
 SNPEEngine::SNPEEngine(const std::string&              model_file,
                        const std::string&              delegate,
-                       const std::vector<std::string>& output_tensors)
+                       const std::vector<std::string>& output_tensors,
+                       int                              priority_value)
     : impl_(std::make_unique<Impl>())
 {
     auto& m = *impl_;
@@ -225,6 +227,7 @@ SNPEEngine::SNPEEngine(const std::string&              model_file,
     fn.SNPEBuilderSetRuntimeProcessorOrder= (decltype(fn.SNPEBuilderSetRuntimeProcessorOrder))loadSym(m.libhandle, "Snpe_SNPEBuilder_SetRuntimeProcessorOrder");
     fn.SNPEBuilderSetUseUserSuppliedBuffers=(decltype(fn.SNPEBuilderSetUseUserSuppliedBuffers))loadSym(m.libhandle, "Snpe_SNPEBuilder_SetUseUserSuppliedBuffers");
     fn.SNPEBuilderSetPerformanceProfile   = (decltype(fn.SNPEBuilderSetPerformanceProfile))   loadSym(m.libhandle, "Snpe_SNPEBuilder_SetPerformanceProfile");
+    fn.SNPEBuilderSetExecutionPriorityHint= (decltype(fn.SNPEBuilderSetExecutionPriorityHint))loadSym(m.libhandle, "Snpe_SNPEBuilder_SetExecutionPriorityHint");
     fn.SNPEBuilderBuild                   = (decltype(fn.SNPEBuilderBuild))                   loadSym(m.libhandle, "Snpe_SNPEBuilder_Build");
 
     fn.SNPE_Delete                        = (decltype(fn.SNPE_Delete))                        loadSym(m.libhandle, "Snpe_SNPE_Delete");
@@ -303,8 +306,10 @@ SNPEEngine::SNPEEngine(const std::string&              model_file,
     if (!output_tensors.empty())
         fn.SNPEBuilderSetOutputTensors(m.builder, out_strlist);
 
-    // ── 6. Configure performance + user buffers ───────────────────────────────
+    // ── 6. Configure performance + priority + user buffers ────────────────────
     fn.SNPEBuilderSetPerformanceProfile(m.builder, SNPE_PERFORMANCE_PROFILE_HIGH_PERFORMANCE);
+    fn.SNPEBuilderSetExecutionPriorityHint(
+        m.builder, static_cast<Snpe_ExecutionPriorityHint_t>(priority_value));
     fn.SNPEBuilderSetUseUserSuppliedBuffers(m.builder, 1);
 
     // ── 7. Build interpreter ──────────────────────────────────────────────────

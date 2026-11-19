@@ -144,6 +144,7 @@ OipInferRequest OipBinaryParser::parseJson(std::string_view body) {
     try {
         json j = json::parse(body.begin(), body.end());
         req.id = j.value("id", "");
+        req.priority = j.value("priority", "");
 
         if (j.contains("inputs") && j["inputs"].is_array()) {
             for (const auto& inp : j["inputs"]) {

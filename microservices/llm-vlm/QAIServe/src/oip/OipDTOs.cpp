@@ -19,6 +19,7 @@ OipGenerateParameters OipGenerateParameters::fromJson(const json& j) {
     p.top_k          = params.value("top_k",          40);
     p.stream         = params.value("stream",         false);
     p.user           = params.value("user",           std::string{});
+    p.priority       = params.value("priority",       std::string{});
     return p;
 }
 

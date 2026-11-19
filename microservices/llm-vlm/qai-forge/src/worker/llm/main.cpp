@@ -130,6 +130,7 @@ static unsigned long long g_next_lane_id = 0;
 static std::string g_model;
 static std::string g_config_file;
 static std::string g_sampler_config;
+static int g_priority = 100; // GENIE_DIALOG_PRIORITY_NORMAL default
 static int g_max_slots = 1;
 static std::chrono::milliseconds g_idle_timeout{90000};
 
@@ -307,7 +308,7 @@ static void builderLoop() {
             lane->config_file = g_config_file;
             lane->sampler_config = g_sampler_config;
             lane->engine = std::make_unique<LlmEngine>(
-                lane->model, lane->config_file, lane->sampler_config);
+                lane->model, lane->config_file, lane->sampler_config, g_priority);
             lane->busy = true;
             lane->session_id = request->session_id;
             Lane* lane_ptr = lane.get();
@@ -479,6 +480,7 @@ int main() {
             g_model = cmd.value("model", "");
             g_config_file = cmd.value("config_file", "");
             g_sampler_config = cmd.value("sampler_config", "sampler.json");
+            g_priority = cmd.value("priority", 100);
 
             try {
                 auto lane = std::make_unique<Lane>();
@@ -487,7 +489,7 @@ int main() {
                 lane->config_file = g_config_file;
                 lane->sampler_config = g_sampler_config;
                 lane->engine = std::make_unique<LlmEngine>(
-                    lane->model, lane->config_file, lane->sampler_config);
+                    lane->model, lane->config_file, lane->sampler_config, g_priority);
                 lane->thread = std::thread(laneLoop, lane.get());
                 g_lanes.push_back(std::move(lane));
 
@@ -606,7 +608,7 @@ int main() {
             }
             try {
                 auto replacement = std::make_unique<LlmEngine>(
-                    model, config_file, sampler_config);
+                    model, config_file, sampler_config, g_priority);
                 {
                     std::lock_guard<std::mutex> lock(lane->mutex);
                     const unsigned long long lane_id = lane->lane_id;

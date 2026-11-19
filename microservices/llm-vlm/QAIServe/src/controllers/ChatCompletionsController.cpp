@@ -344,6 +344,9 @@ void ChatCompletionsController::createChatCompletion(
         if (body.contains("user") && !body["user"].is_null()) {
             forge_request.user = body["user"].get<std::string>();
         }
+        if (body.contains("priority") && !body["priority"].is_null() && body["priority"].is_string()) {
+            forge_request.priority = qai_forge::runtimePriorityFromString(body["priority"].get<std::string>());
+        }
 
         // Keep backend execution sessions isolated from other Chat sessions.
         forge_request.user = turn.completion_id;

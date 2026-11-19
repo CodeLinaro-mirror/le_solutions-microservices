@@ -62,6 +62,9 @@ type ChatRequest struct {
 	// User scopes private Genie runtime memory. Messages must contain the
 	// complete conversation history on every request.
 	User string `json:"user,omitempty"`
+	// Priority is one of "low", "normal", "high", "critical". Baked into
+	// the replica at model-load time (not a per-turn override).
+	Priority string `json:"priority,omitempty"`
 }
 
 // ChatResponse is the full non-streaming response from Chat.

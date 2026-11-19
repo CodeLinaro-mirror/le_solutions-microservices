@@ -77,6 +77,8 @@ void LlamaCppBackend::loadModel(
     // loading the model.
     worker().setInitOptions(
         qai_forge::execution::LlamaCppLaunchOptions::toInitOptions(plan));
+    // plan.priority intentionally unused — llama.cpp/ggml-hex has no native
+    // priority primitive to map to.
     loadModel(model_id);
 }
 

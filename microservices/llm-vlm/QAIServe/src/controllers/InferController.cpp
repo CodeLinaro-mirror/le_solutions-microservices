@@ -197,6 +197,9 @@ CreateChatCompletionRequest buildChatRequest(
     if (!p.user.empty()) {
         req.user = p.user;
     }
+    if (!p.priority.empty()) {
+        req.priority = qai_forge::runtimePriorityFromString(p.priority);
+    }
 
     if (oip_req.messages.has_value()) {
         // Server applies chat template
@@ -278,6 +281,9 @@ TensorInferenceRequest buildInferRequest(const HttpRequestPtr& req, const std::s
     TensorInferenceRequest request;
     request.model      = model_name;
     request.request_id = oip_req.id.empty() ? generateRequestId() : oip_req.id;
+    if (!oip_req.priority.empty()) {
+        request.priority = qai_forge::runtimePriorityFromString(oip_req.priority);
+    }
 
     for (auto& inp : oip_req.inputs) {
         InputTensor tensor;

@@ -25,6 +25,17 @@
 
 namespace scheduler {
 
+// Predictive analog of ModelRuntimeAdmissionSnapshot (ModelRuntime.h).
+// batch_capacity is a SAMPLE count (not a job-slot count — see
+// PredictiveModelRuntime::requestBatchSize()), since one PredictiveJob can
+// itself represent more than one sample (leading shape dim > 1). Used by
+// PredictiveModelPool::promoteBacklogsLocked() to size each promotion pass
+// in samples rather than a flat one-job cap.
+struct PredictiveAdmissionSnapshot {
+    size_t batch_capacity = 1;
+    size_t queued_samples = 0;
+};
+
 // Owns one predictive model's bounded FIFO and backend lifecycle. One executor
 // thread performs cold load and inference serially for that model.
 class PredictiveModelRuntime {
@@ -37,7 +48,9 @@ public:
         long model_memory_mb,
         std::shared_ptr<PlacementAdmissionGateway> placement,
         ModelRuntimeEvents events = {},
-        uint64_t replica_id = 0);
+        uint64_t replica_id = 0,
+        qai_forge::RuntimePriority native_priority =
+            qai_forge::RuntimePriority::NORMAL);
     ~PredictiveModelRuntime();
 
     PredictiveModelRuntime(const PredictiveModelRuntime&) = delete;
@@ -47,6 +60,15 @@ public:
 
     void start();
     bool enqueue(PredictiveJobPtr job, size_t max_queue_depth);
+
+    // Pops and returns every currently-queued job (FIFO order), leaving the
+    // queue empty. Used by PredictiveModelPool to flush a victim replica's
+    // queue into the priority backlog once, at priority-promotion time.
+    // Does not notify callbacks. Mirrors ModelRuntime::drainQueuedJobs().
+    // Predictive jobs are fully self-contained (TensorInferenceRequest has
+    // no session/runtime affinity), so no reprepare step is needed on
+    // migration.
+    std::vector<PredictiveJobPtr> drainQueuedJobs();
 
     // PredictiveBackendAdapter cannot interrupt a running infer(), so force=true still
     // joins the executor and waits for in-flight work before backend teardown.
@@ -59,6 +81,20 @@ public:
         return runtime_id_;
     }
     std::chrono::steady_clock::time_point lastUsedAt() const;
+
+    // Sample-count-based admission snapshot — see PredictiveAdmissionSnapshot's
+    // doc comment. Used by PredictiveModelPool::promoteBacklogsLocked() to
+    // size each promotion pass to actual open batch room (in samples),
+    // instead of a flat one-job-per-tick cap.
+    PredictiveAdmissionSnapshot admissionSnapshot() const;
+
+    // Number of samples one TensorInferenceRequest represents (the leading
+    // dimension of its first input tensor's shape, or 0/1 if that shape is
+    // absent/degenerate — mirrors the anonymous-namespace helper previously
+    // private to PredictiveModelRuntime.cpp's executorLoop(), now exposed so
+    // PredictiveModelPool's promotion sizing can compute the same figure
+    // consistently).
+    static size_t requestBatchSize(const TensorInferenceRequest& request);
 
     // Lock-free, best-effort reads of routing-relevant state. Used by
     // PredictiveModelPool's candidate selection so routing never has to take
@@ -86,6 +122,12 @@ private:
     void notifyStateChanged(ModelRuntimeState state);
     void failJobs(std::deque<PredictiveJobPtr> jobs,
                   const GenAIException& error);
+    // Computes and caches batch_capacity_/cached_batch_capacity_ once from
+    // ModelConfigManager metadata. Safe to call multiple times (no-op after
+    // the first successful computation). Called from start() so the cached
+    // atomic is readable cross-thread (by PredictiveModelPool's background
+    // promotion thread) before the executor thread itself needs it.
+    void ensureBatchCapacityComputed();
 
     static void notifyComplete(const PredictiveJobPtr& job,
                                TensorInferenceResponse&& response);
@@ -106,6 +148,8 @@ private:
     PlacementReservation placement_reservation_;
     ModelRuntimeEvents events_;
     long model_memory_mb_ = 512;
+    // Patched into ExecutionPlan before initialize() — mirrors ModelRuntime.
+    const qai_forge::RuntimePriority native_priority_;
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;
@@ -123,8 +167,15 @@ private:
         std::chrono::steady_clock::now();
 
     // Physical batch capacity derived from the model's declared input
-    // shapes.
+    // shapes. Still used by executorLoop() directly (guarded by mutex_ at
+    // first-computation time only — see ensureBatchCapacityComputed()).
     std::optional<size_t> batch_capacity_;
+    // Cross-thread-readable mirror of batch_capacity_, populated once by
+    // ensureBatchCapacityComputed() (called from start()). 0 means "not
+    // yet computed" (treated as capacity 1 by callers, matching
+    // executorLoop()'s own `computed = 1` default). See
+    // PredictiveAdmissionSnapshot.
+    std::atomic<size_t> cached_batch_capacity_{0};
 
     // Mirrors of state_/queue_.size()/running_job_/backend_healthy_ above,
     // kept in sync wherever those are mutated, so routing can read them

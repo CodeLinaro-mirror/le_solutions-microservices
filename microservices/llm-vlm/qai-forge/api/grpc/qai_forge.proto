@@ -59,6 +59,11 @@ message ChatCompletionRequest {
     // on every request; a repeated value lets Genie reuse private runtime
     // summary/fact state for that history.
     string              user        = 8;
+    // Optional: "low"|"normal"|"high"|"critical" (default "normal").
+    // Baked into the replica at model-load time, not a per-turn override.
+    // NOTE: schema-only — no gRPC server implementation exists in this repo
+    // yet to consume this field; added for future-proofing.
+    string              priority    = 9;
 }
 
 // Full non-streaming response (returned by CreateChatCompletion)

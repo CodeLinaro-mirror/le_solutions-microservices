@@ -169,7 +169,8 @@ int main() {
                 engine = std::make_unique<VlmEngine>(
                     model_id,
                     cmd.value("config_file", ""),
-                    cmd.value("sampler_config", "sampler.json"));
+                    cmd.value("sampler_config", "sampler.json"),
+                    cmd.value("priority", 100));
                 LOG_INFO("[vlm-worker] Model loaded: " << model_id);
                 send_message({
                     {"type", "READY"},

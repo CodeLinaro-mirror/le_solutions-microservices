@@ -238,6 +238,7 @@ scheduler::PredictiveJobPtr PredictiveOrchestrator::createJob(
     auto job = std::make_shared<scheduler::PredictiveJob>();
     job->job_id = context.job_id;
     job->model_id = context.model_id;
+    job->runtime_priority = context.request.priority;
     job->prepared = std::move(context.request);
     job->prepared.request_id = context.job_id;
     job->callbacks = std::move(callbacks);

@@ -36,6 +36,7 @@ add_example(03_multi_turn        03_multi_turn/main.cpp)
 add_example(04_reasoning         04_reasoning/main.cpp)
 add_example(05_vlm               05_vlm/main.cpp)
 add_example(06_tool_calling      06_tool_calling/main.cpp)
+add_example(07_priority          07_priority/main.cpp)
 
 install(TARGETS
     01_simple_chat
@@ -44,5 +45,6 @@ install(TARGETS
     04_reasoning
     05_vlm
     06_tool_calling
+    07_priority
     DESTINATION bin/examples
 )

@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -53,6 +54,20 @@ struct WarmModelPoolConfig {
     // to one replica across turns; eviction is per-replica (EvictionPolicy
     // reasons on full RuntimeId).
     size_t max_replicas_per_model = 1;
+    // Of the replicas allowed by max_replicas_per_model, at most this many
+    // may be created solely to give a distinct RuntimePriority tier its own
+    // replica (as opposed to being created because existing replicas are
+    // saturated on queue depth). 0 disables priority-driven replica
+    // creation and victim/promotion behavior entirely — all requests route
+    // via closest-priority-match against whatever replicas load-driven
+    // scaling creates. Default 1 opts a deployment into priority-driven
+    // replicas as soon as it ever sends a non-default priority.
+    size_t max_priority_driven_replicas_per_model = 1;
+    // Upper bound on how long a backlogged (lower-tier) job can wait
+    // before a promotion attempt is made for its model_id, even if the
+    // destination tier's queue never goes empty.
+    std::chrono::milliseconds priority_backlog_promotion_interval =
+        std::chrono::seconds(2);
 };
 
 struct ModelPoolRuntimeSnapshot {
@@ -77,6 +92,11 @@ struct ModelPoolRuntimeSnapshot {
     std::optional<std::chrono::steady_clock::time_point> tool_lease_until;
     std::chrono::steady_clock::time_point last_used_at;
     std::optional<std::chrono::steady_clock::time_point> idle_since;
+    // Priority this replica was created/loaded with — mirrors
+    // RuntimeRecord::native_priority. Lets EvictionPolicy avoid evicting
+    // the sole HIGH/CRITICAL replica when an equally-idle LOW/NORMAL one
+    // exists (plan section 7).
+    qai_forge::RuntimePriority native_priority = qai_forge::RuntimePriority::NORMAL;
 };
 
 struct ModelPoolSnapshot {
@@ -136,9 +156,13 @@ public:
     // pre-affinity behavior). Non-empty => sticky: a live prior mapping for
     // session_id is honored and bypasses routing_policy_ entirely; a fresh
     // mapping is recorded after routing resolves. See
-    // sessionAffinityTargetLocked().
+    // sessionAffinityTargetLocked(). priority selects/creates a replica
+    // whose native_priority matches, subject to
+    // max_priority_driven_replicas_per_model — see routeOrCreateRuntimeLocked().
     ModelRuntime* reserve(const std::string& model_id,
-                          const std::string& session_id = std::string());
+                          const std::string& session_id = std::string(),
+                          qai_forge::RuntimePriority priority =
+                              qai_forge::RuntimePriority::NORMAL);
     SubmitResult submit(ModelRuntime* runtime, GenerativeJobPtr job);
     void releaseReservation(ModelRuntime* runtime) noexcept;
     CancelResult cancel(const std::string& job_id);
@@ -181,6 +205,17 @@ private:
         std::chrono::steady_clock::time_point last_used_at =
             std::chrono::steady_clock::now();
         std::optional<std::chrono::steady_clock::time_point> idle_since;
+        // Priority baked in at creation time (ExecutionPlan::priority).
+        qai_forge::RuntimePriority native_priority =
+            qai_forge::RuntimePriority::NORMAL;
+        // True if this replica was created specifically for priority
+        // diversity (counts against max_priority_driven_replicas_per_model),
+        // as opposed to load-driven scaling.
+        bool priority_driven = false;
+        // True while this replica drains to retirement (victim of a
+        // priority promotion). New tier-matching submissions no longer
+        // land here.
+        bool retiring_for_priority = false;
     };
 
     // Sticky session -> replica mapping. Required because stateful
@@ -204,7 +239,8 @@ private:
     enum class PoolActionType {
         Activate,
         Drain,
-        Reject
+        Reject,
+        Retire
     };
 
     struct PoolAction {
@@ -224,13 +260,16 @@ private:
                                 ModelRuntimeState state);
 
     // Resolves (and lazily creates, up to max_replicas_per_model) the
-    // replica this reserve() call should be routed to, per routing_policy_.
+    // replica this reserve() call should be routed to.
     RuntimeRecord& routeOrCreateRuntimeLocked(
         const std::string& model_id,
-        std::chrono::steady_clock::time_point now);
+        std::chrono::steady_clock::time_point now,
+        qai_forge::RuntimePriority priority);
     RuntimeRecord& getOrCreateRuntimeLocked(
         const qai_forge::execution::RuntimeId& runtime_id,
-        std::chrono::steady_clock::time_point now);
+        std::chrono::steady_clock::time_point now,
+        qai_forge::RuntimePriority priority,
+        bool priority_driven);
     // First (lowest replica_id) resident-or-pending replica record for
     // model_id, or nullptr if none exist yet. EvictionPolicy/
     // planActionsLocked reason about one representative replica per
@@ -267,6 +306,15 @@ private:
     std::chrono::steady_clock::time_point nextPolicyDeadlineLocked(
         std::chrono::steady_clock::time_point now) const;
 
+    // Promotes at most one backlogged job per model_id per call, from the
+    // highest non-empty backlog tier into the nearest resident tier above
+    // it.
+    void promoteBacklogsLocked(std::chrono::steady_clock::time_point now);
+    // Nearest resident/accepting replica whose native_priority is strictly
+    // greater than `tier`, or nullptr if none exists.
+    RuntimeRecord* nearestResidentAboveLocked(const std::string& model_id,
+                                              qai_forge::RuntimePriority tier);
+
     static bool isActiveReservedState(ModelRuntimeState state);
     static bool isTerminalState(ModelRuntimeState state);
 
@@ -302,6 +350,18 @@ private:
     // comment for why model_id must be part of the key. Guarded by
     // mutex_, pruned from planActionsLocked()'s tick.
     std::unordered_map<std::string, SessionAffinity> session_affinity_;
+
+    // Per-(model_id, RuntimePriority tier) backlog of jobs whose tier has
+    // no matching resident replica. Ordered high->low priority so
+    // draining always considers the highest backlogged tier first.
+    std::unordered_map<std::string,
+                       std::map<qai_forge::RuntimePriority, PriorityModelQueue,
+                                std::greater<qai_forge::RuntimePriority>>>
+        priority_backlogs_;
+    // Last time a backlog promotion ran for a given model_id. Used to pace
+    // the periodic fairness trigger (priority_backlog_promotion_interval).
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        last_promotion_time_;
 };
 
 } // namespace scheduler

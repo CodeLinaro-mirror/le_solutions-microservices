@@ -124,7 +124,8 @@ ModelRuntime::ModelRuntime(std::string model_id,
                      long model_memory_mb,
                      std::shared_ptr<PlacementAdmissionGateway> placement,
                      ModelRuntimeEvents events,
-                     uint64_t replica_id)
+                     uint64_t replica_id,
+                     qai_forge::RuntimePriority native_priority)
     : model_id_(model_id),
       runtime_id_{model_id, replica_id},
       backend_(std::move(backend)),
@@ -132,7 +133,8 @@ ModelRuntime::ModelRuntime(std::string model_id,
       load_coordinator_(std::move(load_coordinator)),
       placement_(std::move(placement)),
       events_(std::move(events)),
-      model_memory_mb_(model_memory_mb > 0 ? model_memory_mb : 4096) {
+      model_memory_mb_(model_memory_mb > 0 ? model_memory_mb : 4096),
+      native_priority_(native_priority) {
     if (model_id_.empty()) {
         throw std::invalid_argument("ModelRuntime requires a non-empty model id");
     }
@@ -194,6 +196,14 @@ void ModelRuntime::enqueue(GenerativeJobPtr job) {
     LOG_DEBUG("[ModelRuntime] Enqueued job: model=" << model_id_
              << " job=" << job_id);
     cv_.notify_one();
+}
+
+std::vector<GenerativeJobPtr> ModelRuntime::drainQueuedJobs() {
+    std::vector<GenerativeJobPtr> drained;
+    while (GenerativeJobPtr job = queue_.pop()) {
+        drained.push_back(std::move(job));
+    }
+    return drained;
 }
 
 bool ModelRuntime::activate() {
@@ -488,6 +498,9 @@ ModelRuntimeAdmissionSnapshot ModelRuntime::admissionSnapshot() const {
         snapshot.running_job_id = running_jobs_.begin()->first;
     }
     snapshot.healthy = backend_healthy_;
+    const size_t occupied = running_jobs_.size() + post_turn_sessions_.size();
+    snapshot.available_capacity =
+        max_concurrent_ > occupied ? max_concurrent_ - occupied : 0;
     return snapshot;
 }
 
@@ -722,9 +735,16 @@ void ModelRuntime::executorLoop() {
                                 model_id_ + "': " +
                                 placement_admission.denial_reason);
                     }
+                    // Patch the resolved plan's priority with this
+                    // replica's requested native priority — the placement
+                    // provider's defaultPlan()/candidatePlans() always
+                    // produce RuntimePriority::NORMAL since placement is
+                    // priority-agnostic (device/HTP selection only).
+                    qai_forge::execution::ExecutionPlan plan =
+                        placement_admission.reservation.plan();
+                    plan.priority = native_priority_;
                     qai_forge::execution::RuntimeLaunchRequest launch_request{
-                        runtime_id_, model_id_,
-                        placement_admission.reservation.plan()};
+                        runtime_id_, model_id_, plan};
                     backend_->loadModel(launch_request);
                     placement_reservation_ =
                         std::move(placement_admission.reservation);
@@ -910,6 +930,7 @@ void ModelRuntime::runJobEntry(GenerativeJobPtr job) {
 
     bool recover_backend = false;
     try {
+        orchestrator_->prepareMigratedJob(*job);
         LOG_DEBUG("[ModelRuntime] Running job: model=" << model_id_
                  << " job=" << job->job_id
                  << " priority=" << static_cast<int>(job->priority)

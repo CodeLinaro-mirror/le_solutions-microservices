@@ -208,7 +208,8 @@ struct VlmEngine::Impl {
 // ─────────────────────────────────────────────────────────────────────────────
 VlmEngine::VlmEngine(const std::string& model_id,
                      const std::string& config_path,
-                     const std::string& sampler_config_path)
+                     const std::string& sampler_config_path,
+                     int priority_value)
     : m_impl(std::make_unique<Impl>()) {
     m_impl->model_id = model_id;
     m_impl->sampler_config_path = sampler_config_path.empty() ? "sampler.json" : sampler_config_path;
@@ -282,6 +283,14 @@ VlmEngine::VlmEngine(const std::string& model_id,
         GeniePipelineConfig_free(pipeline_cfg);
         if (status != GENIE_STATUS_SUCCESS || !m_impl->pipeline_handle)
             throw std::runtime_error("[VlmEngine] Failed to create pipeline");
+
+        // NORMAL_HIGH/HIGH may be silently downgraded by the backend — not
+        // an error, so no throw on a non-success/non-general-error status.
+        status = GeniePipeline_setPriority(
+            m_impl->pipeline_handle, "primary",
+            static_cast<GeniePipeline_Priority_t>(priority_value));
+        if (status == GENIE_STATUS_ERROR_GENERAL)
+            throw std::runtime_error("[VlmEngine] Failed to set pipeline priority");
     }
 
     // ── Helper: create a node from a JSON config file ─────────────────────────

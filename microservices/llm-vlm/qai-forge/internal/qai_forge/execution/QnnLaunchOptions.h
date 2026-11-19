@@ -23,9 +23,14 @@ public:
     static std::optional<uint32_t> selectedDeviceId(
         const ExecutionPlan& plan);
 
-    // An automatic plan returns an empty JSON object.
+    // An automatic plan returns an empty JSON object for device targeting,
+    // but "qnn_priority" is always included (maps RuntimePriority -> native
+    // Qnn_Priority_t int value).
     static nlohmann::ordered_json toInitOptions(
         const ExecutionPlan& plan);
+
+    // RuntimePriority -> Qnn_Priority_t integer value.
+    static int32_t qnnPriorityValue(RuntimePriority priority);
 };
 
 }  // namespace execution
