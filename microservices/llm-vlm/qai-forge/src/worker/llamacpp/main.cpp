@@ -48,6 +48,7 @@
 
 #include <string>
 #include <vector>
+#include <chrono>
 #include <stdexcept>
 #include <cmath>
 #include <cstdint>
@@ -555,6 +556,12 @@ struct LlamaCppSession {
     bool kv_reuse = false;
     int  n_seq_max = 1;
     int  kv_checkpoints = 4;           // checkpoints kept per slot
+    // GENAI_SESSION_IDLE_TIMEOUT_SECONDS: a session slot idle this long is
+    // released (tokens, checkpoints, sequence KV). 0 disables.
+    std::chrono::seconds kv_session_idle_ttl{600};
+    // GENAI_LLAMACPP_KV_CHECKPOINT_MAX_MB: cap on host memory held by
+    // checkpoints across all slots. 0 disables.
+    size_t kv_checkpoint_max_bytes = 1024ull * 1024 * 1024;
     bool kv_use_checkpoints = false;   // memory cannot drop a partial range
     int  n_swa = 0;
     llamacpp_kv::SlotTable slots;
@@ -672,6 +679,24 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     sess.kv_reuse = kv_sessions > 0;
     sess.n_seq_max = std::max(kv_sessions, 1);
     sess.kv_checkpoints = 4;  // fixed: not a user-facing setting
+    {
+        auto read_env_long = [](const char* name, long fallback) {
+            const char* env = std::getenv(name);
+            if (!env || env[0] == '\0') return fallback;
+            char* end = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            if (end == env || *end != '\0' || parsed < 0) {
+                LOG_WARN("[LlamaCppWorker] " << name << "='" << env
+                         << "' is not a non-negative integer; using " << fallback);
+                return fallback;
+            }
+            return parsed;
+        };
+        sess.kv_session_idle_ttl = std::chrono::seconds(
+            read_env_long("GENAI_SESSION_IDLE_TIMEOUT_SECONDS", 600));
+        sess.kv_checkpoint_max_bytes = static_cast<size_t>(
+            read_env_long("GENAI_LLAMACPP_KV_CHECKPOINT_MAX_MB", 1024)) * 1024 * 1024;
+    }
     sess.slots = llamacpp_kv::SlotTable(static_cast<size_t>(sess.n_seq_max));
     if (cfg.contains("tensor_split") && cfg["tensor_split"].is_array()) {
         for (const auto& v : cfg["tensor_split"]) {
@@ -842,6 +867,7 @@ static void saveKvCheckpoint(LlamaCppSession& sess, size_t slot_index,
     }
     sess.slots.at(slot_index).addCheckpoint(
         std::move(ckpt), static_cast<size_t>(sess.kv_checkpoints));
+    sess.slots.trimCheckpointBytes(sess.kv_checkpoint_max_bytes, slot_index);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1343,6 +1369,10 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         }
     }
     kv_guard.committed = true;
+    if (sess.kv_reuse) {
+        // Idle time counts from the end of the turn, not from its start.
+        sess.slots.touch(slot_index);
+    }
 
     // Generation stopped with no further tokens to complete a pending
     // multi-byte sequence (shouldn't normally happen) — flush it anyway via
@@ -1520,6 +1550,46 @@ static void handleReset(LlamaCppSession& sess, const json& cmd) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Idle session release — safety net for sessions that are never deleted.
+// A slot idle for kv_session_idle_ttl gives up its tokens, checkpoints and
+// sequence KV. The model weights stay loaded.
+// ─────────────────────────────────────────────────────────────────────────────
+
+static void releaseIdleSessions(LlamaCppSession& sess) {
+    if (!sess.kv_reuse || !sess.ctx || sess.kv_session_idle_ttl.count() <= 0) return;
+    const auto released = sess.slots.releaseIdle(
+        std::chrono::steady_clock::now(), sess.kv_session_idle_ttl);
+    for (const auto& [slot, session_id] : released) {
+        llama_memory_seq_rm(llama_get_memory(sess.ctx),
+                            static_cast<llama_seq_id>(slot), -1, -1);
+        LOG_INFO("[LlamaCppWorker] KV slot " << slot << " released: session='"
+                 << session_id << "' idle for " << sess.kv_session_idle_ttl.count() << "s");
+    }
+}
+
+// Blocks until a command is readable, releasing idle sessions on each timeout
+// of the wait. Without KV reuse or a TTL it returns at once and the caller
+// blocks in readMessage() as before.
+static void waitForCommand(LlamaCppSession& sess) {
+    if (!sess.kv_reuse || sess.kv_session_idle_ttl.count() <= 0) return;
+    const auto interval = std::min(std::chrono::seconds(30),
+                                   std::max(std::chrono::seconds(1),
+                                            sess.kv_session_idle_ttl / 4));
+    while (g_read_buf.find('\n') == std::string::npos) {
+        if (g_shutdown_requested) throw ShutdownRequested{};
+        struct pollfd pfd;
+        pfd.fd = g_sock_fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        const int ready = ::poll(&pfd, 1, static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(interval).count()));
+        if (ready > 0) return;  // data, hangup or error: readMessage() sorts it out
+        if (ready == 0) releaseIdleSessions(sess);
+        // ready < 0 (EINTR): loop and re-check the shutdown flag.
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // main — Worker entry point
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -1650,6 +1720,7 @@ int main() {
                 cmd = std::move(g_deferred_cmds.front());
                 g_deferred_cmds.pop_front();
             } else {
+                waitForCommand(sess);
                 cmd = readMessage();
             }
         } catch (const ShutdownRequested&) {

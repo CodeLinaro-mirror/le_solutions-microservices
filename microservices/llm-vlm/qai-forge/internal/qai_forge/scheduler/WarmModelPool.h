@@ -338,7 +338,9 @@ private:
                                           const std::string& session_id);
     // Prunes session_affinity_ entries whose last_used predates
     // now - config_.idle_timeout. Piggybacked on planActionsLocked()'s
-    // tick cadence — no dedicated thread/condvar.
+    // tick cadence — no dedicated thread/condvar. Each pruned session is
+    // queued in pending_session_clears_ so eventLoop() can release its
+    // backend state (KV cache, checkpoints) once mutex_ is dropped.
     void pruneSessionAffinityLocked(std::chrono::steady_clock::time_point now);
 
     size_t activeReservedCountLocked() const;
@@ -393,6 +395,13 @@ private:
     // comment for why model_id must be part of the key. Guarded by
     // mutex_, pruned from planActionsLocked()'s tick.
     std::unordered_map<std::string, SessionAffinity> session_affinity_;
+
+    // Sessions whose affinity entry was pruned and whose backend state still
+    // has to be released. Filled by pruneSessionAffinityLocked() under mutex_,
+    // drained by eventLoop() without it (clearSession() does worker IPC). The
+    // raw runtime pointers stay valid because only the event thread erases
+    // runtimes_ entries, and it drains this queue before applying actions.
+    std::vector<std::pair<ModelRuntime*, std::string>> pending_session_clears_;
 
     // Per-(model_id, RuntimePriority tier) backlog of jobs whose tier has
     // no matching resident replica. Ordered high->low priority so

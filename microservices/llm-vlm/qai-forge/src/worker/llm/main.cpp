@@ -169,6 +169,10 @@ static int g_max_slots = 1;
 // lane retained instead of waiting for the parent's RESET.
 static bool g_kv_reuse = false;
 static std::chrono::milliseconds g_idle_timeout{90000};
+// GENAI_SESSION_IDLE_TIMEOUT_SECONDS: a lane retaining a session's KV that has
+// been idle this long is reset, even if it is the last lane. Model weights stay
+// loaded. 0 disables. Read from the environment inherited from the parent.
+static std::chrono::seconds g_session_idle_timeout{600};
 
 // ── Lane growth (builder thread) ─────────────────────────────────────────────
 // EXECUTE requests that found no idle lane, with room left to grow the pool,
@@ -359,6 +363,38 @@ static Lane* findLane(const std::string& session_id, bool include_retained = fal
     }
     return nullptr;
 }
+// Frees an idle lane that is only retaining a session's KV: resets the dialog
+// and returns the lane to the empty pool. Model weights stay loaded. Returns
+// false (leaving the lane untouched) when the lane is not retained or is in
+// use. A failed reset leaves the lane retained, so the next takeover retries it.
+static bool releaseRetainedLane(Lane* lane, const char* reason,
+                                std::chrono::seconds min_idle = std::chrono::seconds(0)) {
+    std::lock_guard<std::mutex> lock(lane->mutex);
+    if (!lane->retained || lane->busy || lane->executing || lane->request ||
+        lane->failed || lane->reinitializing || lane->evicting) {
+        return false;
+    }
+    if (std::chrono::steady_clock::now() - lane->idle_since < min_idle) {
+        return false;
+    }
+    try {
+        lane->engine->reset();
+    } catch (const std::exception& e) {
+        LOG_WARN("[llmWorker] LANE_RELEASE_FAILED lane_id=" << lane->lane_id
+                 << " reason=" << reason << " error=" << e.what());
+        return false;
+    }
+    const std::string released_session = lane->session_id;
+    lane->retained = false;
+    lane->needs_reset = false;
+    lane->last_prompt.clear();
+    lane->session_id.clear();
+    lane->idle_since = std::chrono::steady_clock::now();
+    LOG_INFO("[llmWorker] LANE_RELEASE lane_id=" << lane->lane_id
+             << " session=" << released_session << " reason=" << reason);
+    return true;
+}
+
 static std::unique_ptr<Request> buildRequestFromCmd(const json& cmd,
                                                       const std::string& event_id,
                                                       const std::string& session_id) {
@@ -547,6 +583,22 @@ static void sweepLoop() {
         }
         if (g_sweep_stop.load()) return;
 
+        // Safety net for sessions that were never deleted: reset lanes that
+        // have retained a session's KV for longer than the session TTL, even
+        // the last lane. Only this thread evicts lanes, so the pointers stay
+        // valid after g_lanes_mutex is dropped. The reset itself runs outside
+        // it so it cannot stall acquireLane().
+        if (g_kv_reuse && g_session_idle_timeout.count() > 0) {
+            std::vector<Lane*> candidates;
+            {
+                std::lock_guard<std::mutex> lock(g_lanes_mutex);
+                for (auto& lane : g_lanes) candidates.push_back(lane.get());
+            }
+            for (Lane* lane : candidates) {
+                releaseRetainedLane(lane, "session_idle_timeout", g_session_idle_timeout);
+            }
+        }
+
         for (;;) {
             Lane* victim = findIdleLaneForEviction();
             if (!victim) break;
@@ -609,6 +661,15 @@ int main() {
             g_kv_reuse = cmd.value("kv_reuse", false);
             g_idle_timeout = std::chrono::milliseconds(
                 std::max(1000, cmd.value("idle_timeout_ms", 90000)));
+            {
+                long seconds = 600;
+                if (const char* env = std::getenv("GENAI_SESSION_IDLE_TIMEOUT_SECONDS")) {
+                    char* end = nullptr;
+                    const long parsed = std::strtol(env, &end, 10);
+                    if (end != env && *end == '\0' && parsed >= 0) seconds = parsed;
+                }
+                g_session_idle_timeout = std::chrono::seconds(seconds);
+            }
             g_model = cmd.value("model", "");
             g_config_file = cmd.value("config_file", "");
             g_sampler_config = cmd.value("sampler_config", "sampler.json");
@@ -711,6 +772,17 @@ int main() {
                     send_message({{"type","ERROR"},{"command_id",cid},
                                   {"message","Session is still executing"}});
                     continue;
+                }
+            }
+            send_message({{"type","READY"},{"command_id",cid}});
+        } else if (type == "CLEAR_SESSION") {
+            // Idempotent: the session may never have had a lane, or its lane
+            // may already have been evicted or taken over by another session.
+            const std::string cid = cmd.value("command_id", "");
+            const std::string session_id = cmd.value("session_id", "");
+            if (!session_id.empty()) {
+                if (Lane* lane = findLane(session_id, /*include_retained=*/true)) {
+                    releaseRetainedLane(lane, "clear_session");
                 }
             }
             send_message({{"type","READY"},{"command_id",cid}});

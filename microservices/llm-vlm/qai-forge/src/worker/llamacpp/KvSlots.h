@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -57,12 +58,19 @@ struct Slot {
     std::string session_id;
     std::vector<Token> tokens;           // tokens whose KV is resident
     std::vector<Checkpoint> checkpoints; // insertion order, oldest first
-    uint64_t last_used = 0;
+    uint64_t last_used = 0;                              // logical LRU clock
+    std::chrono::steady_clock::time_point last_active{}; // wall clock, for idle TTL
 
-    // Forget everything cached for this slot.
+    // Forget everything cached for this slot and give the memory back.
     void resetCache() {
-        tokens.clear();
-        checkpoints.clear();
+        std::vector<Token>().swap(tokens);
+        std::vector<Checkpoint>().swap(checkpoints);
+    }
+
+    size_t checkpointBytes() const {
+        size_t total = 0;
+        for (const auto& c : checkpoints) total += c.data.size();
+        return total;
     }
 
     // Checkpoint with the largest n_tokens that is > 0 and <= max_tokens.
@@ -123,6 +131,7 @@ public:
         ++clock_;
         if (const auto existing = find(session_id)) {
             slots_[*existing].last_used = clock_;
+            slots_[*existing].last_active = std::chrono::steady_clock::now();
             return *existing;
         }
         size_t pick = slots_.size();
@@ -141,7 +150,59 @@ public:
         slot.session_id = session_id;
         slot.resetCache();
         slot.last_used = clock_;
+        slot.last_active = std::chrono::steady_clock::now();
         return pick;
+    }
+
+    // Marks the slot as just used (call when a request on it finishes, so a
+    // long generation does not count as idle time).
+    void touch(size_t index) {
+        slots_[index].last_active = std::chrono::steady_clock::now();
+    }
+
+    // Frees every slot idle for at least `ttl`. Returns (index, session) of
+    // each so the caller can clear those sequences.
+    std::vector<std::pair<size_t, std::string>> releaseIdle(
+        std::chrono::steady_clock::time_point now, std::chrono::seconds ttl) {
+        std::vector<std::pair<size_t, std::string>> released;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (!slots_[i].in_use || now - slots_[i].last_active < ttl) continue;
+            released.emplace_back(i, slots_[i].session_id);
+            clear(i);
+        }
+        return released;
+    }
+
+    size_t checkpointBytes() const {
+        size_t total = 0;
+        for (const auto& s : slots_) total += s.checkpointBytes();
+        return total;
+    }
+
+    // Keeps the checkpoints of all slots within `max_bytes` (0 = no limit):
+    // drops the oldest checkpoint of the least recently used slot first. The
+    // slot `keep` (the one just checkpointed) is trimmed last, and never
+    // below its newest checkpoint.
+    void trimCheckpointBytes(size_t max_bytes, size_t keep) {
+        if (max_bytes == 0) return;
+        while (checkpointBytes() > max_bytes) {
+            size_t victim = slots_.size();
+            for (size_t i = 0; i < slots_.size(); ++i) {
+                if (i == keep || slots_[i].checkpoints.empty()) continue;
+                if (victim == slots_.size() || slots_[i].last_used < slots_[victim].last_used) {
+                    victim = i;
+                }
+            }
+            if (victim == slots_.size()) {
+                if (keep < slots_.size() && slots_[keep].checkpoints.size() > 1) {
+                    victim = keep;
+                } else {
+                    break;
+                }
+            }
+            auto& cps = slots_[victim].checkpoints;
+            cps.erase(cps.begin());
+        }
     }
 
     // Frees the session's slot; returns its index so the caller can clear that

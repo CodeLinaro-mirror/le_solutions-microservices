@@ -25,6 +25,7 @@
 #include <chrono>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -47,6 +48,11 @@ struct WsConnectionState {
     std::string active_response_id;
     std::string last_session_id;
     std::string last_model;
+    // Every model this connection created a response with. The session id is
+    // always connection_id, but a connection may switch models between
+    // responses; on close each model's backend state must be released, not
+    // only last_model's.
+    std::set<std::string> used_models;
 
     // ── Sequential execution enforcement ─────────────────────────────────────
     // Only one response.create can be in flight at a time per connection.

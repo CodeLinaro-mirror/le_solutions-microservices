@@ -4,8 +4,12 @@
 #pragma once
 
 #include <drogon/HttpController.h>
+#include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <nlohmann/json.hpp>
 
 using namespace drogon;
@@ -146,4 +150,13 @@ private:
 
     // Session store (hash-based lookup)
     std::unique_ptr<ChatCompletionStore> store_;
+
+    // Frees chat sessions idle longer than GENAI_SESSION_IDLE_TIMEOUT_SECONDS
+    // (default 600, 0 disables) so an abandoned session does not keep its KV
+    // cache and checkpoints in the backend worker.
+    void sweepExpiredSessions();
+    std::thread sweep_thread_;
+    std::mutex sweep_mutex_;
+    std::condition_variable sweep_cv_;
+    bool sweep_stop_ = false;
 };

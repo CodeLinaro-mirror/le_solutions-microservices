@@ -174,6 +174,14 @@ public:
     void resetKv(const std::string& session_id = "")                           override;
 
     /**
+     * Frees the session's retained KV lane in the LLM worker. With KV reuse a
+     * finished turn leaves its lane holding the session's KV; this releases it
+     * when the session is deleted or expires. No-op when reuse is off, for a
+     * VLM, or when the session has no lane (already evicted or taken over).
+     */
+    void clearSession(const std::string& session_id) override;
+
+    /**
      * Terminate the active worker subprocess.
      * @param force  true → SIGKILL (immediate, used for client cancellation)
      *               false → graceful SHUTDOWN command

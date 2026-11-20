@@ -114,6 +114,14 @@ services:
       # Empty or unset leaves the bundle in charge; any other value is ignored with a warning.
       - GENAI_GENIE_KV_REUSE=${GENAI_GENIE_KV_REUSE:-}
 
+      # Idle session cleanup. A session (chat completion, response or websocket) that
+      # stays idle this long has its KV cache and checkpoints released in the backend
+      # worker; model weights stay loaded. Default 600; 0 disables.
+      - GENAI_SESSION_IDLE_TIMEOUT_SECONDS=${GENAI_SESSION_IDLE_TIMEOUT_SECONDS:-600}
+      # llama.cpp only: cap (MB) on host memory held by KV checkpoints across all
+      # sessions; the oldest checkpoints are dropped first. Default 1024; 0 = no cap.
+      - GENAI_LLAMACPP_KV_CHECKPOINT_MAX_MB=${GENAI_LLAMACPP_KV_CHECKPOINT_MAX_MB:-1024}
+
       # Advanced (llama.cpp per-session KV reuse; off by default). Override the per-model
       # manifest KvReuse / NSeqMax. Uncomment to use:
       #   GENAI_LLAMACPP_KV_REUSE=1     only the value 1 turns it on (true/yes count as off); 0 = off

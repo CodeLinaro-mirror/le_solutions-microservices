@@ -737,6 +737,28 @@ void WarmModelPool::eventLoop() {
         const auto now = std::chrono::steady_clock::now();
         std::vector<PoolAction> actions = planActionsLocked(now);
 
+        // Release the backend state (KV cache, checkpoints) of sessions whose
+        // affinity just expired. clearSession() talks to the worker, so it
+        // runs without mutex_. Only this thread erases runtimes_ entries, so
+        // the queued runtime pointers cannot dangle meanwhile.
+        if (!pending_session_clears_.empty()) {
+            std::vector<std::pair<ModelRuntime*, std::string>> clears;
+            clears.swap(pending_session_clears_);
+            lock.unlock();
+            for (const auto& [runtime, session_id] : clears) {
+                try {
+                    runtime->clearSession(session_id);
+                } catch (const std::exception& e) {
+                    LOG_WARN("[WarmModelPool] clearSession failed for expired session="
+                             << session_id << ": " << e.what());
+                }
+            }
+            lock.lock();
+            if (shutdown_requested_) {
+                break;
+            }
+        }
+
         if (!actions.empty()) {
             lock.unlock();
             applyActions(std::move(actions));
@@ -1506,6 +1528,18 @@ void WarmModelPool::pruneSessionAffinityLocked(
     }
     for (auto it = session_affinity_.begin(); it != session_affinity_.end();) {
         if (now - it->second.last_used >= config_.idle_timeout) {
+            // The key is model_id + 0x1f + session_id (see
+            // sessionAffinityKey()). Queue the backend release only while the
+            // replica is still alive; a gone replica took its state with it.
+            const std::string& key = it->first;
+            const size_t sep = key.find('\x1f');
+            auto runtime_it = runtimes_.find(it->second.runtime_id);
+            if (sep != std::string::npos && sep + 1 < key.size() &&
+                runtime_it != runtimes_.end() && runtime_it->second.runtime &&
+                !isTerminalState(runtime_it->second.state)) {
+                pending_session_clears_.emplace_back(
+                    runtime_it->second.runtime.get(), key.substr(sep + 1));
+            }
             it = session_affinity_.erase(it);
         } else {
             ++it;

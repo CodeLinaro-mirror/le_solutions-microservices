@@ -11,6 +11,10 @@
 #include <qai_forge/managers/ModelConfigManager.h>
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <string>
 
 using json = nlohmann::ordered_json;
 using namespace qai_forge;
@@ -179,12 +183,77 @@ HttpResponsePtr buildReplayStreamResponse(const BeginChatTurnResult& turn,
 // Constructor / Destructor
 // ─────────────────────────────────────────────────────────────────────────────
 
+namespace {
+
+// GENAI_SESSION_IDLE_TIMEOUT_SECONDS: how long a chat session may sit idle
+// before its backend KV cache and checkpoints are released. 0 disables the
+// sweep. Unset or invalid values fall back to 600 s.
+std::chrono::seconds sessionIdleTimeout() {
+    constexpr long kDefaultSeconds = 600;
+    const char* env = std::getenv("GENAI_SESSION_IDLE_TIMEOUT_SECONDS");
+    if (!env || env[0] == '\0') {
+        return std::chrono::seconds(kDefaultSeconds);
+    }
+    try {
+        size_t pos = 0;
+        const long value = std::stol(env, &pos, 10);
+        if (pos == std::string(env).size() && value >= 0) {
+            return std::chrono::seconds(value);
+        }
+    } catch (...) {
+    }
+    LOG_WARN << "GENAI_SESSION_IDLE_TIMEOUT_SECONDS='" << env
+             << "' is not a non-negative integer; using "
+             << kDefaultSeconds << "s";
+    return std::chrono::seconds(kDefaultSeconds);
+}
+
+}  // namespace
+
 ChatCompletionsController::ChatCompletionsController()
     : store_(std::make_unique<ChatCompletionStore>()) {
+    if (sessionIdleTimeout().count() > 0) {
+        sweep_thread_ = std::thread([this] { sweepExpiredSessions(); });
+    }
     LOG_INFO << "ChatCompletionsController initialized";
 }
 
+void ChatCompletionsController::sweepExpiredSessions() {
+    const std::chrono::seconds max_age = sessionIdleTimeout();
+    // Check often enough that a session is freed shortly after its deadline.
+    const std::chrono::seconds interval =
+        std::max(std::chrono::seconds(5), std::min(max_age / 4, std::chrono::seconds(60)));
+    std::unique_lock<std::mutex> lock(sweep_mutex_);
+    while (!sweep_stop_) {
+        if (sweep_cv_.wait_for(lock, interval, [this] { return sweep_stop_; })) {
+            break;
+        }
+        lock.unlock();
+        try {
+            // Sessions with an active turn are skipped by the store. Each
+            // expired session's backend state is released via clearSession().
+            for (const std::string& completion_id :
+                 store_->cleanupExpiredSessions(max_age)) {
+                QaiForge::getInstance().releaseConversation(
+                    kChatMemoryNamespace, completion_id);
+                LOG_INFO << "Chat session expired after "
+                         << max_age.count() << "s idle: " << completion_id;
+            }
+        } catch (const std::exception& e) {
+            LOG_WARN << "Chat session sweep failed: " << e.what();
+        }
+        lock.lock();
+    }
+}
+
 ChatCompletionsController::~ChatCompletionsController() {
+    {
+        std::lock_guard<std::mutex> lock(sweep_mutex_);
+        sweep_stop_ = true;
+    }
+    sweep_cv_.notify_all();
+    if (sweep_thread_.joinable()) sweep_thread_.join();
+
     for (const std::string& completion_id : store_->getAllSessionIds()) {
         QaiForge::getInstance().releaseConversation(
             kChatMemoryNamespace, completion_id);

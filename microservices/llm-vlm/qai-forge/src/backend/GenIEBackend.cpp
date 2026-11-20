@@ -497,6 +497,23 @@ void GenIEBackend::resetKv(const std::string& session_id) {
     llm_worker_->sendReset(session_id);
 }
 
+// Releases the KV a finished turn left retained in the session's lane. Only
+// the LLM worker retains KV between turns, and only when KV reuse is on. The
+// worker treats an unknown session as success, so this is safe to call for a
+// session that was already evicted or never ran.
+void GenIEBackend::clearSession(const std::string& session_id) {
+    // An empty id must never reach the worker: it would match no session.
+    if (session_id.empty() || !llm_worker_ || !kvReuseEnabled()) {
+        return;
+    }
+    try {
+        llm_worker_->sendClearSession(session_id);
+    } catch (const std::exception& e) {
+        LOG_WARN("[GenIEBackend] clearSession failed: session=" << session_id
+                 << " error=" << e.what());
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // terminateWorker()
 // ─────────────────────────────────────────────────────────────────────────────
