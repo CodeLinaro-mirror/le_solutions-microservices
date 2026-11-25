@@ -45,6 +45,9 @@
 //                                                  PreparedGenerationState /
 //                                                  OrchestratorCapabilities /
 //                                                  GenerationJobInfo struct layouts)
+//   - qai_forge/backend/IEmbeddingBackend.h        (vtable layout, plus the
+//     qai_forge/dto/EmbeddingDTOs.h                 EmbeddingRequest/Response
+//                                                  struct layouts it passes)
 //   - qai_forge/worker/InferenceEvents.h           (IPCTokenEvent/IPCDoneEvent/
 //                                                  IPCErrorEvent/IPCReadyEvent
 //                                                  struct layouts)
@@ -72,7 +75,7 @@
 // time guarantee. Treat any PR touching the headers listed above as
 // incomplete unless it also bumps this string.
 // ─────────────────────────────────────────────────────────────────────────────
-inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "2.0.0";
+inline constexpr const char* QAI_FORGE_PLUGIN_ABI_VERSION = "2.1.0";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PluginRegistry — central registry for qai-forge pluggable capabilities.

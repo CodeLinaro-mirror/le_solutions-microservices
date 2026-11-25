@@ -351,6 +351,10 @@ int qai_forge_embed(const char* request_json,
         if (j.contains("task") && !j["task"].is_null()) {
             request.task = j["task"].get<std::string>();
         }
+        if (j.contains("priority") && j["priority"].is_string()) {
+            request.priority = qai_forge::runtimePriorityFromString(
+                j["priority"].get<std::string>());
+        }
 
         if (j.contains("inputs") && j["inputs"].is_array()) {
             for (const auto& input_json : j["inputs"]) {

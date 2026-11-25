@@ -10,6 +10,7 @@
 #include "qai_forge/scheduler/ModelRuntime.h"
 #include "qai_forge/scheduler/PlacementAdmissionGateway.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -41,6 +42,8 @@ public:
     void start();
     bool enqueue(EmbeddingJobPtr job, std::size_t max_queue_depth);
     void stop(bool force = false);
+    // Load the model without a job so a scaled-out replica can take traffic.
+    void prewarm();
 
     ModelRuntimeSnapshot snapshot() const;
     ModelRuntimeState state() const;
@@ -53,6 +56,10 @@ public:
     bool hasRunningJobRelaxed() const noexcept { return has_running_job_relaxed_.load(); }
     bool healthyRelaxed() const noexcept { return healthy_relaxed_.load(); }
     std::chrono::steady_clock::time_point lastUsedAt() const;
+    // Queued jobs that would be dequeued before a new job of `priority`
+    // (same or higher priority lanes). Takes the runtime mutex; the pool
+    // already calls snapshot() under its own lock, so the order is the same.
+    size_t queueDepthAtOrAbove(qai_forge::RuntimePriority priority) const;
 
 private:
     void executorLoop();
@@ -88,11 +95,17 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::thread executor_thread_;
-    std::deque<EmbeddingJobPtr> queue_;
+    // One FIFO lane per RuntimePriority (indexed by the enum value); the
+    // executor always pops the highest non-empty lane. Guarded by mutex_.
+    static constexpr std::size_t kPriorityLanes = 4;
+    std::array<std::deque<EmbeddingJobPtr>, kPriorityLanes> lanes_;
+    std::size_t queuedLocked() const;
+    EmbeddingJobPtr popNextLocked();
     EmbeddingJobPtr running_job_;
 
     bool started_ = false;
     bool stop_requested_ = false;
+    bool prewarm_requested_ = false;
     bool backend_started_ = false;
     bool use_lock_written_ = false;
     ModelRuntimeState state_ = ModelRuntimeState::NotResident;

@@ -75,7 +75,10 @@ public:
     EmbeddingModelPool& operator=(EmbeddingModelPool&&) = delete;
 
     /** @brief Reserve a embedding runtime without passing request payload. */
-    EmbeddingModelRuntime* reserve(const std::string& model_id);
+    EmbeddingModelRuntime* reserve(
+        const std::string& model_id,
+        qai_forge::RuntimePriority priority =
+            qai_forge::RuntimePriority::NORMAL);
 
     /** @brief Submit a job to the reserved runtime's bounded FIFO. */
     SubmitResult submit(EmbeddingModelRuntime*& runtime,
@@ -101,12 +104,30 @@ private:
     struct RuntimeRecord {
         std::unique_ptr<EmbeddingModelRuntime> runtime;
         size_t reservation_count = 0;
+        // Added by proactive scale-out rather than by the first request.
+        // Such replicas are not routed to until loaded, are dropped if the
+        // load fails, and use extra_replica_idle_timeout.
+        bool scaled_out = false;
     };
+
+    // Same roles as in PredictiveModelPool/WarmModelPool: publish this
+    // pool's replica load to the shared HtpLoadTracker, add a replica when
+    // the routed one is busy, and drop scaled-out replicas that failed.
+    void publishLoadLocked();
+    void maybeScaleOutLocked(
+        const std::string& model_id,
+        const std::vector<RuntimeCandidate>& candidates,
+        const qai_forge::execution::RuntimeId& chosen);
+    void reapFailedScaledOutLocked();
+    bool hasCapacityWithoutEvictionLocked(const std::string& model_id) const;
+    void eraseRuntimeLocked(const qai_forge::execution::RuntimeId& runtime_id);
 
     void evictIfNeeded(const std::string& model_id_to_load);
     bool ensureCapacityLocked(const std::string& model_id_to_load);
     void evictIdleModels();
-    RuntimeRecord& routeOrCreateRuntimeLocked(const std::string& model_id);
+    RuntimeRecord& routeOrCreateRuntimeLocked(
+        const std::string& model_id,
+        qai_forge::RuntimePriority priority);
     RuntimeRecord& createRuntimeLocked(
         const qai_forge::execution::RuntimeId& runtime_id);
     RuntimeRecord* firstReplicaRecordLocked(const std::string& model_id);
@@ -130,6 +151,9 @@ private:
     // Mirrors WarmModelPool::replicas_by_model_ — see its doc comment.
     std::unordered_map<std::string, std::vector<qai_forge::execution::RuntimeId>>
         replicas_by_model_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point>
+        last_scale_out_;
+    std::chrono::steady_clock::time_point last_load_publish_{};
 };
 
 } // namespace scheduler

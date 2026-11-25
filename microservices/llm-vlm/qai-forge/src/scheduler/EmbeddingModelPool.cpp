@@ -4,6 +4,8 @@
 #include "qai_forge/scheduler/EmbeddingModelPool.h"
 #include "qai_forge/backend/BackendFactory.h"
 #include "qai_forge/backend/EmbeddingBackendAdapter.h"
+#include "qai_forge/scheduler/HtpLoadTracker.h"
+#include "qai_forge/scheduler/ScaleOutPolicy.h"
 #include "qai_forge/InternalDTOs.h"
 #include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/managers/SystemResourceManager.h"
@@ -73,6 +75,9 @@ EmbeddingModelPool::EmbeddingModelPool(
     if (!placement_) {
         placement_ = PlacementAdmissionGateway::createDefault();
     }
+    config_.max_replicas_per_model = placement_->resolveMaxReplicas(
+        config_.max_replicas_per_model, config_.auto_replicas,
+        config_.max_replicas_per_htp);
     if (config_.max_replicas_per_model == 0) {
         config_.max_replicas_per_model = 1;
     }
@@ -93,7 +98,8 @@ EmbeddingModelPool::~EmbeddingModelPool() {
 }
 
 EmbeddingModelRuntime* EmbeddingModelPool::reserve(
-    const std::string& model_id) {
+    const std::string& model_id,
+    qai_forge::RuntimePriority priority) {
     if (model_id.empty()) {
         throw GenAIException(
             GenAIErrorCode::INVALID_REQUEST,
@@ -114,7 +120,7 @@ EmbeddingModelRuntime* EmbeddingModelPool::reserve(
         evictIfNeeded(model_id);
     }
 
-    RuntimeRecord& record = routeOrCreateRuntimeLocked(model_id);
+    RuntimeRecord& record = routeOrCreateRuntimeLocked(model_id, priority);
     ++record.reservation_count;
     return record.runtime.get();
 }
@@ -150,13 +156,17 @@ SubmitResult EmbeddingModelPool::submit(
                     job->model_id + "'",
             };
         }
+        // Marked before the job becomes visible to the executor so the
+        // trail stays in order (the runtime thread adds run_started next).
+        job->trace.mark("dispatched");
         if (!runtime->enqueue(job, config_.max_queue_depth_per_model)) {
             // The runtime may have filled between reserve() and submit().
             // Re-route once under the pool lock so concurrent submissions can
             // use a newly-created replica when the cap permits it.
             const auto original_runtime_id = runtime->runtimeId();
             RuntimeRecord& retry_record =
-                routeOrCreateRuntimeLocked(job->model_id);
+                routeOrCreateRuntimeLocked(job->model_id,
+                                           job->runtime_priority);
             EmbeddingModelRuntime* retry_runtime = retry_record.runtime.get();
             if (retry_runtime != runtime &&
                 retry_runtime->enqueue(job, config_.max_queue_depth_per_model)) {
@@ -382,7 +392,10 @@ void EmbeddingModelPool::evictIdleModels() {
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 now - record.runtime->lastUsedAt());
 
-        if (idle_duration >= config_.idle_timeout) {
+        const auto idle_limit = record.scaled_out
+            ? std::min(config_.idle_timeout, config_.extra_replica_idle_timeout)
+            : config_.idle_timeout;
+        if (idle_duration >= idle_limit) {
             LOG_INFO("[EmbeddingModelPool] Model '" << runtime_id.model_id
                      << "' replica=" << runtime_id.replica_id
                      << " idle for " << idle_duration.count()
@@ -418,7 +431,11 @@ void EmbeddingModelPool::evictIdleModels() {
 }
 
 EmbeddingModelPool::RuntimeRecord&
-EmbeddingModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
+EmbeddingModelPool::routeOrCreateRuntimeLocked(
+    const std::string& model_id,
+    qai_forge::RuntimePriority priority) {
+    publishLoadLocked();
+    reapFailedScaledOutLocked();
     auto replicas_it = replicas_by_model_.find(model_id);
     if (replicas_it == replicas_by_model_.end() ||
         replicas_it->second.empty()) {
@@ -440,17 +457,52 @@ EmbeddingModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
             queue_depth >= config_.max_queue_depth_per_model) {
             continue;
         }
+        // Embedding runtimes load lazily on their first job, so a replica
+        // that was just created (NotResident) or is mid-load (Loading) is
+        // neither Idle nor healthy yet. The routing policy only accepts
+        // Idle/Running+healthy replicas, which would make a burst of
+        // concurrent first requests grow a new replica (and a separate model
+        // load) per request up to max_replicas_per_model. A warming replica
+        // is a valid queue target -- its executor loads the model and then
+        // drains the queue -- so present it to the policy as ready.
+        // Failed/Stopped/Evicting replicas still go through the normal
+        // mapping and are skipped.
+        const ModelRuntimeState runtime_state = record.runtime->stateRelaxed();
+        const bool warming = runtime_state == ModelRuntimeState::NotResident ||
+                             runtime_state == ModelRuntimeState::Loading;
+        // A replica added by scale-out only serves traffic once it has
+        // loaded; routing to it while it warms up would just queue work
+        // behind the load the busy replica is meant to relieve.
+        if (record.scaled_out && warming) {
+            continue;
+        }
+        // Rank by the work this request would actually wait behind: jobs
+        // queued at its own priority or higher. A lower-priority backlog on
+        // a replica does not delay it, so it must not steer a high-priority
+        // request away. The full-queue check above stays on total depth.
+        const size_t jobs_ahead = record.runtime->queueDepthAtOrAbove(priority);
+        // An embedding replica runs one batch at a time, so it has a single
+        // slot that is taken whenever it is running or has work queued. This
+        // lets the routing policy prefer a free replica and lets scale-out
+        // tell when the routed replica is saturated.
+        const bool has_running = record.runtime->hasRunningJobRelaxed();
+        const size_t slots_free = (has_running || queue_depth > 0) ? 0 : 1;
         candidates.push_back(RuntimeCandidate{
             runtime_id,
-            toRoutingState(record.runtime->stateRelaxed()),
-            queue_depth,
-            record.runtime->hasRunningJobRelaxed(),
-            record.runtime->healthyRelaxed(),
+            warming ? RuntimeCandidateState::Idle
+                    : toRoutingState(runtime_state),
+            jobs_ahead,
+            has_running,
+            warming ? true : record.runtime->healthyRelaxed(),
+            qai_forge::RuntimePriority::NORMAL,
+            1,
+            slots_free,
         });
     }
 
     const auto chosen = routing_policy_->choose(candidates);
     if (chosen) {
+        maybeScaleOutLocked(model_id, candidates, *chosen);
         auto it = runtimes_.find(*chosen);
         if (it != runtimes_.end()) {
             return it->second;
@@ -481,6 +533,147 @@ EmbeddingModelPool::routeOrCreateRuntimeLocked(const std::string& model_id) {
 
     return createRuntimeLocked(
         qai_forge::execution::RuntimeId{model_id, 0});
+}
+
+void EmbeddingModelPool::publishLoadLocked() {
+    constexpr auto kPublishInterval = std::chrono::milliseconds(50);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_load_publish_ < kPublishInterval) {
+        return;
+    }
+    last_load_publish_ = now;
+
+    std::vector<HtpLoadTracker::ReplicaLoad> loads;
+    loads.reserve(runtimes_.size());
+    for (const auto& [runtime_id, record] : runtimes_) {
+        const size_t running = record.runtime->hasRunningJobRelaxed() ? 1 : 0;
+        loads.push_back({runtime_id,
+                         static_cast<uint32_t>(
+                             record.runtime->queueDepthRelaxed() + running)});
+    }
+    placement_->loadTracker().publish("embedding", std::move(loads));
+}
+
+bool EmbeddingModelPool::hasCapacityWithoutEvictionLocked(
+    const std::string& model_id) const {
+    if (load_coordinator_->isMemoryTransitionActive()) {
+        return false;
+    }
+    // The model is already resident, so only memory limits another replica.
+    return availableMemoryMb() >=
+           modelMemoryMb(model_id) + config_.memory_headroom_mb;
+}
+
+void EmbeddingModelPool::eraseRuntimeLocked(
+    const qai_forge::execution::RuntimeId& runtime_id) {
+    runtimes_.erase(runtime_id);
+    auto bucket_it = replicas_by_model_.find(runtime_id.model_id);
+    if (bucket_it != replicas_by_model_.end()) {
+        auto& bucket = bucket_it->second;
+        bucket.erase(std::remove(bucket.begin(), bucket.end(), runtime_id),
+                     bucket.end());
+        if (bucket.empty()) {
+            replicas_by_model_.erase(bucket_it);
+        }
+    }
+}
+
+void EmbeddingModelPool::reapFailedScaledOutLocked() {
+    std::vector<qai_forge::execution::RuntimeId> failed;
+    for (const auto& [runtime_id, record] : runtimes_) {
+        if (record.scaled_out && record.reservation_count == 0 &&
+            record.runtime->stateRelaxed() == ModelRuntimeState::Failed) {
+            failed.push_back(runtime_id);
+        }
+    }
+    for (const auto& runtime_id : failed) {
+        LOG_WARN("[EmbeddingModelPool] Dropping scaled-out replica that failed "
+                 "to load: model=" << runtime_id.model_id
+                 << " replica=" << runtime_id.replica_id);
+        auto it = runtimes_.find(runtime_id);
+        if (it != runtimes_.end()) {
+            try {
+                it->second.runtime->stop(false);
+            } catch (const std::exception& e) {
+                LOG_ERROR("[EmbeddingModelPool] Error stopping failed replica: "
+                          << e.what());
+            }
+        }
+        eraseRuntimeLocked(runtime_id);
+    }
+}
+
+void EmbeddingModelPool::maybeScaleOutLocked(
+    const std::string& model_id,
+    const std::vector<RuntimeCandidate>& candidates,
+    const qai_forge::execution::RuntimeId& chosen) {
+    if (!config_.proactive_scale_out || config_.max_replicas_per_model < 2) {
+        return;
+    }
+    const auto replicas_it = replicas_by_model_.find(model_id);
+    if (replicas_it == replicas_by_model_.end()) {
+        return;
+    }
+
+    // A replica that is still loading its first model is busy only because
+    // of that load; adding another copy now would load the model twice.
+    const auto chosen_it = runtimes_.find(chosen);
+    if (chosen_it == runtimes_.end()) {
+        return;
+    }
+    const ModelRuntimeState chosen_state =
+        chosen_it->second.runtime->stateRelaxed();
+    if (chosen_state != ModelRuntimeState::Idle &&
+        chosen_state != ModelRuntimeState::Running) {
+        return;
+    }
+
+    ScaleOutInput input;
+    for (const RuntimeCandidate& candidate : candidates) {
+        if (candidate.runtime_id == chosen) {
+            input.best = &candidate;
+            break;
+        }
+    }
+    input.replicas = replicas_it->second.size();
+    input.max_replicas = config_.max_replicas_per_model;
+    for (const auto& runtime_id : replicas_it->second) {
+        const auto it = runtimes_.find(runtime_id);
+        if (it == runtimes_.end() || !it->second.scaled_out) {
+            continue;
+        }
+        const ModelRuntimeState state = it->second.runtime->stateRelaxed();
+        if (state != ModelRuntimeState::Idle &&
+            state != ModelRuntimeState::Running &&
+            state != ModelRuntimeState::Failed) {
+            input.replica_warming = true;
+        }
+    }
+    input.now = std::chrono::steady_clock::now();
+    const auto last_it = last_scale_out_.find(model_id);
+    if (last_it != last_scale_out_.end()) {
+        input.last_scale_out = last_it->second;
+    }
+    input.cooldown = config_.scale_out_cooldown;
+    input.target_available = [&] {
+        return placement_->hasRoomTarget(model_id, config_.max_replicas_per_htp);
+    };
+    input.capacity_available = [&] {
+        return hasCapacityWithoutEvictionLocked(model_id);
+    };
+    if (!shouldScaleOut(input)) {
+        return;
+    }
+
+    const uint64_t next_replica_id = replicas_it->second.back().replica_id + 1;
+    RuntimeRecord& record = createRuntimeLocked(
+        qai_forge::execution::RuntimeId{model_id, next_replica_id});
+    record.scaled_out = true;
+    record.runtime->prewarm();
+    last_scale_out_[model_id] = input.now;
+    LOG_INFO("[EmbeddingModelPool] Scale-out: model=" << model_id
+             << " replica=" << next_replica_id << " (replica "
+             << chosen.replica_id << " has no free slot)");
 }
 
 EmbeddingModelPool::RuntimeRecord& EmbeddingModelPool::createRuntimeLocked(

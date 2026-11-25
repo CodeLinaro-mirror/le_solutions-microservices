@@ -122,6 +122,10 @@ InferenceSchedulerConfig configFromEnvironment() {
     config.predictive_pool_config.auto_replicas = auto_replicas;
     config.generative_pool_config.max_replicas_per_htp = 1;
     config.predictive_pool_config.max_replicas_per_htp = 2;
+    // Embedding replicas share the llama.cpp Hexagon path and each worker
+    // already uses hardware_concurrency() CPU threads, so stay at one per HTP.
+    config.embedding_pool_config.auto_replicas = auto_replicas;
+    config.embedding_pool_config.max_replicas_per_htp = 1;
 
     // Max replicas created solely for priority diversity (vs. load).
     // Default 1 (see WarmModelPoolConfig::max_priority_driven_replicas_per_model);
@@ -470,7 +474,8 @@ EmbeddingRuntimeHandle InferenceScheduler::reserve(
     const EmbeddingScheduleMetadata& metadata) {
     validateMetadata(metadata.job_id, metadata.model_id);
     EmbeddingScheduleMetadata stored_metadata = metadata;
-    EmbeddingModelRuntime* runtime = embedding_pool_.reserve(metadata.model_id);
+    EmbeddingModelRuntime* runtime = embedding_pool_.reserve(
+        metadata.model_id, metadata.runtime_priority);
     return EmbeddingRuntimeHandle(
         &embedding_pool_,
         runtime,

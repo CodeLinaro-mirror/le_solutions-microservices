@@ -3,7 +3,10 @@
 
 #include "qai_forge/scheduler/EmbeddingModelRuntime.h"
 
+#include "qai_forge/errors/ErrorCodeMapping.h"
+#include "qai_forge/telemetry/TelemetryManager.h"
 #include "qai_forge/utils/Logger.h"
+#include "qai_forge/utils/RequestTrace.h"
 
 #include <chrono>
 #include <deque>
@@ -12,6 +15,20 @@
 
 namespace scheduler {
 namespace {
+
+// Pushes job.trace spans to the exporter, subject to sampling;
+// failures are always sampled. No-op if telemetry is disabled.
+void exportTraceSpans(const EmbeddingJob& job, const std::string& model_id,
+                      bool is_error) {
+    auto& telemetry = qai_forge::telemetry::TelemetryManager::getInstance();
+    if (!telemetry.shouldSample(is_error)) {
+        return;
+    }
+    for (const auto& span : job.trace.buildSpans(
+             job.trace_id, job.root_span_id, model_id, job.job_id, is_error)) {
+        telemetry.exporter().exportSpan(span);
+    }
+}
 
 GenAIException stoppedError(const std::string& model_id) {
     return GenAIException(
@@ -88,14 +105,51 @@ bool EmbeddingModelRuntime::enqueue(
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_ || stop_requested_) return false;
-        if (max_queue_depth > 0 && queue_.size() >= max_queue_depth) {
+        if (max_queue_depth > 0 && queuedLocked() >= max_queue_depth) {
             return false;
         }
-        queue_.push_back(std::move(job));
-        queue_depth_relaxed_.store(queue_.size());
+        const auto lane = static_cast<std::size_t>(job->runtime_priority);
+        lanes_[lane < kPriorityLanes ? lane : 1].push_back(std::move(job));
+        queue_depth_relaxed_.store(queuedLocked());
     }
     cv_.notify_one();
     return true;
+}
+
+void EmbeddingModelRuntime::prewarm() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_requested_) return;
+        prewarm_requested_ = true;
+    }
+    cv_.notify_one();
+}
+
+std::size_t EmbeddingModelRuntime::queuedLocked() const {
+    std::size_t total = 0;
+    for (const auto& lane : lanes_) total += lane.size();
+    return total;
+}
+
+EmbeddingJobPtr EmbeddingModelRuntime::popNextLocked() {
+    for (std::size_t i = kPriorityLanes; i-- > 0;) {
+        if (lanes_[i].empty()) continue;
+        EmbeddingJobPtr job = std::move(lanes_[i].front());
+        lanes_[i].pop_front();
+        return job;
+    }
+    return nullptr;
+}
+
+size_t EmbeddingModelRuntime::queueDepthAtOrAbove(
+    qai_forge::RuntimePriority priority) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t total = 0;
+    for (std::size_t i = static_cast<std::size_t>(priority);
+         i < kPriorityLanes; ++i) {
+        total += lanes_[i].size();
+    }
+    return total;
 }
 
 void EmbeddingModelRuntime::stop(bool force) {
@@ -105,7 +159,12 @@ void EmbeddingModelRuntime::stop(bool force) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!started_ && state_ == ModelRuntimeState::Stopped) return;
         stop_requested_ = true;
-        queued.swap(queue_);
+        for (std::size_t i = kPriorityLanes; i-- > 0;) {
+            for (auto& queued_job : lanes_[i]) {
+                queued.push_back(std::move(queued_job));
+            }
+            lanes_[i].clear();
+        }
         queue_depth_relaxed_.store(0);
         join = executor_thread_.joinable();
     }
@@ -132,7 +191,7 @@ ModelRuntimeSnapshot EmbeddingModelRuntime::snapshot() const {
     ModelRuntimeSnapshot value;
     value.model_id = model_id_;
     value.state = state_;
-    value.queue.any_request = queue_.size();
+    value.queue.any_request = queuedLocked();
     value.has_running_job = static_cast<bool>(running_job_);
     value.running_job_id =
         running_job_ ? running_job_->job_id : std::string{};
@@ -161,12 +220,30 @@ void EmbeddingModelRuntime::executorLoop() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this]() {
-                return stop_requested_ || !queue_.empty();
+                return stop_requested_ || prewarm_requested_ ||
+                       queuedLocked() > 0;
             });
             if (stop_requested_) break;
-            job = std::move(queue_.front());
-            queue_.pop_front();
-            queue_depth_relaxed_.store(queue_.size());
+            if (queuedLocked() == 0) {
+                // Warm-up only: load the model so this replica can accept work.
+                prewarm_requested_ = false;
+                lock.unlock();
+                try {
+                    ensureModelLoaded();
+                } catch (const std::exception& error) {
+                    LOG_WARN("[EmbeddingModelRuntime] Prewarm failed: model="
+                             << model_id_ << " replica="
+                             << runtime_id_.replica_id
+                             << " message=\"" << error.what() << "\"");
+                    // ensureModelLoaded() already released the worker and
+                    // placement; Failed lets the pool drop this replica.
+                    setState(ModelRuntimeState::Failed);
+                }
+                continue;
+            }
+            prewarm_requested_ = false;
+            job = popNextLocked();
+            queue_depth_relaxed_.store(queuedLocked());
             running_job_ = job;
             has_running_job_relaxed_.store(true);
             last_used_at_ = std::chrono::steady_clock::now();
@@ -175,8 +252,21 @@ void EmbeddingModelRuntime::executorLoop() {
         try {
             ensureModelLoaded();
             setState(ModelRuntimeState::Running);
+            job->trace.mark("run_started");
+            job->trace.mark("backend_execute_start");
             auto response =
                 orchestrator_->execute(*job, backend_->publicBackend());
+            job->trace.mark("backend_execute_end");
+            job->trace.mark("completed");
+            LOG_INFO("[EmbeddingModelRuntime] Embedding succeeded: model="
+                     << model_id_ << " replica=" << runtime_id_.replica_id
+                     << " request=" << job->job_id
+                     << " inputs=" << job->prepared.inputs.size());
+            LOG_DEBUG("[EmbeddingModelRuntime] trace model=" << model_id_
+                      << " replica=" << runtime_id_.replica_id
+                      << " request=" << job->job_id << " "
+                      << job->trace.formatMarks());
+            exportTraceSpans(*job, model_id_, /*is_error=*/false);
             notifyComplete(job, response);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -185,9 +275,43 @@ void EmbeddingModelRuntime::executorLoop() {
             }
             setState(ModelRuntimeState::Idle);
         } catch (const GenAIException& error) {
+            // Same policy as PredictiveModelRuntime/ModelRuntime: only
+            // force-unload the worker when the error code says the backend
+            // may be corrupted. Client errors (e.g. INVALID_REQUEST) leave a
+            // loaded, healthy worker alone -- a forced kill skips graceful
+            // native-SDK teardown (Hexagon DSP session cleanup).
+            bool backend_loaded = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                backend_loaded = backend_started_ && backend_healthy_;
+            }
+            LOG_ERROR("[EmbeddingModelRuntime] Embedding failed: model="
+                      << model_id_ << " replica=" << runtime_id_.replica_id
+                      << " request=" << job->job_id
+                      << " status=" << qai_forge::errors::httpStatusFor(error.code)
+                      << " error=" << error.message);
+            LOG_DEBUG("[EmbeddingModelRuntime] trace model=" << model_id_
+                      << " replica=" << runtime_id_.replica_id
+                      << " request=" << job->job_id << " "
+                      << job->trace.formatMarks());
+            exportTraceSpans(*job, model_id_, /*is_error=*/true);
             notifyError(job, error);
-            recoverBackend();
+            if (backend_loaded &&
+                !qai_forge::errors::requiresBackendRecovery(error.code)) {
+                setState(ModelRuntimeState::Idle);
+            } else {
+                recoverBackend();
+            }
         } catch (const std::exception& error) {
+            LOG_ERROR("[EmbeddingModelRuntime] Embedding exception: model="
+                      << model_id_ << " replica=" << runtime_id_.replica_id
+                      << " request=" << job->job_id
+                      << " error=" << error.what());
+            LOG_DEBUG("[EmbeddingModelRuntime] trace model=" << model_id_
+                      << " replica=" << runtime_id_.replica_id
+                      << " request=" << job->job_id << " "
+                      << job->trace.formatMarks());
+            exportTraceSpans(*job, model_id_, /*is_error=*/true);
             notifyError(job, executionError(model_id_, error));
             recoverBackend();
         }
@@ -228,7 +352,14 @@ void EmbeddingModelRuntime::ensureModelLoaded() {
         placement_reservation_ = std::move(admission.reservation);
         const qai_forge::execution::RuntimeLaunchRequest launch_request{
             runtime_id_, model_id_, placement_reservation_.plan()};
-        backend_->loadModel(launch_request);
+        try {
+            backend_->loadModel(launch_request);
+        } catch (...) {
+            // Rank this HTP last for a short cooldown so the next replica
+            // placement prefers another one.
+            placement_->reportLoadFailure(placement_reservation_.plan());
+            throw;
+        }
         if (!backend_->isHealthy()) {
             throw std::runtime_error(
                 "Embedding backend is unhealthy after model load");
@@ -297,6 +428,9 @@ void EmbeddingModelRuntime::failJobs(
     std::deque<EmbeddingJobPtr> jobs,
     const GenAIException& error) {
     while (!jobs.empty()) {
+        if (jobs.front()) {
+            exportTraceSpans(*jobs.front(), model_id_, /*is_error=*/true);
+        }
         notifyError(jobs.front(), error);
         jobs.pop_front();
     }

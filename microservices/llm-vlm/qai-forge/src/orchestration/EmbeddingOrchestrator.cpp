@@ -159,6 +159,7 @@ scheduler::EmbeddingJobPtr EmbeddingOrchestrator::createJob(
     auto job = std::make_shared<scheduler::EmbeddingJob>();
     job->job_id = context.job_id;
     job->model_id = context.model_id;
+    job->runtime_priority = context.request.priority;
     job->prepared = std::move(context.request);
     job->prepared.model = context.model_id;
     job->prepared.request_id = context.job_id;

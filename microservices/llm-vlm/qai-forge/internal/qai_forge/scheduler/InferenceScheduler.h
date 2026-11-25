@@ -44,6 +44,8 @@ struct PredictiveScheduleMetadata {
 struct EmbeddingScheduleMetadata {
     std::string job_id;
     std::string model_id;
+    qai_forge::RuntimePriority runtime_priority =
+        qai_forge::RuntimePriority::NORMAL;
 };
 
 inline WarmModelPoolConfig defaultPredictivePoolConfig() {

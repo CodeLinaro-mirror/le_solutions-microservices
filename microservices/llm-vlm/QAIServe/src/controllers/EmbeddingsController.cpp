@@ -278,6 +278,12 @@ void EmbeddingsController::createEmbeddings(
     request.model = model;
     request.dimensions = dimensions;
     request.request_id = drogon::utils::getUuid();
+    // Optional scheduling priority (low|normal|high|critical), same
+    // vocabulary as the chat and OIP infer routes; absent/unknown = normal.
+    if (body.contains("priority") && body["priority"].is_string()) {
+        request.priority = qai_forge::runtimePriorityFromString(
+            body["priority"].get<std::string>());
+    }
     for (const auto& text : texts) {
         qai_forge::EmbeddingContentPart part;
         part.type = "text";

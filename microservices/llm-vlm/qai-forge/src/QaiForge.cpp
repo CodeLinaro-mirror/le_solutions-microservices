@@ -616,9 +616,13 @@ struct QaiForge::Impl {
         scheduler::EmbeddingScheduleMetadata metadata{
             job->job_id,
             job->model_id,
+            job->runtime_priority,
         };
         scheduler::EmbeddingRuntimeHandle handle =
             scheduler_.reserve(metadata);
+        job->trace.mark("reserved");
+        job->trace_id = qai_forge::telemetry::generateHexId(32);
+        job->root_span_id = qai_forge::telemetry::generateHexId(16);
         const scheduler::SubmitResult result = handle.submit(job);
         if (!result.accepted()) {
             throw submitErrorToException(result);

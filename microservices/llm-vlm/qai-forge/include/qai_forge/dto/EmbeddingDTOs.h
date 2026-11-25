@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "qai_forge/RuntimePriority.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -47,6 +49,14 @@ struct EmbeddingRequest {
     std::optional<std::string> task;
     std::vector<std::vector<std::uint8_t>> raw_images;
     std::string request_id;
+    /**
+     * Scheduling priority. Higher-priority requests are dequeued ahead of
+     * lower-priority ones on the same replica and are routed by the work
+     * queued ahead of them at their own priority. Running work is never
+     * preempted. The priority is not passed to the llama.cpp worker, so
+     * it affects scheduler queue order only.
+     */
+    RuntimePriority priority = RuntimePriority::NORMAL;
 };
 
 /** One embedding in a response, indexed by its request input position. */
