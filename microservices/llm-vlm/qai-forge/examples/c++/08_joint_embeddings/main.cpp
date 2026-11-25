@@ -29,7 +29,7 @@ std::vector<std::uint8_t> readImage(const std::string& path) {
 
 qai_forge::EmbeddingRequest buildRequest(const std::string& model_id,
                                          const std::string& image_path,
-                                         const std::string& text_value) {
+                                         const std::string* text_value) {
     qai_forge::EmbeddingRequest request;
     request.model = model_id;
     request.raw_images.push_back(readImage(image_path));
@@ -38,13 +38,14 @@ qai_forge::EmbeddingRequest buildRequest(const std::string& model_id,
     image.type = "image_url";
     image.image_url = "raw_image://0";
 
-    qai_forge::EmbeddingContentPart text;
-    text.type = "text";
-    text.text = text_value;
-
     qai_forge::EmbeddingInput input;
     input.content.push_back(std::move(image));
-    input.content.push_back(std::move(text));
+    if (text_value) {
+        qai_forge::EmbeddingContentPart text;
+        text.type = "text";
+        text.text = *text_value;
+        input.content.push_back(std::move(text));
+    }
     request.inputs.push_back(std::move(input));
     return request;
 }
@@ -52,9 +53,9 @@ qai_forge::EmbeddingRequest buildRequest(const std::string& model_id,
 } // namespace
 
 int main(int argc, char* argv[]) {
-    if (argc != 4) {
+    if (argc != 3 && argc != 4) {
         std::cerr << "Usage: " << argv[0]
-                  << " <model-id> <image.png|image.jpg> <text>\n";
+                  << " <model-id> <image.png|image.jpg> [text]\n";
         return 1;
     }
 
@@ -71,7 +72,9 @@ int main(int argc, char* argv[]) {
             forge.shutdown();
             return 1;
         }
-        const auto response = forge.embed(buildRequest(argv[1], argv[2], argv[3]));
+        const std::string text_value = argc == 4 ? argv[3] : "";
+        const auto response = forge.embed(buildRequest(
+            argv[1], argv[2], argc == 4 ? &text_value : nullptr));
         forge.shutdown();
 
         if (response.data.size() != 1 ||

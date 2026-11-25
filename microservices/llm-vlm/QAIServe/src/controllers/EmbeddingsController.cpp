@@ -98,7 +98,7 @@ void EmbeddingsController::createEmbeddings(
         return;
     }
 
-    // ── input: non-empty string, or non-empty array of non-empty strings ─────
+    // ── input: non-empty text or structured text/image content ──────────────
     std::vector<std::string> texts;
     qai_forge::EmbeddingRequest request;
     const bool structured = body.contains("input") &&
@@ -126,7 +126,7 @@ void EmbeddingsController::createEmbeddings(
                 const auto& content = item.at("content");
 
                 if (!content.is_array() || content.empty() || content.size() > 2) {
-                    throw std::invalid_argument("Joint content requires one text and at most one image");
+                    throw std::invalid_argument("Joint content requires text or an image, with at most one of each");
                 }
 
                 qai_forge::EmbeddingInput logical;
@@ -187,8 +187,8 @@ void EmbeddingsController::createEmbeddings(
                     logical.content.push_back(std::move(part));
                 }
 
-                if (texts_count != 1) {
-                    throw std::invalid_argument("Each input requires one text part");
+                if (texts_count == 0 && images_count == 0) {
+                    throw std::invalid_argument("Each input requires text or an image");
                 }
 
                 request.inputs.push_back(std::move(logical));

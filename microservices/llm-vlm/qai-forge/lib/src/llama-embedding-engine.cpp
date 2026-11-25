@@ -390,8 +390,11 @@ std::vector<int> LlamaEmbeddingEngine::tokenize(
 std::string LlamaEmbeddingEngine::combineText(
     const EmbeddingEngineInput& input) {
     if (input.text_parts.empty()) {
+        if (!input.image.empty()) {
+            return {};
+        }
         throw std::invalid_argument(
-            "Each embedding input requires text content");
+            "Each embedding input requires text or an image");
     }
 
     std::string text;
@@ -467,17 +470,24 @@ EmbeddingEngineResult LlamaEmbeddingEngine::embedWithProjector(
         mtmd_input_text text_part{text.data(), text.size(), false, false};
         mtmd_input_part text_input{&text_part, nullptr};
         mtmd_input_part image_input{nullptr, bitmap.get()};
-        const mtmd_input_part* parts[2] = {&text_input, &image_input};
-
+        // Omitted text must not become an artificial caption or empty text
+        // part. Preserve the caller's order when both modalities are present.
+        const mtmd_input_part* parts[2];
+        size_t part_count = 0;
         if (input.image_before_text && bitmap) {
-            parts[0] = &image_input;
-            parts[1] = &text_input;
+            parts[part_count++] = &image_input;
+        }
+        if (!text.empty()) {
+            parts[part_count++] = &text_input;
+        }
+        if (!input.image_before_text && bitmap) {
+            parts[part_count++] = &image_input;
         }
 
         mtmd::input_chunks_ptr chunks(mtmd_input_chunks_init());
 
         if (!chunks || mtmd_tokenize_from_parts(
-                vision_, chunks.get(), parts, bitmap ? 2 : 1, true) != 0) {
+                vision_, chunks.get(), parts, part_count, true) != 0) {
             throw std::invalid_argument("Multimodal tokenization failed");
         }
 

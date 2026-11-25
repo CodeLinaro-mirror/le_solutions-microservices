@@ -170,8 +170,8 @@ json execute(qai_forge::LlamaEmbeddingEngine& engine, OutputMemory& memory,
                 }
             }
 
-            if (!input.image.empty() && input.text_parts.size() != 1) {
-                throw std::invalid_argument("Joint input requires exactly one text part");
+            if (!input.image.empty() && input.text_parts.size() > 1) {
+                throw std::invalid_argument("Joint input supports at most one text part");
             }
 
             request.inputs.push_back(std::move(input));

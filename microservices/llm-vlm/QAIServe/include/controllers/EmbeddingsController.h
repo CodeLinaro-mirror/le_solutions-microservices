@@ -4,14 +4,19 @@
 #pragma once
 
 // ─────────────────────────────────────────────────────────────────────────────
-// EmbeddingsController — OpenAI-compatible text embeddings
+// EmbeddingsController — OpenAI-compatible text and image embeddings
 //
 // Routes:
-//   POST /v1/embeddings  — embed one string or a batch of strings
+//   POST /v1/embeddings  — embed text, images, or ordered text-image inputs
 //   GET  /v1/ping        — liveness probe for embedding clients
 //
-// Request:  {"model"?: str, "input": str | [str], "dimensions"?: int,
-//            "encoding_format"?: "float" | "base64"}
+// Request:  {"model"?: str, "input": str | [str] | {"content": [part]}
+//                                  | [{"content": [part]}],
+//            "dimensions"?: int, "encoding_format"?: "float" | "base64"}
+// Structured inputs contain at most one non-empty text part and one image part,
+// with at least one present. Image-only inputs need no text/query placeholder.
+// Images must be PNG/JPEG base64 data URLs; decoded bytes go to raw_images.
+// A supplied text part must be non-empty, even when an image is also present.
 // Response: {"object": "list", "model": str,
 //            "data": [{"object": "embedding", "index": int,
 //                      "embedding": [float] | base64}],

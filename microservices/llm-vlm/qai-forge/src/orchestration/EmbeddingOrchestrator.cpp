@@ -108,9 +108,10 @@ void validateAndPrepare(scheduler::EmbeddingJobContext& context) {
                 }
             }
 
-            if (texts != 1 || images > 1 || total_image_bytes > 32u * 1024u * 1024u) {
+            if (texts > 1 || images > 1 || (texts == 0 && images == 0) ||
+                total_image_bytes > 32u * 1024u * 1024u) {
                 throw GenAIException(GenAIErrorCode::INVALID_REQUEST,
-                                     "Joint inputs require one text and at most one image;image batch limit is 32 MiB");
+                                     "Joint inputs require text or an image, with at most one of each; image batch limit is 32 MiB");
             }
         }
         // Do not apply the legacy text-only Gemma instruction adapter.
