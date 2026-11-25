@@ -204,7 +204,8 @@ class LLMServiceQueryConstant:
     MESSAGE_CONTENT_MAX_SIZE = 12300
     MODEL_STR_MAX_SIZE = 256
     DEFAULT_COMPLETION_TOKEN = 0
-    DEFAULT_TEMPERATURE = 1.0
+    DEFAULT_TEMPERATURE = 0.7
+    ZERO_TEMPERATURE_WORKAROUND = 0.01
     DEFAULT_TOP_K = 40
     DEFAULT_TOP_P = 1.0
     DEFAULT_FREQUENCY_PENALTY = 0
@@ -240,6 +241,10 @@ class ErrorMessages:
     MODEL_NOT_FOUND = "Model '{model}' not found in configuration. Use GET /v1/models to see available models."
     MODEL_SWITCH_ERROR = "Error switching from model '{old_model}' to '{new_model}': {error}"
     MODEL_INIT_FAILED = "Failed to initialize model '{model}'. The model may be unavailable or incompatible with the current system."
+    MODEL_CONTEXT_LENGTH_EXCEEDED = (
+        "The request exceeds the model's context limit. "
+        "Shorten the input or reduce max_completion_tokens."
+    )
     CONTEXT_LENGTH_EXCEEDED = (
         "max_completion_tokens={requested} exceeds the available budget for this model. "
         "Reduce max_completion_tokens to {cap} or lower, or shorten your prompt. "
@@ -382,12 +387,29 @@ class GenieErrorMappings:
     @classmethod
     def is_context_length_exceeded_error(cls, error_string: str) -> bool:
         """
-        Determine whether an error originated from VLMObject's context-exceeded
-        detection (see CONTEXT_LENGTH_EXCEEDED_MARKER / vlm-service.cpp).
+        Recognize the internal marker or a known Genie context diagnostic.
         """
         if not error_string:
             return False
-        return cls.CONTEXT_LENGTH_EXCEEDED_MARKER in str(error_string)
+        error_lower = str(error_string).lower()
+        return any(pattern in error_lower for pattern in (
+            "context_length_exceeded",
+            "input exceeds the context",
+            "context limit exceeded",
+            "context size was exceeded",
+            "context size exceeded",
+            "context window exceeded",
+        ))
+
+    @classmethod
+    def get_context_length_exceeded_detail(cls) -> dict:
+        """Return the API error for a native context rejection."""
+        return {
+            "message": ErrorMessages.MODEL_CONTEXT_LENGTH_EXCEEDED,
+            "type": "invalid_request_error",
+            "param": "messages",
+            "code": ERROR_CODE_CONTEXT_LENGTH_EXCEEDED,
+        }
 
     @classmethod
     def get_http_status_code(

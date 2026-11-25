@@ -25,6 +25,8 @@ void llm_destroy_object(LLMHandle handle);
 
 //Reset the Dialog of LLM Object
 void llm_reset_object(LLMHandle handle);
+// True only when the native reset succeeded. The void API is retained for ABI compatibility.
+bool llm_reset_object_checked(LLMHandle handle);
 
 // Chat completion function with token callback
 // token_cb receives TokenResponse for each token,

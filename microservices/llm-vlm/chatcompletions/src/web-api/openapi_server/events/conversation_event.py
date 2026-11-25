@@ -398,7 +398,7 @@ class ConversationEvent(ABC):
             if self._completion_callback:
                 asyncio.create_task(self._trigger_completion_callback())
 
-    def fail_turn(self, error: Exception):
+    def fail_turn(self, error: Exception, notify_completion: bool = True):
         """Mark turn as failed."""
         if self.state == EventState.ACTIVE:
             self.cancel_tool_response_timeout(clear_flags=True)
@@ -422,8 +422,37 @@ class ConversationEvent(ABC):
                     logger.error(f"Event {self.event_id}: Error releasing handle: {e}")
 
             # Trigger completion callback so the DSP lock is always released
-            if self._completion_callback:
+            if notify_completion and self._completion_callback:
                 asyncio.create_task(self._trigger_completion_callback())
+
+    def reject_context_overflow(self, error: Exception):
+        """Discard the rejected turn before the request releases its DSP lock."""
+        if self._is_tool_calling:
+            from openapi_server.managers.session_manager import SessionManager
+            from openapi_server.session.conversation_utils import ConversationUtils
+            user_messages = [
+                self.session.messages[idx] for idx in self.message_indices
+                if idx < len(self.session.messages)
+                and self.session.messages[idx].get('role') == 'user'
+            ]
+            if user_messages:
+                event_hash = ConversationUtils.calculate_hash_for_specific_messages(user_messages)
+                SessionManager.get_instance().unregister_tool_calling_event(event_hash)
+        self.fail_turn(error, notify_completion=False)
+        for idx in sorted(set(self.message_indices), reverse=True):
+            if 0 <= idx < len(self.session.messages):
+                self.session.messages.pop(idx)
+        self.message_indices.clear()
+        self.assistant_message = None
+        self.tool_info = None
+        self._is_tool_calling = False
+        self._tool_response_received = False
+        self._pending_tool_calls.clear()
+        if self.session.current_event is self:
+            self.session.current_event = None
+        if hasattr(self, '_context_request_snapshot'):
+            (self.session.current_model, self.session.system_prompt_content,
+             self.session.system_prompt_tokens) = self._context_request_snapshot
 
     def calculate_turn_hash(self) -> str:
         """Calculate hash for this turn."""

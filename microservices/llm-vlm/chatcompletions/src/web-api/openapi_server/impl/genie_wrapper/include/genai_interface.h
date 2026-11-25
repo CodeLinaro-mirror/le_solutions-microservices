@@ -113,6 +113,7 @@ LLMHandle llm_create_object(
     bool streaming);
 
 void llm_reset_object(LLMHandle handle); // Reset the Dialog of LLM Object
+bool llm_reset_object_checked(LLMHandle handle);
 
 // invokes the Destructor of LLM Object
 void llm_destroy_object(LLMHandle handle);
@@ -170,3 +171,4 @@ void vlm_chat_completion_create(
  * @param handle Opaque handle returned by vlm_create_object.
  */
 void vlm_reset_pipeline(VLMHandle handle);
+bool vlm_reset_pipeline_checked(VLMHandle handle);

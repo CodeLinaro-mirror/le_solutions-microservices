@@ -200,7 +200,8 @@ public:
      * vlm_chat_completion_create() to convert a degenerate/truncated
      * generation into an explicit error instead of silently returning
      * partial or empty content to the client. */
-    bool contextExceeded = false;
+    std::atomic_bool contextExceeded{false};
+    std::string finalContent;
 
     /* Tracks how many tokens have been forwarded to the client for the
      * current request, used to enforce query->max_completion_tokens at the

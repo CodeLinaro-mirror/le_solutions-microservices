@@ -13,6 +13,22 @@ import json
 from typing import Dict, Any, Optional
 from enum import Enum
 
+from openapi_server.impl.constant import GenieErrorMappings, HttpStatusCodes
+
+
+class ContextLengthExceededError(RuntimeError):
+    """A rejected request whose native worker can be reset and reused."""
+
+    def error_detail(self):
+        return GenieErrorMappings.get_context_length_exceeded_detail()
+
+    def http_exception(self):
+        from fastapi import HTTPException
+
+        return HTTPException(
+            status_code=HttpStatusCodes.BAD_REQUEST, detail=self.error_detail()
+        )
+
 
 class CommandType(Enum):
     """Command types sent from parent to subprocess."""
@@ -227,6 +243,13 @@ class InferenceProtocol:
         if command_id:
             response["command_id"] = command_id
         return response
+
+    @staticmethod
+    def inference_error(message: str) -> RuntimeError:
+        """Preserve positively identified context errors across IPC."""
+        if GenieErrorMappings.is_context_length_exceeded_error(message):
+            return ContextLengthExceededError(message)
+        return RuntimeError(message)
 
     @staticmethod
     def serialize(message: Dict[str, Any]) -> str:

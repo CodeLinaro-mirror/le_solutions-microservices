@@ -11,6 +11,16 @@ logger = LoggerConfig.get_logger(__name__)
 
 class CommonUtils:
     @staticmethod
+    def resolve_genie_temperature(temperature):
+        """Resolve the default and avoid zero temperature on QAIRT 2.48."""
+        if temperature is None:
+            return QUERY_CONST.DEFAULT_TEMPERATURE
+        if temperature == 0.0 and os.getenv("QAIRT_VERSION", "").startswith("2.48."):
+            logger.info("QAIRT 2.48 temperature workaround: 0.0 -> 0.01")
+            return QUERY_CONST.ZERO_TEMPERATURE_WORKAROUND
+        return temperature
+
+    @staticmethod
     def copy_py_string_to_c_array(ffi, c_array, py_string: str, max_length: int):
         """
         Safely copies a Python string into a fixed-size C char array using CFFI.

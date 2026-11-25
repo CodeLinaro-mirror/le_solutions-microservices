@@ -17,8 +17,8 @@ std::string vlm_get_error_message(const std::string& error_str) {
     // so the Python layer's GenieErrorMappings.is_context_length_exceeded_error()
     // can detect it and map it to an explicit HTTP 400 instead of falling
     // through to the generic "system resources are busy" message below.
-    if (error_str.find("CONTEXT_LENGTH_EXCEEDED") != std::string::npos) {
-        return error_str;
+    if (isContextLengthExceeded(error_str)) {
+        return contextLengthExceededMessage();
     }
     if (error_str.find("1002") != std::string::npos) {
         return "The system is not configured correctly to run AI models.";
@@ -93,6 +93,8 @@ void vlm_chat_completion_create(VLMHandle handle,
         obj->vlm_chat_completion_create();
     } catch (const std::exception& e) {
         std::string err_msg = e.what();
+        if (static_cast<VLMObject*>(handle)->contextExceeded.load())
+            err_msg = contextLengthExceededMessage();
         std::cerr << "ERROR: Exception caught in vlm_chat_completion_create_with_token_callback: "
                   << err_msg << std::endl;
         // Send error via token callback with finish_reason="error"
@@ -125,13 +127,18 @@ void vlm_chat_completion_create(VLMHandle handle,
 }
 
 void vlm_reset_pipeline(VLMHandle handle) {
+    vlm_reset_pipeline_checked(handle);
+}
+
+bool vlm_reset_pipeline_checked(VLMHandle handle) {
     if (!handle) {
-        return;
+        return false;
     }
 
     try {
         auto* obj = static_cast<VLMObject*>(handle);
         obj->resetPipeline();
+        return true;
     } catch (const std::exception& e) {
         std::cerr << "ERROR: Exception caught in vlm_reset_pipeline: "
                   << e.what() << std::endl;
@@ -139,6 +146,7 @@ void vlm_reset_pipeline(VLMHandle handle) {
         std::cerr << "ERROR: Unknown exception caught in "
                   << "vlm_reset_pipeline" << std::endl;
     }
+    return false;
 }
 
 } // extern "C"

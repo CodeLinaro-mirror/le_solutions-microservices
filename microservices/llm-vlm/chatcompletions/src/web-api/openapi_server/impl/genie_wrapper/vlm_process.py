@@ -274,7 +274,7 @@ const char* vlm_get_last_error(VLMHandle handle);
             prompt = command["prompt"]
             streaming = command["streaming"]
             max_tokens = command.get("max_tokens", 1024)
-            temperature = command.get("temperature", 0.7)
+            temperature = CommonUtils.resolve_genie_temperature(command.get("temperature"))
             top_p = command.get("top_p", 0.9)
             top_k = command.get("top_k", -1)
             presence_penalty = command.get("presence_penalty", 0.0)
@@ -496,7 +496,8 @@ const char* vlm_get_last_error(VLMHandle handle);
                 f"Resetting native VLM pipeline"
                 f"{f' for command {command_id}' if command_id else ''}"
             )
-            self.lib.vlm_reset_pipeline(self.vlm_handle)
+            if not self.lib.vlm_reset_pipeline_checked(self.vlm_handle):
+                raise RuntimeError("Native VLM reset failed")
 
             response = InferenceProtocol.create_ready_response(
                 command_id=command_id

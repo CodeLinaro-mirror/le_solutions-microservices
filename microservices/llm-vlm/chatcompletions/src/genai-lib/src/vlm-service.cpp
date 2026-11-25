@@ -22,14 +22,10 @@
 #include <cstdlib>  // For std::getenv
 #include <cstdarg>  // For va_list, vsnprintf
 
-// Tracks the VLMObject that is currently executing a request, so the free
-// function customGenieLogCallback (bound to the Genie SDK logger, which has
-// no per-call userData parameter) can flag SDK-detected conditions such as
-// "Context Size was exceeded" back onto the owning object. Safe because VLM
-// execution is fully serialized (one subprocess handles one request at a
-// time via VLMProcessManager's async lock on the Python side), and there is
-// only ever one VLMObject instance alive per subprocess.
-static VLMObject* g_activeVlmObject = nullptr;
+// The SDK logger has no request userData. Track the active request's flag;
+// VLMProcessManager serializes requests within each subprocess.
+static std::atomic<std::atomic_bool*> activeContextRequest{nullptr};
+static GenieLog_Level_t displayLogLevel = GENIE_LOG_LEVEL_INFO;
 
 static void customGenieLogCallback(
     const _GenieLog_Handle_t* handle,
@@ -56,27 +52,26 @@ static void customGenieLogCallback(
         buffer[0] = '\0';
     }
 
-    std::fprintf(stdout, "[GenIE-SDK] [%s] %s\n", levelStr, buffer);
-    std::fflush(stdout);
+    if (level <= displayLogLevel) {
+        std::fprintf(stdout, "[GenIE-SDK] [%s] %s\n", levelStr, buffer);
+        std::fflush(stdout);
+    }
 
     // Detect "Context Size was exceeded" (and similar wording) so the
     // caller can convert an otherwise-silent degenerate/truncated
     // generation into an explicit error returned to the client, instead of
     // returning partial/degenerate content or (on the following request)
     // an empty response.
-    if (g_activeVlmObject && buffer[0] != '\0') {
-        std::string lower(buffer);
-        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-        if (lower.find("context") != std::string::npos &&
-            lower.find("exceed") != std::string::npos) {
-            g_activeVlmObject->contextExceeded = true;
-        }
+    if (auto* exceeded = activeContextRequest.load()) {
+        if (isContextLengthExceeded(buffer)) exceeded->store(true);
     }
 }
 
 Log::Log(GenieLog_Level_t logLevel) {
+    displayLogLevel = logLevel;
+    const auto callbackLevel = std::max(logLevel, GENIE_LOG_LEVEL_WARN);
     const int32_t status = GenieLog_create(
-        nullptr, customGenieLogCallback, logLevel, &m_handle);
+        nullptr, customGenieLogCallback, callbackLevel, &m_handle);
     if ((GENIE_STATUS_SUCCESS != status) || (!m_handle)) {
         throw std::runtime_error(
             "Failed to create the log handle.");
@@ -281,8 +276,10 @@ inline void Pipeline::execute(void* userData) {
     // on a condition variable until all callbacks are completed).
     const Genie_Status_t status = GeniePipeline_execute(
         m_handle, userData);
-    if (GENIE_STATUS_SUCCESS != status &&
-        status != GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+    if (status == GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+        throw std::runtime_error(contextLengthExceededMessage());
+    }
+    if (GENIE_STATUS_SUCCESS != status) {
         throw std::runtime_error("Failed to execute");
     }
 }
@@ -360,6 +357,9 @@ void Node::setData(
     const Genie_Status_t status = GenieNode_setData(
         m_handle, ioName, (void*)(text.c_str()),
         text.size(), dataConfig);
+    if (status == GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+        throw std::runtime_error(contextLengthExceededMessage());
+    }
     if (GENIE_STATUS_SUCCESS != status) {
         throw std::runtime_error(
             "Failed to set the text input data");
@@ -373,6 +373,9 @@ void Node::setData(
     const char* dataConfig) {
     const Genie_Status_t status = GenieNode_setData(
         m_handle, ioName, (void*)data, dataSize, dataConfig);
+    if (status == GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+        throw std::runtime_error(contextLengthExceededMessage());
+    }
     if (GENIE_STATUS_SUCCESS != status) {
         throw std::runtime_error(
             "Failed to set the embedding input data");
@@ -807,10 +810,10 @@ void VLMObject::vlm_chat_completion_create() {
     // log callback) and client-side max_completion_tokens enforcement
     // (via textOutputCallback, since GenieNode/GeniePipeline expose no
     // dialog-level setMaxNumTokens()/abort() equivalent for node pipelines).
-    contextExceeded = false;
+    ActiveContextRequest active(activeContextRequest, contextExceeded);
+    finalContent.clear();
     emittedTokenCount = 0;
     lengthLimitReached = false;
-    g_activeVlmObject = this;
 
     // Keep the image and pipeline state alive across tool-calling trips.
     // A continuation may intentionally omit the image content item while
@@ -825,17 +828,12 @@ void VLMObject::vlm_chat_completion_create() {
                   << std::endl;
     }
 
-    // Check if Sampling Parameters are used
-    if (query->temperature != 1 || query->top_p != 1 ||
-        query->top_k > 0 ||
-        query->presence_penalty != 0.0 ||
-        query->frequency_penalty != 0.0) {
+    // Apply the resolved request temperature, including explicit 0.0 and 1.0.
+    {
         SamplerConfig sc;
         textGeneratorNode->getSampler();
         sc.createSamplerConfig(sc_configPath);
-        if (query->temperature != 1) {
-            sc.setParam("temp", std::to_string(query->temperature));
-        }
+        sc.setParam("temp", std::to_string(query->temperature));
         if (query->top_p != 1) {
             sc.setParam("top-p", std::to_string(query->top_p));
         }
@@ -997,6 +995,7 @@ void VLMObject::vlm_chat_completion_create() {
                   << e.what() << std::endl;
         request_in_progress = false;
         execution_error = std::current_exception();
+        if (isContextLengthExceeded(e.what())) contextExceeded.store(true);
     } catch (...) {
         std::cout << "ERROR: Pipeline execution failed with "
                   << "unknown exception" << std::endl;
@@ -1007,7 +1006,7 @@ void VLMObject::vlm_chat_completion_create() {
     // Reset only when this request completes the full turn, or after an
     // error. Tool-call trip 1 sets reset_after_request=false so the image
     // and native pipeline state survive into the continuation trip.
-    if (query->reset_after_request || !execution_succeeded) {
+    if (query->reset_after_request || !execution_succeeded || contextExceeded.load()) {
         try {
             pipeline->reset();
             std::cout << "Pipeline reset completed successfully"
@@ -1027,7 +1026,7 @@ void VLMObject::vlm_chat_completion_create() {
             std::cout << "ERROR: Failed to reset pipeline: "
                       << e.what() << std::endl;
 
-            if (!execution_succeeded) {
+            if (!execution_succeeded && !contextExceeded.load()) {
                 // Both execution and reset failed - critical state
                 throw std::runtime_error(
                     "Pipeline in inconsistent state: execution "
@@ -1043,29 +1042,25 @@ void VLMObject::vlm_chat_completion_create() {
         }
     }
 
-    // Re-throw execution error if one occurred
-    if (execution_error) {
-        g_activeVlmObject = nullptr;
-        std::rethrow_exception(execution_error);
+    // Preserve context rejection before rethrowing a generic execution error.
+    // The process manager verifies reset before reusing this worker.
+    if (contextExceeded.load()) {
+        throw std::runtime_error(contextLengthExceededMessage());
     }
 
-    // If the SDK log callback detected "Context Size was exceeded" during
-    // this request, surface it as an explicit error instead of silently
-    // returning degenerate/truncated content. This also prevents the
-    // subsequent request on this subprocess from receiving an empty
-    // response, since the client will now see a clear error on the turn
-    // that actually exhausted the context and is expected to start a new
-    // conversation (which will use a fresh session/subprocess as needed).
-    if (contextExceeded) {
-        contextExceeded = false;
-        g_activeVlmObject = nullptr;
-        throw std::runtime_error(
-            "CONTEXT_LENGTH_EXCEEDED: The conversation exceeded the "
-            "model's context window and generation was stopped. Please "
-            "start a new conversation.");
-    }
+    if (execution_error) std::rethrow_exception(execution_error);
 
-    g_activeVlmObject = nullptr;
+    // A successful terminal token is safe only after execution, error
+    // classification, and native cleanup have finished.
+    if (tokenCallback) {
+        TokenResponse token{};
+        strlcpy(token.id, id, sizeof(token.id));
+        strlcpy(token.model, modelSelected, sizeof(token.model));
+        strlcpy(token.content, finalContent.c_str(), sizeof(token.content));
+        strlcpy(token.finish_reason, lengthLimitReached ? "length" : "stop",
+                sizeof(token.finish_reason));
+        tokenCallback(&token);
+    }
 }
 
 /*--------------------------------------------------------------------
@@ -1156,7 +1151,8 @@ Genie_Status_t VLMObject::textOutputCallback(
 
         // Per-token callback: use lightweight TokenResponse.
         // Suppressed once the length limit has been reached.
-        if (responseStr && !isEndOfSentence && !vlmObj->lengthLimitReached) {
+        if (responseStr && !isEndOfSentence && !vlmObj->lengthLimitReached &&
+            !vlmObj->contextExceeded.load()) {
             if (vlmObj->tokenCallback) {
                 std::unique_ptr<TokenResponse> token = std::make_unique<TokenResponse>();
                 strlcpy(token->id, vlmObj->id, sizeof(token->id));
@@ -1174,23 +1170,8 @@ Genie_Status_t VLMObject::textOutputCallback(
         // the sentence. Report "length" instead of "stop" if we suppressed
         // tokens past the client-requested max_completion_tokens limit.
         if (isEndOfSentence) {
-            if (vlmObj->tokenCallback) {
-                std::unique_ptr<TokenResponse> token = std::make_unique<TokenResponse>();
-                strlcpy(token->id, vlmObj->id, sizeof(token->id));
-                strlcpy(token->model, vlmObj->modelSelected, sizeof(token->model));
-                if (!vlmObj->lengthLimitReached && responseStr) {
-                    strlcpy(token->content, responseStr, sizeof(token->content));
-                } else {
-                    token->content[0] = '\0';
-                }
-                strlcpy(token->finish_reason,
-                        vlmObj->lengthLimitReached ? "length" : "stop",
-                        sizeof(token->finish_reason));
-
-                vlmObj->tokenCallback(token.get());
-            } else {
-                std::cout << "[textOutputCallback] WARNING: tokenCallback is null, final token lost!" << std::endl;
-            }
+            vlmObj->finalContent = (!vlmObj->lengthLimitReached && responseStr)
+                ? responseStr : "";
         }
 
         // If the stream has ended (for any reason), notify the

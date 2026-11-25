@@ -24,7 +24,12 @@ from pathlib import Path
 from abc import ABC, abstractmethod
 
 from openapi_server.logger.logger_config import LoggerConfig
-from openapi_server.impl.genie_wrapper.inference_protocol import InferenceProtocol, CommandType, ResponseType
+from openapi_server.impl.genie_wrapper.inference_protocol import (
+    ContextLengthExceededError,
+    InferenceProtocol,
+    CommandType,
+    ResponseType,
+)
 from openapi_server.managers.system_resource_manager import SystemResourceManager
 from openapi_server.managers.model_config_manager import get_config_manager
 
@@ -511,6 +516,19 @@ class InferenceProcessManager(ABC):
             logger.error(f"Error resetting {self.process_type.upper()} handle: {e}")
             raise
 
+    async def _recover_context_overflow(self):
+        """Recover under the execution lock, after request readers have drained."""
+        try:
+            await asyncio.to_thread(self._send_reset_and_wait)
+            self._just_eager_reset = True
+        except Exception as error:
+            logger.error(
+                f"{self.process_type.upper()} reset after context rejection failed: {error}; "
+                "retiring the worker gracefully"
+            )
+            self._just_eager_reset = False
+            await asyncio.to_thread(self.shutdown, force=False)
+
     def _cleanup_process(self, force: bool = False):
         """
         Cleanup subprocess and resources.
@@ -775,7 +793,7 @@ class InferenceProcessManager(ABC):
                                 continue
                             logger.debug(f"Event {event_id}: Received matching READY, stream complete")
                             if pending_error:
-                                token_queue.put(f"__ERROR__{pending_error}")
+                                token_queue.put(InferenceProtocol.inference_error(pending_error))
                             token_queue.put(None)
                             break
                         elif response_type == ResponseType.ERROR.value:
@@ -792,7 +810,8 @@ class InferenceProcessManager(ABC):
                             error_msg = response.get("message", "Unknown error")
                             if self.last_sdk_error:
                                 error_msg += f" (SDK Code: {self.last_sdk_error})"
-                            pending_error = error_msg
+                            if pending_error is None or isinstance(InferenceProtocol.inference_error(error_msg), ContextLengthExceededError):
+                                pending_error = error_msg
                             logger.warning(
                                 f"Event {event_id}: Received ERROR, waiting for matching READY to finish draining state"
                             )
@@ -801,7 +820,7 @@ class InferenceProcessManager(ABC):
                     error_msg = pending_error or str(e)
                     if pending_error is None and self.last_sdk_error:
                         error_msg += f" (SDK Code: {self.last_sdk_error})"
-                    token_queue.put(f"__ERROR__{error_msg}")
+                    token_queue.put(InferenceProtocol.inference_error(error_msg))
                     token_queue.put(None)
 
             reader_thread = threading.Thread(
@@ -824,18 +843,17 @@ class InferenceProcessManager(ABC):
                 if token is None:
                     break
 
-                if isinstance(token, str) and token.startswith("__ERROR__"):
-                    error_msg = token.replace("__ERROR__", "")
-                    raise RuntimeError(f"{self.process_type.upper()} subprocess error: {error_msg}")
+                if isinstance(token, Exception):
+                    raise token
 
                 yield token
-
-            reader_thread.join(timeout=2.0)
 
         except Exception as e:
             logger.error(f"Event {event_id}: Error executing request: {e}", exc_info=True)
             raise
         finally:
+            if 'reader_thread' in locals():
+                await asyncio.to_thread(reader_thread.join, 2.0)
             # Mark process as idle after execution completes
             self._mark_idle()
 

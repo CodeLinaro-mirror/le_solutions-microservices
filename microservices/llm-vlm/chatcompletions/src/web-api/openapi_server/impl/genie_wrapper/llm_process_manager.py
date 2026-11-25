@@ -15,7 +15,10 @@ from typing import AsyncGenerator, Dict, Any
 from pathlib import Path
 
 from openapi_server.impl.genie_wrapper.inference_process_manager import InferenceProcessManager
-from openapi_server.impl.genie_wrapper.inference_protocol import InferenceProtocol
+from openapi_server.impl.genie_wrapper.inference_protocol import (
+    ContextLengthExceededError,
+    InferenceProtocol,
+)
 from openapi_server.utils.common_utils import CommonUtils
 from openapi_server.impl.constant import SAMPLER_CONFIG_PATH
 from openapi_server.logger.logger_config import LoggerConfig
@@ -152,9 +155,14 @@ class LLMProcessManager(InferenceProcessManager):
             )
 
             # Execute and yield tokens
+            context_rejected = False
             try:
                 async for token in self._execute_request_internal(event_id, execute_cmd):
                     yield token
+            except ContextLengthExceededError:
+                context_rejected = True
+                await self._recover_context_overflow()
+                raise
             finally:
                 # Universal reset: schedule an eager background KV cache reset after
                 # every inference (not just ADHOC_MODE). The reset runs concurrently
@@ -175,4 +183,5 @@ class LLMProcessManager(InferenceProcessManager):
                         logger.debug(f"Eager background RESET skipped (process gone): {e}")
                         self._just_eager_reset = False
 
-                self._eager_reset_task = asyncio.create_task(_eager_reset_safe())
+                if not context_rejected:
+                    self._eager_reset_task = asyncio.create_task(_eager_reset_safe())

@@ -108,4 +108,52 @@ typedef struct {
 /* Callback for individual tokens (streaming) */
 typedef void (*LLMTokenCallback)(const TokenResponse* token);
 
+#ifdef __cplusplus
+// Context diagnostics are shared by both native libraries. Keep this C++
+// implementation outside the C message and callback declarations above.
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <string>
+
+inline bool isContextLengthExceeded(const std::string& message) {
+    std::string lower = message;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    for (const char* pattern : {"context_length_exceeded",
+                                "input exceeds the context",
+                                "context limit exceeded",
+                                "context size was exceeded",
+                                "context size exceeded",
+                                "context window exceeded"}) {
+        if (lower.find(pattern) != std::string::npos) return true;
+    }
+    return false;
+}
+
+inline const char* contextLengthExceededMessage() {
+    return "CONTEXT_LENGTH_EXCEEDED: The request exceeds the model's context "
+           "limit. Shorten the input or reduce max_completion_tokens.";
+}
+
+// SDK log callbacks may run on other threads. Only the active query may
+// contribute to its error classification; clear the pointer on every exit.
+class ActiveContextRequest {
+ public:
+    ActiveContextRequest(std::atomic<std::atomic_bool*>& active,
+                         std::atomic_bool& exceeded)
+        : active_(active) {
+        exceeded.store(false);
+        active_.store(&exceeded);
+    }
+    ~ActiveContextRequest() {
+        active_.store(nullptr);
+    }
+    ActiveContextRequest(const ActiveContextRequest&) = delete;
+    ActiveContextRequest& operator=(const ActiveContextRequest&) = delete;
+ private:
+    std::atomic<std::atomic_bool*>& active_;
+};
+#endif  // __cplusplus
+
 #endif  // LLM_BUFFER_H

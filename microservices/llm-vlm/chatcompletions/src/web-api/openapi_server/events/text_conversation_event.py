@@ -20,6 +20,7 @@ from openapi_server.events.conversation_event import (
     EventState
 )
 from openapi_server.impl.genie_wrapper.llm_process_manager import LLMProcessManager
+from openapi_server.impl.genie_wrapper.inference_protocol import ContextLengthExceededError
 from openapi_server.events.text_event_helpers import TextEventHelpers
 from openapi_server.session.token_counter import TokenCounter
 from openapi_server.session.tool_handler import ToolHandler
@@ -554,7 +555,7 @@ class TextConversationEvent(ConversationEvent):
                 prompt=prompt_content,
                 streaming=True,  # Always request streaming from C++ layer
                 max_tokens=max_completion,
-                temperature=request_data.temperature or QUERY_CONST.DEFAULT_TEMPERATURE,
+                temperature=request_data.temperature if request_data.temperature is not None else QUERY_CONST.DEFAULT_TEMPERATURE,
                 top_p=request_data.top_p or QUERY_CONST.DEFAULT_TOP_P,
                 top_k=getattr(request_data, 'top_k', QUERY_CONST.DEFAULT_TOP_K),
                 presence_penalty=request_data.presence_penalty or QUERY_CONST.DEFAULT_PRESENCE_PENALTY,
@@ -716,6 +717,7 @@ class TextConversationEvent(ConversationEvent):
 
         token_queue: asyncio.Queue = asyncio.Queue()
         _DONE_SENTINEL = object()
+        stream_ready = asyncio.get_running_loop().create_future()
 
         async def _inference_producer():
             """
@@ -777,12 +779,14 @@ class TextConversationEvent(ConversationEvent):
                     prompt=prompt_content,
                     streaming=True,
                     max_tokens=max_completion,
-                    temperature=request_data.temperature or QUERY_CONST.DEFAULT_TEMPERATURE,
+                    temperature=request_data.temperature if request_data.temperature is not None else QUERY_CONST.DEFAULT_TEMPERATURE,
                     top_p=request_data.top_p or QUERY_CONST.DEFAULT_TOP_P,
                     top_k=getattr(request_data, 'top_k', QUERY_CONST.DEFAULT_TOP_K),
                     presence_penalty=request_data.presence_penalty or QUERY_CONST.DEFAULT_PRESENCE_PENALTY,
                     frequency_penalty=request_data.frequency_penalty or QUERY_CONST.DEFAULT_FREQUENCY_PENALTY
                 ):
+                    if not stream_ready.done():
+                        stream_ready.set_result(None)
                     now = time.time()
                     if ttft_timestamp is None:
                         ttft_timestamp = now
@@ -1015,6 +1019,8 @@ class TextConversationEvent(ConversationEvent):
                             "code": status_code
                         }
                     }
+                    if isinstance(e, ContextLengthExceededError):
+                        error_payload = {"error": e.error_detail()}
                     try:
                         token_queue.put_nowait(f"data: {json.dumps(error_payload)}\n\n")
                         token_queue.put_nowait("data: [DONE]\n\n")
@@ -1064,12 +1070,17 @@ class TextConversationEvent(ConversationEvent):
                         logger.info(f"Event {self.event_id}: Stream ended after tool call request; keeping event ACTIVE for tool continuation")
                     else:
                         logger.warning(f"Event {self.event_id}: Stream ended without completion, marking as failed")
-                        if self.state == EventState.ACTIVE:
+                        if isinstance(stream_failure, ContextLengthExceededError):
+                            self.reject_context_overflow(stream_failure)
+                        elif self.state == EventState.ACTIVE:
                             try:
                                 self.terminate_handle(force=True)
                             except Exception as _term_err:
                                 logger.error(f"Event {self.event_id}: Error terminating handle on unexpected exit: {_term_err}")
-                        self.fail_turn(stream_failure or Exception("Stream aborted or failed"))
+                        self.fail_turn(
+                            stream_failure or Exception("Stream aborted or failed"),
+                            notify_completion=False,
+                        )
 
                 # ── Post-turn processing (while DSP lock is still held) ────────
                 # Run eviction, summarization, and fact extraction BEFORE releasing
@@ -1131,9 +1142,22 @@ class TextConversationEvent(ConversationEvent):
                     token_queue.put_nowait(_DONE_SENTINEL)
                 except Exception:
                     pass
+                if not stream_ready.done():
+                    if isinstance(stream_failure, ContextLengthExceededError):
+                        stream_ready.set_exception(stream_failure.http_exception())
+                    else:
+                        stream_ready.set_result(None)
 
         # Start inference as a background task, decoupled from network I/O
         producer_task = asyncio.create_task(_inference_producer())
+        # Wait for model output or rejection before creating StreamingResponse;
+        # delaying only the role chunk would still send HTTP 200 headers.
+        try:
+            await stream_ready
+        except asyncio.CancelledError:
+            producer_task.cancel()
+            await asyncio.gather(producer_task, return_exceptions=True)
+            raise
 
         async def stream_generator():
             """
@@ -1320,7 +1344,7 @@ class TextConversationEvent(ConversationEvent):
                 prompt=formatted_content,
                 streaming=False,
                 max_tokens=max_completion,
-                temperature=request_data.temperature or QUERY_CONST.DEFAULT_TEMPERATURE,
+                temperature=request_data.temperature if request_data.temperature is not None else QUERY_CONST.DEFAULT_TEMPERATURE,
                 top_p=request_data.top_p or QUERY_CONST.DEFAULT_TOP_P,
                 top_k=getattr(request_data, 'top_k', QUERY_CONST.DEFAULT_TOP_K),
                 presence_penalty=request_data.presence_penalty or QUERY_CONST.DEFAULT_PRESENCE_PENALTY,
@@ -1406,7 +1430,7 @@ class TextConversationEvent(ConversationEvent):
                         prompt=forced_content,
                         streaming=False,
                         max_tokens=forced_max,
-                        temperature=request_data.temperature or QUERY_CONST.DEFAULT_TEMPERATURE,
+                        temperature=request_data.temperature if request_data.temperature is not None else QUERY_CONST.DEFAULT_TEMPERATURE,
                         top_p=request_data.top_p or QUERY_CONST.DEFAULT_TOP_P,
                         top_k=getattr(request_data, 'top_k', QUERY_CONST.DEFAULT_TOP_K),
                         presence_penalty=request_data.presence_penalty or QUERY_CONST.DEFAULT_PRESENCE_PENALTY,
@@ -1804,6 +1828,10 @@ class TextConversationEvent(ConversationEvent):
         """
         if isinstance(error, HTTPException):
             raise error
+
+        if isinstance(error, ContextLengthExceededError):
+            self.reject_context_overflow(error)
+            raise error.http_exception()
 
         logger.error(f"Event {self.event_id}: Error: {error}")
 

@@ -53,6 +53,8 @@ void vlm_chat_completion_create(VLMHandle handle,
  * @param handle Opaque handle returned by vlm_create_object.
  */
 void vlm_reset_pipeline(VLMHandle handle);
+// True only when the native reset succeeded.
+bool vlm_reset_pipeline_checked(VLMHandle handle);
 
 #ifdef __cplusplus
 }

@@ -33,13 +33,19 @@ from openapi_server.models.chat_completion_response_message import ChatCompletio
 from openapi_server.models.create_chat_completion_response_choices_inner import CreateChatCompletionResponseChoicesInner
 from openapi_server.models.error import Error
 from openapi_server.logger.logger_config import LoggerConfig
-from openapi_server.impl.constant import Parameters, TOOL_CALL_STREAM_DETECTION_BUFFER_CHARS
+
+from openapi_server.impl.constant import (
+    LLMServiceQueryConstant as QUERY_CONST,
+    Parameters,
+    TOOL_CALL_STREAM_DETECTION_BUFFER_CHARS,
+)
 from openapi_server.session.token_counter import TokenCounter
 from openapi_server.utils.common_utils import CommonUtils
 from openapi_server.utils.image_cache import get_image_cache
 from openapi_server.managers.model_config_manager import ModelConfigManager
 from openapi_server.managers.metrics_manager import MetricsManager
 from openapi_server.impl.genie_wrapper.vlm_process_manager import VLMProcessManager
+from openapi_server.impl.genie_wrapper.inference_protocol import ContextLengthExceededError
 from openapi_server.session.tool_handler import ToolHandler
 
 # Initialize logger
@@ -527,6 +533,24 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
             # service-level context budget.
             config_manager = ModelConfigManager()
             context_size = config_manager.get_context_size(model_id)
+            # Validate the actual formatted text, including system/history/tool
+            # instructions, with the existing word-count heuristic.
+            from openapi_server.impl.constant import (
+                DEFAULT_MAX_COMPLETION_TOKENS,
+                IMAGE_TOKEN_ESTIMATION_RATIO,
+                MAX_COMPLETION_SAFETY_MARGIN,
+            )
+            from openapi_server.utils.image_preprocessor import get_image_token_count
+            text_tokens = TokenCounter.estimate_tokens(complete_prompt)
+            image_tokens = (
+                int(get_image_token_count(0, 0) * IMAGE_TOKEN_ESTIMATION_RATIO)
+                if preprocessed_image_bytes is not None else 0
+            )
+            available = context_size - DEFAULT_MAX_COMPLETION_TOKENS - MAX_COMPLETION_SAFETY_MARGIN
+            if text_tokens + image_tokens > available:
+                raise ContextLengthExceededError(
+                    "Formatted VLM prompt exceeds the estimated context budget"
+                ).http_exception()
             default_max_completion_tokens = int(context_size * 0.5)
             effective_max_completion_tokens = (
                 max_completion_override
@@ -535,6 +559,10 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                     request_data.max_completion_tokens
                     or default_max_completion_tokens
                 )
+            )
+            effective_max_completion_tokens = min(
+                effective_max_completion_tokens,
+                max(0, context_size - text_tokens - image_tokens - MAX_COMPLETION_SAFETY_MARGIN),
             )
 
             if streaming:
@@ -552,6 +580,8 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                     reset_after_request=reset_after_request
                 )
 
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Unexpected error in VLM chat completion: {e}", exc_info=True)
             return Error(
@@ -583,6 +613,7 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
 
         token_queue: asyncio.Queue = asyncio.Queue()
         _DONE_SENTINEL = object()
+        stream_ready = asyncio.get_running_loop().create_future()
 
         async def _inference_producer():
             """
@@ -635,7 +666,7 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                     image_bytes=image_bytes,
                     streaming=True,
                     max_tokens=default_max_completion_tokens,
-                    temperature=request_data.temperature or 0.7,
+                    temperature=request_data.temperature if request_data.temperature is not None else QUERY_CONST.DEFAULT_TEMPERATURE,
                     top_p=request_data.top_p or 0.9,
                     top_k=getattr(request_data, "top_k", None),
                     presence_penalty=request_data.presence_penalty or 0.0,
@@ -643,6 +674,8 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                     preserve_pipeline_state=preserve_pipeline_state,
                     reset_after_request=reset_after_request
                 ):
+                    if not stream_ready.done():
+                        stream_ready.set_result(None)
                     now = time.time()
                     if ttft_timestamp is None:
                         ttft_timestamp = now
@@ -955,6 +988,8 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                             "code": status_code
                         }
                     }
+                    if isinstance(e, ContextLengthExceededError):
+                        error_payload = {"error": e.error_detail()}
                     try:
                         token_queue.put_nowait(f"data: {json.dumps(error_payload)}\n\n")
                         token_queue.put_nowait("data: [DONE]\n\n")
@@ -1012,7 +1047,13 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                                 event_object.cancel_turn()
                             elif stream_outcome == "failure":
                                 logger.info(f"VLM Event {event_id}: Marking event as failed from inference producer")
-                                event_object.fail_turn(stream_failure or Exception("Stream aborted or failed"))
+                                if isinstance(stream_failure, ContextLengthExceededError):
+                                    event_object.reject_context_overflow(stream_failure)
+                                else:
+                                    event_object.fail_turn(
+                                        stream_failure or Exception("Stream aborted or failed"),
+                                        notify_completion=False,
+                                    )
                             elif getattr(event_object, "_is_tool_calling", False):
                                 logger.info(
                                     f"VLM Event {event_id}: Tool call response received; "
@@ -1055,9 +1096,20 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                     token_queue.put_nowait(_DONE_SENTINEL)
                 except Exception:
                     pass
+                if not stream_ready.done():
+                    if isinstance(stream_failure, ContextLengthExceededError):
+                        stream_ready.set_exception(stream_failure.http_exception())
+                    else:
+                        stream_ready.set_result(None)
 
         # Start the inference as a background task, completely isolated from network yielding
         producer_task = asyncio.create_task(_inference_producer())
+        try:
+            await stream_ready
+        except asyncio.CancelledError:
+            producer_task.cancel()
+            await asyncio.gather(producer_task, return_exceptions=True)
+            raise
 
         async def stream_generator():
             try:
@@ -1135,7 +1187,7 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                 image_bytes=image_bytes,
                 streaming=False,
                 max_tokens=default_max_completion_tokens,
-                temperature=request_data.temperature or 0.7,
+                temperature=request_data.temperature if request_data.temperature is not None else QUERY_CONST.DEFAULT_TEMPERATURE,
                 top_p=request_data.top_p or 0.9,
                 top_k=getattr(request_data, "top_k", None),
                 presence_penalty=request_data.presence_penalty or 0.0,
@@ -1283,6 +1335,15 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                     except Exception as cancel_err:
                         logger.error(f"VLM Event {event_id}: Error terminating handle on cancel: {cancel_err}")
             raise
+        except ContextLengthExceededError as e:
+            request_outcome = "context_rejected"
+            request_failure = e
+            if event_object:
+                event_object.reject_context_overflow(e)
+            raise e.http_exception()
+        except HTTPException:
+            request_outcome = "failure"
+            raise
         except Exception as e:
             if event_object and getattr(event_object, 'is_cancelled', False):
                 request_outcome = "cancelled"
@@ -1313,7 +1374,10 @@ class GenieWrapperCreateVLMChatCompletionIntegrated:
                             event_object.cancel_turn()
                         elif request_outcome == "failure":
                             logger.info(f"VLM Event {event_id}: Marking event as failed from non-streaming response")
-                            event_object.fail_turn(request_failure or Exception("VLM request failed"))
+                            event_object.fail_turn(
+                                request_failure or Exception("VLM request failed"),
+                                notify_completion=False,
+                            )
                         elif finish_reason == "tool_calls":
                             logger.info(
                                 f"VLM Event {event_id}: Tool call response received; "

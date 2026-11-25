@@ -12,6 +12,8 @@
 #include <cstdarg>
 
 namespace {
+std::atomic<std::atomic_bool*> activeContextRequest{nullptr};
+GenieLog_Level_t displayLogLevel = GENIE_LOG_LEVEL_INFO;
 struct ReasoningMarkerPair {
     std::string begin;
     std::string end;
@@ -134,8 +136,13 @@ static void customGenieLogCallback(
         buffer[0] = '\0';
     }
 
-    std::fprintf(stdout, "[GenIE-SDK] [%s] %s\n", levelStr, buffer);
-    std::fflush(stdout);
+    if (auto* exceeded = activeContextRequest.load()) {
+        if (isContextLengthExceeded(buffer)) exceeded->store(true);
+    }
+    if (level <= displayLogLevel) {
+        std::fprintf(stdout, "[GenIE-SDK] [%s] %s\n", levelStr, buffer);
+        std::fflush(stdout);
+    }
 }
 
 static GenieLog_Level_t parseGenieLogLevel(const char* levelStr) {
@@ -224,8 +231,11 @@ SamplerConfig::~SamplerConfig() {
 }
 
 Log::Log(GenieLog_Level_t logLevel) {
+    displayLogLevel = logLevel;
+    // Context rejection may be a WARN even when displayed logs use ERROR.
+    const auto callbackLevel = std::max(logLevel, GENIE_LOG_LEVEL_WARN);
     const int32_t status = GenieLog_create(
-        nullptr, customGenieLogCallback, logLevel, &m_handle);
+        nullptr, customGenieLogCallback, callbackLevel, &m_handle);
     if ((GENIE_STATUS_SUCCESS != status) || (!m_handle)) {
         throw std::runtime_error("Failed to create the log handle.");
     }
@@ -287,10 +297,14 @@ void Dialog::query(const std::string prompt, GenieDialog_SentenceCode_t sentencC
   void* userData) {
     const int32_t status =
         GenieDialog_query(m_handle, prompt.c_str(), sentencCode, queryCallback, userData);
+    auto* request = static_cast<QueryStruct*>(userData);
+    if (status == GENIE_STATUS_WARNING_CONTEXT_EXCEEDED ||
+        request->llmObj->contextExceeded.load()) {
+      throw std::runtime_error(contextLengthExceededMessage());
+    }
     if (GENIE_STATUS_WARNING_ABORTED == status) {
       std::cout << "Query Succesfully aborted" << std::endl;
-    } else if (GENIE_STATUS_SUCCESS != status &&
-               status != GENIE_STATUS_WARNING_CONTEXT_EXCEEDED) {
+    } else if (GENIE_STATUS_SUCCESS != status) {
       throw std::runtime_error("Failed to query.");
     }
 }
@@ -343,7 +357,7 @@ void Dialog::queryCallback(const char* responseStr,
     QueryStruct* qmtx = static_cast<QueryStruct*>(const_cast<void*>(userData));
 
     // Per-token callback: use lightweight TokenResponse if tokenCallback is set
-    if (responseStr) {
+    if (responseStr && !qmtx->llmObj->contextExceeded.load()) {
         std::string filtered = filterThinkBlocks(responseStr, qmtx);
         if (!filtered.empty()) {
             // Use TokenResponse for per-token streaming
@@ -366,18 +380,8 @@ void Dialog::queryCallback(const char* responseStr,
         qmtx->think_carry.clear();
         qmtx->active_think_end.clear();
 
-        // Send final token with finish_reason using TokenResponse
-        if (qmtx->llmObj && qmtx->llmObj->tokenCallback) {
-            std::unique_ptr<TokenResponse> token = std::make_unique<TokenResponse>();
-            strlcpy(token->id, qmtx->llmObj->id, sizeof(token->id));
-            strlcpy(token->model, qmtx->llmObj->modelSelected, sizeof(token->model));
-            token->content[0] = '\0';  // Empty content for final marker
-            strlcpy(token->finish_reason, "stop", sizeof(token->finish_reason));
-
-            qmtx->llmObj->tokenCallback(token.get());
-        } else {
-            std::cout << "WARNING: tokenCallback NOT registered, final token lost!" << std::endl;
-        }
+        // Defer the successful terminal token until GenieDialog_query returns
+        // and its status and context warnings have been checked.
     }
 }
 
@@ -416,20 +420,19 @@ LLMObject::LLMObject(std::string model, std::string config_path, std::string sam
 
 void LLMObject::resetDialog() {
     diag->reset();
+    conversation.clear();
 }
 
 void LLMObject::chat_completion_create () {
+    ActiveContextRequest active(activeContextRequest, contextExceeded);
     prompt = query->message.content;
 
-    //Check if Sampling Parameters are used
-    if (query->temperature != 1 || query->top_p != 1 || query->top_k > 0 ||
-        query->presence_penalty != 0.0 || query->frequency_penalty != 0.0){
+    // Apply the resolved request temperature, including explicit 0.0 and 1.0.
+    {
         SamplerConfig sc;
         diag->getSampler();
         sc.createSamplerConfig(sc_configPath);
-        if (query->temperature != 1) {
-            sc.setParam("temp", std::to_string(query->temperature));
-        }
+        sc.setParam("temp", std::to_string(query->temperature));
         if (query->top_p != 1) {
             sc.setParam("top-p", std::to_string(query->top_p));
         }
@@ -460,7 +463,25 @@ void LLMObject::chat_completion_create () {
     qmtx.think_carry.clear();
     qmtx.active_think_end.clear();
 
-    diag->query(prompt, GenieDialog_SentenceCode_t::GENIE_DIALOG_SENTENCE_COMPLETE, &qmtx);
+    try {
+        diag->query(prompt, GenieDialog_SentenceCode_t::GENIE_DIALOG_SENTENCE_COMPLETE, &qmtx);
+    } catch (...) {
+        conversation.pop_back();
+        throw;
+    }
+
+    if (contextExceeded.load()) {
+        conversation.pop_back();
+        throw std::runtime_error(contextLengthExceededMessage());
+    }
+
+    if (tokenCallback) {
+        TokenResponse token{};
+        strlcpy(token.id, id, sizeof(token.id));
+        strlcpy(token.model, modelSelected, sizeof(token.model));
+        strlcpy(token.finish_reason, "stop", sizeof(token.finish_reason));
+        tokenCallback(&token);
+    }
 
     qmtx.stream = nullptr;
     qmtx.llmObj = nullptr;

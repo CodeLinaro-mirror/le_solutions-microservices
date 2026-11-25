@@ -16,7 +16,10 @@ from typing import AsyncGenerator, Dict, Any, Optional, Tuple
 from pathlib import Path
 
 from openapi_server.impl.genie_wrapper.inference_process_manager import InferenceProcessManager
-from openapi_server.impl.genie_wrapper.inference_protocol import InferenceProtocol
+from openapi_server.impl.genie_wrapper.inference_protocol import (
+    ContextLengthExceededError,
+    InferenceProtocol,
+)
 from openapi_server.utils.common_utils import CommonUtils
 from openapi_server.impl.constant import SAMPLER_CONFIG_PATH
 from openapi_server.logger.logger_config import LoggerConfig
@@ -208,12 +211,17 @@ class VLMProcessManager(InferenceProcessManager):
             # native state, even when the successful path is preserving state
             # for a tool continuation.
             request_succeeded = False
+            context_rejected = False
             try:
                 async for token in self._execute_request_internal(event_id, execute_cmd):
                     yield token
                 request_succeeded = True
+            except ContextLengthExceededError:
+                context_rejected = True
+                await self._recover_context_overflow()
+                raise
             finally:
-                if reset_after_request or not request_succeeded:
+                if not context_rejected and (reset_after_request or not request_succeeded):
                     logger.info(
                         f"Event {event_id}: Resetting VLM pipeline after "
                         f"{'successful' if request_succeeded else 'failed'} request"
@@ -233,6 +241,7 @@ class VLMProcessManager(InferenceProcessManager):
         import json
         import queue
         import asyncio
+        import time
         from openapi_server.impl.genie_wrapper.inference_protocol import ResponseType
 
         # Create named pipe
@@ -255,10 +264,28 @@ class VLMProcessManager(InferenceProcessManager):
 
             def read_pipe():
                 try:
-                    with open(pipe_path, 'r') as pipe:
-                        for line in pipe:
+                    # A request can fail before opening its FIFO writer. A
+                    # nonblocking reader can still exit once event READY arrives.
+                    pipe_fd = os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK)
+                    buffered = b""
+                    try:
+                        while True:
                             try:
-                                data = json.loads(line.strip())
+                                chunk = os.read(pipe_fd, 65536)
+                            except BlockingIOError:
+                                chunk = b""
+                            if not chunk:
+                                if socket_done.is_set():
+                                    break
+                                time.sleep(0.01)
+                                continue
+                            buffered += chunk
+                            while b"\n" in buffered:
+                                line, buffered = buffered.split(b"\n", 1)
+                                try:
+                                    data = json.loads(line)
+                                except json.JSONDecodeError:
+                                    continue
                                 if data['type'] == 'token':
                                     token_queue.put(data['content'])
                                 elif data['type'] == 'done':
@@ -266,13 +293,13 @@ class VLMProcessManager(InferenceProcessManager):
                                     # to avoid BrokenPipeError in the subprocess callback.
                                     logger.debug(f"Event {event_id}: Pipe reported DONE")
                                 elif data['type'] == 'error':
-                                    token_queue.put(f"__ERROR__{data['message']}")
+                                    token_queue.put(InferenceProtocol.inference_error(data['message']))
                                     # Keep reading to EOF so the writer side can close cleanly.
-                            except json.JSONDecodeError:
-                                pass
+                    finally:
+                        os.close(pipe_fd)
                 except Exception as e:
                     logger.error(f"Event {event_id}: Error reading pipe: {e}")
-                    token_queue.put(f"__ERROR__{str(e)}")
+                    token_queue.put(InferenceProtocol.inference_error(str(e)))
                 finally:
                     pipe_done.set()
 
@@ -305,14 +332,16 @@ class VLMProcessManager(InferenceProcessManager):
                                     f"Event {event_id}: Ignoring stale ERROR for event {response_event_id}"
                                 )
                                 continue
+                            if response_event_id is None:
+                                continue
                             error_msg = response.get("message", "Unknown error")
-                            token_queue.put(f"__ERROR__{error_msg}")
-                            socket_done.set()
-                            break
+                            token_queue.put(InferenceProtocol.inference_error(error_msg))
+                            # ERROR is followed by event READY. Drain it before
+                            # a RESET reader is allowed to use the same socket.
                         # Ignore TOKEN/DONE over socket since we use pipe
                 except Exception as e:
                     logger.error(f"Event {event_id}: Error reading socket: {e}")
-                    token_queue.put(f"__ERROR__{str(e)}")
+                    token_queue.put(InferenceProtocol.inference_error(str(e)))
                     socket_done.set()
 
             pipe_thread = threading.Thread(
@@ -329,7 +358,9 @@ class VLMProcessManager(InferenceProcessManager):
             pipe_thread.start()
             socket_thread.start()
 
-            # Yield tokens from queue
+            # Save errors until both readers have finished. Reset must never
+            # compete with either the FIFO writer or the event socket reader.
+            pending_error = None
             while True:
                 try:
                     token = token_queue.get_nowait()
@@ -339,14 +370,18 @@ class VLMProcessManager(InferenceProcessManager):
                     await asyncio.sleep(0.01)
                     continue
 
-                if isinstance(token, str) and token.startswith("__ERROR__"):
-                    error_msg = token.replace("__ERROR__", "")
-                    raise RuntimeError(f"VLM subprocess error: {error_msg}")
+                if isinstance(token, Exception):
+                    if pending_error is None or isinstance(token, ContextLengthExceededError):
+                        pending_error = token
+                    continue
 
-                yield token
+                if pending_error is None:
+                    yield token
 
             pipe_thread.join(timeout=2.0)
             socket_thread.join(timeout=2.0)
+            if pending_error:
+                raise pending_error
 
         except Exception as e:
             logger.error(f"Event {event_id}: Error executing request: {e}", exc_info=True)

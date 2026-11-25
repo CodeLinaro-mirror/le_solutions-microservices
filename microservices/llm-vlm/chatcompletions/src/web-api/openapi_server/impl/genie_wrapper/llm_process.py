@@ -275,7 +275,7 @@ void llm_reset_object(LLMHandle handle);
             prompt = command["prompt"]
             streaming = command["streaming"]
             max_tokens = command.get("max_tokens", 1024)
-            temperature = command.get("temperature", 0.7)
+            temperature = CommonUtils.resolve_genie_temperature(command.get("temperature"))
             top_p = command.get("top_p", 0.9)
             top_k = command.get("top_k", -1)
             presence_penalty = command.get("presence_penalty", 0.0)
@@ -359,9 +359,11 @@ void llm_reset_object(LLMHandle handle);
         """Handle RESET command - reset LLM handle to clear KV cache."""
         command_id = command.get("command_id")
         try:
-            if self.llm_handle:
-                self.lib.llm_reset_object(self.llm_handle)
-                logger.info("LLM handle reset - KV cache cleared")
+            if not self.llm_handle or not self.lib:
+                raise RuntimeError("LLM not initialized")
+            if not self.lib.llm_reset_object_checked(self.llm_handle):
+                raise RuntimeError("Native LLM reset failed")
+            logger.info("LLM handle reset - KV cache cleared")
 
             response = InferenceProtocol.create_ready_response(command_id=command_id)
             self._send_response(response)

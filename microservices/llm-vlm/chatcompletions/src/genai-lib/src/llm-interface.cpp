@@ -11,6 +11,9 @@
 #include <cstdio>
 
 std::string llm_get_error_message(const std::string& error_str) {
+    if (isContextLengthExceeded(error_str)) {
+        return contextLengthExceededMessage();
+    }
     if (error_str.find("1002") != std::string::npos) {
         return "The system is not configured correctly to run AI models.";
     }
@@ -56,10 +59,15 @@ void llm_destroy_object(LLMHandle handle) {
 }
 
 void llm_reset_object(LLMHandle handle) {
+    llm_reset_object_checked(handle);
+}
+
+bool llm_reset_object_checked(LLMHandle handle) {
     if (handle) {
         try {
             LLMObject* obj = static_cast<LLMObject*>(handle);
             obj->resetDialog();
+            return true;
         } catch (const std::exception& e) {
             std::cerr << "[ERROR] Failed to reset LLM object: "
                       << e.what() << std::endl;
@@ -68,6 +76,7 @@ void llm_reset_object(LLMHandle handle) {
                       << std::endl;
         }
     }
+    return false;
 }
 
 void llm_chat_completion_create(LLMHandle handle, const Query* query,
@@ -81,6 +90,8 @@ void llm_chat_completion_create(LLMHandle handle, const Query* query,
             obj->chat_completion_create();
         } catch (const std::exception& e) {
             std::string err_msg = e.what();
+            if (static_cast<LLMObject*>(handle)->contextExceeded.load())
+                err_msg = contextLengthExceededMessage();
             std::cerr << "[ERROR] Failed to create chat completion: "
                       << err_msg << std::endl;
             if (token_cb) {

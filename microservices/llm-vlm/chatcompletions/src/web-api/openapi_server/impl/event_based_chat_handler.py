@@ -394,6 +394,10 @@ class EventBasedChatHandler:
                     new_messages=new_messages,
                     is_tool_continuation=False
                 )
+                event._context_request_snapshot = (
+                    previous_model, previous_system_prompt_content,
+                    previous_system_prompt_tokens,
+                )
 
                 if (
                     system_prompt_changed

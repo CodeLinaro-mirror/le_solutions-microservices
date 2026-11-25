@@ -142,6 +142,7 @@ class LLMObject
         char modelSelected[256];
 
         LLMTokenCallback tokenCallback = nullptr;
+        std::atomic_bool contextExceeded{false};
 
         void chat_completion_create ();
 

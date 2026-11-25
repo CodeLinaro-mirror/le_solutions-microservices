@@ -295,6 +295,7 @@ class ModelConfigManager:
         # Find all JSON files in the bundle
         json_files = glob.glob(os.path.join(bundle_path, "*.json"))
 
+        bundle_configs = {}
         for json_file in json_files:
             filename = os.path.basename(json_file)
 
@@ -319,6 +320,22 @@ class ModelConfigManager:
                     f"in {bundle_name}/{filename} for Genie Dialog API compatibility"
                 )
 
+            bundle_configs[filename] = data
+
+        # The text encoder and generator are separate files. A text-encoder
+        # context created by _apply_context_capping needs the model vocabulary
+        # size, which only the generator config declares.
+        generator_n_vocab = None
+        for data in bundle_configs.values():
+            if not isinstance(data, dict):
+                continue
+            for node_key in ("dialog", "text-generator", "text_generator", "textGenerator"):
+                node = data.get(node_key)
+                context = node.get("context") if isinstance(node, dict) else None
+                if isinstance(context, dict) and isinstance(context.get("n-vocab"), int):
+                    generator_n_vocab = context["n-vocab"]
+
+        for filename, data in bundle_configs.items():
             # NOTE: GenIE/qualla's sampler latches greedy mode at construction time when top-k == 1.
             # Runtime sampler updates via GenieSampler_applyConfig update temp/top-k/top-p, but do not
             # recompute the internal greedy flag. This means a model bundle with dialog.sampler.top-k=1
@@ -328,10 +345,10 @@ class ModelConfigManager:
             self._patch_dialog_sampler_config(data, bundle_name=bundle_name, filename=filename)
 
             # Apply context capping if configured
-            self._apply_context_capping(data, bundle_name, filename)
+            self._apply_context_capping(data, bundle_name, filename, generator_n_vocab=generator_n_vocab)
 
-            # Override QnnHtp polling behavior to false to prevent idle CPU usage in background service
-            self._patch_htp_polling_config(data, bundle_name, filename)
+            # Apply HTP settings to the runtime copy before Genie loads it.
+            self._patch_htp_backend_config(data, bundle_name, filename)
 
             # Update paths in the JSON data
             updated_data = self._update_paths(data, bundle_path, output_dir)
@@ -344,10 +361,13 @@ class ModelConfigManager:
         return output_dir
 
     @staticmethod
-    def _apply_context_capping(data: dict, bundle_name: str, filename: str) -> None:
+    def _apply_context_capping(
+        data: dict, bundle_name: str, filename: str, generator_n_vocab: Optional[int] = None
+    ) -> None:
         """
         Apply context size capping if GENAI_CONTEXT_CAPPING env var is set.
-        Updates dialog.context.size or context.size to be min(original, cap).
+        Updates dialog.context.size or context.size to be min(original, cap),
+        and gives a LUT text encoder without a context the capped size.
         """
         try:
             cap_str = os.getenv("GENAI_CONTEXT_CAPPING")
@@ -357,6 +377,9 @@ class ModelConfigManager:
             try:
                 cap_size = int(cap_str)
             except ValueError:
+                logger.warning(f"Invalid GENAI_CONTEXT_CAPPING value: {cap_str}")
+                return
+            if cap_size <= 0:
                 logger.warning(f"Invalid GENAI_CONTEXT_CAPPING value: {cap_str}")
                 return
 
@@ -376,6 +399,24 @@ class ModelConfigManager:
                                 f"{node_key}.context.size {original_size} -> {cap_size}"
                             )
 
+            # A LUT text encoder without a context does not inherit the
+            # generator's size; Genie defaults it to 1024. An embedding context
+            # must contain all five fields, so {"size": cap} is not accepted.
+            encoder = data.get("text-encoder")
+            if isinstance(encoder, dict) and encoder.get("type") == "lut" and encoder.get("context") is None:
+                encoder["context"] = {
+                    "ctx-size": cap_size,
+                    "version": 1,
+                    "n-vocab": generator_n_vocab or 32000,
+                    "embed-size": encoder.get("lut", {}).get("size", 1024),
+                    "pad-token": -1,
+                }
+                logger.warning(
+                    f"[CONTEXT OVERRIDE] GENAI_CONTEXT_CAPPING applied to "
+                    f"{bundle_name}/{filename}: "
+                    f"text-encoder.context.ctx-size 1024 (Genie default) -> {cap_size}"
+                )
+
             # Check for top-level context -> size (model_config.json)
             context = data.get("context")
             if isinstance(context, dict):
@@ -392,14 +433,15 @@ class ModelConfigManager:
             logger.warning(f"Error applying context capping: {e}")
 
     @staticmethod
-    def _patch_htp_polling_config(data: dict, bundle_name: str, filename: str) -> None:
+    def _patch_htp_backend_config(data: dict, bundle_name: str, filename: str) -> None:
         """
         Patch QnnHtp backend config to set 'poll: false'.
         This prevents worker threads from busy-waiting and consuming 100% CPU while idle.
         """
         try:
+            generator_keys = ("dialog", "text-generator", "text_generator", "textGenerator")
             # Check all known root node keys
-            for node_key in ("dialog", "text-generator", "text_generator", "textGenerator", "image-encoder", "imageEncoder", "lutEncoder", "text-encoder"):
+            for node_key in generator_keys + ("image-encoder", "imageEncoder", "lutEncoder", "text-encoder"):
                 node = data.get(node_key)
                 if isinstance(node, dict):
                     engine = node.get("engine")
@@ -407,15 +449,24 @@ class ModelConfigManager:
                         backend = engine.get("backend")
                         if isinstance(backend, dict):
                             # The key could be "QnnHtp" or "qnnHtp" depending on version
-                            qnn_htp = backend.get("QnnHtp") or backend.get("qnnHtp")
-                            if isinstance(qnn_htp, dict) and qnn_htp.get("poll") is True:
+                            qnn_htp = backend.get("QnnHtp", backend.get("qnnHtp"))
+                            if not isinstance(qnn_htp, dict):
+                                continue
+                            if qnn_htp.get("poll") is True:
                                 qnn_htp["poll"] = False
                                 logger.info(
                                     f"[CPU OPTIMIZATION] Patched QnnHtp polling config from true to false "
                                     f"in {bundle_name}/{filename} ({node_key}) to reduce idle CPU usage."
                                 )
+                            if node_key in generator_keys:
+                                qnn_htp["enable-graph-switching"] = True
+                                qnn_htp["mmap-budget"] = 40
+                                logger.info(
+                                    f"[HTP CONFIG OVERRIDE] Applied enable-graph-switching=true "
+                                    f"and mmap-budget=40 in {bundle_name}/{filename} ({node_key})."
+                                )
         except Exception as e:
-            logger.warning(f"Error patching HTP polling config in {bundle_name}/{filename}: {e}")
+            logger.warning(f"Error patching HTP backend config in {bundle_name}/{filename}: {e}")
 
     @staticmethod
     def _patch_dialog_sampler_config(data: dict, bundle_name: str, filename: str) -> None:
