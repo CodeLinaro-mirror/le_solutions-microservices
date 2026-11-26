@@ -9,12 +9,15 @@
 #include "tools/DateTimeTool.h"
 #include "tools/CalculatorTool.h"
 #include "qai_forge/QaiForge.h"
+#include <atomic>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -25,9 +28,56 @@ namespace {
 // signals, worker-DSP-leak-on-hard-kill). drogon::app().quit() is
 // async-signal-safe (sets a flag + writes to a wakeup eventfd/pipe).
 // ─────────────────────────────────────────────────────────────────────────────
+std::atomic<bool> g_termination_requested{false};
+
 void handleTerminationSignal(int /*signum*/) {
+    g_termination_requested.store(true);  // lock-free, async-signal-safe
     drogon::app().quit();
 }
+
+// quit() returns control to main() only after in-flight requests finish, so a
+// long request can outlast the container's stop grace period and get its worker
+// killed (leaking NPU buffers). After SIGTERM this watcher waits
+// GENAI_STOP_DRAIN_MS (default 10000), then aborts requests and stops the
+// workers via QaiForge::shutdown(force=true).
+class TerminationWatcher {
+public:
+    // Started after the privilege drop (no threads before it).
+    void start() { thread_ = std::thread([this] { run(); }); }
+    ~TerminationWatcher() { finish(); }
+    void finish() {
+        done_.store(true);
+        if (thread_.joinable()) thread_.join();
+    }
+    bool forcedShutdown() const { return forced_.load(); }
+
+private:
+    void run() {
+        using namespace std::chrono;
+        while (!done_.load() && !g_termination_requested.load()) {
+            std::this_thread::sleep_for(milliseconds(100));
+        }
+        if (done_.load()) return;
+        long drain_ms = 10000;
+        if (const char* env = std::getenv("GENAI_STOP_DRAIN_MS"); env && env[0] != '\0') {
+            char* end = nullptr;
+            const long parsed = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0' && parsed >= 0) drain_ms = parsed;
+        }
+        const auto deadline = steady_clock::now() + milliseconds(drain_ms);
+        while (!done_.load() && steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(milliseconds(100));
+        }
+        if (done_.load()) return;
+        std::cout << "[main] Stop drain window elapsed; aborting in-flight requests" << std::endl;
+        qai_forge::QaiForge::getInstance().shutdown(/*force=*/true);
+        forced_.store(true);
+    }
+
+    std::atomic<bool> done_{false};
+    std::atomic<bool> forced_{false};
+    std::thread thread_;
+};
 
 std::size_t parse_max_request_body_bytes() {
     constexpr std::size_t kMiB = 1024 * 1024;
@@ -64,12 +114,18 @@ int main() {
     // See handleTerminationSignal()'s comment above for the full rationale.
     ::signal(SIGTERM, handleTerminationSignal);
     ::signal(SIGINT, handleTerminationSignal);
+    TerminationWatcher termination_watcher;
 
     // Step 1: Drop privileges before any threads or sockets are opened.
     // Discovers host GIDs for DSP/DMA devices, sets 0666 permissions on them,
     // deploys the fastrpc DSP config, and drops from root to the models-dir owner.
     // Child processes (genai-inference-worker, MCP servers) will inherit these privileges.
     qai_forge::utils::drop_privileges_and_bind_devices();
+    termination_watcher.start();
+    // run() replaces the ::signal() handlers above with Drogon's own, so the
+    // watcher's flag has to be set through Drogon's hooks.
+    drogon::app().setTermSignalHandler([] { handleTerminationSignal(SIGTERM); });
+    drogon::app().setIntSignalHandler([] { handleTerminationSignal(SIGINT); });
 
     // Step 2: Read port from environment variable (default 9002)
     const char* port_env = std::getenv("RESPONSES_PORT");
@@ -188,7 +244,10 @@ int main() {
         .run();
 
     // Cleanup: stop scheduler infrastructure and disconnect MCP servers on shutdown.
-    qai_forge::QaiForge::getInstance().shutdown();
+    termination_watcher.finish();
+    if (!termination_watcher.forcedShutdown()) {
+        qai_forge::QaiForge::getInstance().shutdown();
+    }
     McpClientRegistry::getInstance().disconnectAll();
 
     return 0;

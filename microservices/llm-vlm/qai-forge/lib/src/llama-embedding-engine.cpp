@@ -5,6 +5,11 @@
 
 #include <llama.h>
 #include <ggml-backend.h>
+#ifdef QAI_FORGE_LLAMACPP_COMMON
+// common_memory_breakdown_rows()
+#include "common/fit.h"
+#endif
+#include <filesystem>
 #include <iostream>
 #ifdef QAI_FORGE_EMBEDDING_MTMD
 #include <mtmd.h>
@@ -176,6 +181,11 @@ void LlamaEmbeddingEngine::initialize(
             static_cast<uint32_t>(config.context_size);
         params.n_seq_max =
             static_cast<uint32_t>(kMaxSequences);
+        // One shared KV pool of context_size cells. Otherwise each sequence gets
+        // its own 256-cell stream: inputs over 256 tokens fail in find_slot and
+        // 64 x 256 cells are allocated regardless of context_size. embedText()
+        // already caps a batch at n_batch (= context_size) tokens.
+        params.kv_unified = true;
         params.n_threads = config.threads;
         params.n_threads_batch = config.threads;
 
@@ -213,6 +223,11 @@ void LlamaEmbeddingEngine::initialize(
             if (!vision_ || !mtmd_support_vision(vision_) || mtmd_decode_use_mrope(vision_)) {
                 throw std::runtime_error("Cannot initialize matching EmbeddingGemma 2 vision projector");
             }
+
+            // The memory breakdown omits the projector.
+            std::error_code size_ec;
+            const auto mmproj_size = std::filesystem::file_size(config.mmproj_path, size_ec);
+            mmproj_bytes_ = size_ec ? 0 : static_cast<std::size_t>(mmproj_size);
         }
 #endif
 
@@ -240,6 +255,72 @@ void LlamaEmbeddingEngine::unload() noexcept {
     model_ = nullptr;
     model_id_.clear();
     native_dimension_ = 0;
+    mmproj_bytes_ = 0;
+}
+
+LlamaEmbeddingEngine::MemoryUsage LlamaEmbeddingEngine::memoryUsage() const noexcept {
+    MemoryUsage usage;
+#ifdef QAI_FORGE_LLAMACPP_COMMON
+    if (!context_) {
+        return usage;
+    }
+    try {
+        for (const auto& row : common_memory_breakdown_rows(context_)) {
+            usage.model_bytes   += row.model;
+            usage.context_bytes += row.context;
+            usage.compute_bytes += row.compute;
+        }
+        usage.mmproj_bytes = mmproj_bytes_;
+        usage.valid = true;
+    } catch (...) {
+        usage = MemoryUsage{};
+    }
+#endif
+    return usage;
+}
+
+std::string LlamaEmbeddingEngine::sessionBudgetError(long limit_mb,
+                                                     bool host_buffer_mapped) const {
+#ifdef QAI_FORGE_LLAMACPP_COMMON
+    if (!context_ || limit_mb <= 0) {
+        return {};
+    }
+    constexpr std::size_t kMiB = 1024ull * 1024ull;
+    try {
+        struct Use { std::string name; std::size_t bytes = 0; };
+        std::vector<Use> sessions;
+        std::size_t host_model = 0;
+        for (const auto& row : common_memory_breakdown_rows(context_)) {
+            if (row.kind == common_memory_breakdown_row::DEVICE &&
+                row.name.rfind("HTP", 0) == 0) {
+                sessions.push_back({row.name, row.model + row.context + row.compute});
+            } else if (row.kind == common_memory_breakdown_row::HOST) {
+                host_model = row.model;
+            }
+        }
+        if (sessions.empty()) {
+            return {};
+        }
+        if (host_buffer_mapped) {
+            sessions.front().bytes += host_model;
+        }
+        const std::size_t limit = static_cast<std::size_t>(limit_mb) * kMiB;
+        for (const auto& s : sessions) {
+            if (s.bytes > limit) {
+                return "NPU session " + s.name + " would map " +
+                       std::to_string(s.bytes / kMiB) + " MiB, over the " +
+                       std::to_string(limit_mb) + " MiB per-session budget "
+                       "(GENAI_HEXAGON_SESSION_LIMIT_MB)";
+            }
+        }
+    } catch (...) {
+        // Accounting unavailable: do not block the load.
+    }
+#else
+    (void)limit_mb;
+    (void)host_buffer_mapped;
+#endif
+    return {};
 }
 
 bool LlamaEmbeddingEngine::isInitialized() const noexcept {
@@ -292,12 +373,20 @@ EmbeddingEngineResult LlamaEmbeddingEngine::embedText(
         sequences.push_back(std::move(tokens));
     }
 
-    if (total_tokens == 0 ||
-        total_tokens >
-            static_cast<std::size_t>(
-                llama_n_batch(context_))) {
+    if (total_tokens == 0) {
         throw std::invalid_argument(
-            "Embedding batch exceeds context capacity");
+            "Embedding input produced no tokens");
+    }
+    if (total_tokens >
+        static_cast<std::size_t>(llama_n_batch(context_))) {
+        // The inputs of one request share the context, so this limit is on
+        // the whole request, not per input.
+        throw std::invalid_argument(
+            "Embedding request has " + std::to_string(total_tokens) +
+            " tokens in total, which exceeds the model's limit of " +
+            std::to_string(llama_n_batch(context_)) +
+            " tokens per request (shared by all inputs); shorten the input"
+            " or send fewer inputs per request");
     }
 
     llama_memory_clear(

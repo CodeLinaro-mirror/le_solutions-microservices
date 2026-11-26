@@ -377,17 +377,26 @@ void InferenceWorkerManager::startWorker(
     sendMessage(init_cmd);
 
     // Wait for READY after INIT
+    bool worker_exits_by_itself = false;
     try {
         json init_ready = readMessage(60);
         if (init_ready.value("type", "") != ResponseType::READY) {
             std::string err = init_ready.value("message", "Unknown error");
+            // Deliberate refusal (e.g. over the NPU budget): no retry; the
+            // worker is already exiting, so don't kill it mid-teardown.
+            if (!init_ready.value("retryable", true)) {
+                worker_exits_by_itself = true;
+                throw NonRetryableLoadError("Worker INIT failed: " + err);
+            }
             throw std::runtime_error("Worker INIT failed: " + err);
         }
         if (ready_validator) {
             ready_validator(init_ready);
         }
     } catch (...) {
-        cleanupWorker(true);
+        // A refusing worker releases its NPU sessions on exit; SIGKILL would
+        // leave them allocated. Any other failure: kill.
+        cleanupWorker(!worker_exits_by_itself);
         throw;
     }
 
@@ -1322,6 +1331,12 @@ void InferenceWorkerManager::terminateWorker(bool force) {
     }
 
     std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (!force && worker_pid_ > 0 && sock_fd_ >= 0) {
+        // cleanupWorker(false) only waits, so ask the worker to exit first.
+        try {
+            sendMessage(InferenceProtocol::createShutdownCommand());
+        } catch (...) {}
+    }
     cleanupWorker(force);
 }
 

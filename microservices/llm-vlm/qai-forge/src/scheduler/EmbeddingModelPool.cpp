@@ -457,34 +457,20 @@ EmbeddingModelPool::routeOrCreateRuntimeLocked(
             queue_depth >= config_.max_queue_depth_per_model) {
             continue;
         }
-        // Embedding runtimes load lazily on their first job, so a replica
-        // that was just created (NotResident) or is mid-load (Loading) is
-        // neither Idle nor healthy yet. The routing policy only accepts
-        // Idle/Running+healthy replicas, which would make a burst of
-        // concurrent first requests grow a new replica (and a separate model
-        // load) per request up to max_replicas_per_model. A warming replica
-        // is a valid queue target -- its executor loads the model and then
-        // drains the queue -- so present it to the policy as ready.
-        // Failed/Stopped/Evicting replicas still go through the normal
-        // mapping and are skipped.
+        // Runtimes load lazily, so a NotResident/Loading replica is not yet
+        // Idle/healthy. Present it as ready (its executor loads, then drains the
+        // queue) so a burst of first requests doesn't grow a replica each.
         const ModelRuntimeState runtime_state = record.runtime->stateRelaxed();
         const bool warming = runtime_state == ModelRuntimeState::NotResident ||
                              runtime_state == ModelRuntimeState::Loading;
-        // A replica added by scale-out only serves traffic once it has
-        // loaded; routing to it while it warms up would just queue work
-        // behind the load the busy replica is meant to relieve.
+        // A scaled-out replica takes traffic only once loaded.
         if (record.scaled_out && warming) {
             continue;
         }
-        // Rank by the work this request would actually wait behind: jobs
-        // queued at its own priority or higher. A lower-priority backlog on
-        // a replica does not delay it, so it must not steer a high-priority
-        // request away. The full-queue check above stays on total depth.
+        // Rank by jobs queued at this priority or higher; lower-priority
+        // backlog doesn't delay this request.
         const size_t jobs_ahead = record.runtime->queueDepthAtOrAbove(priority);
-        // An embedding replica runs one batch at a time, so it has a single
-        // slot that is taken whenever it is running or has work queued. This
-        // lets the routing policy prefer a free replica and lets scale-out
-        // tell when the routed replica is saturated.
+        // One batch at a time: a single slot, taken while running or queued.
         const bool has_running = record.runtime->hasRunningJobRelaxed();
         const size_t slots_free = (has_running || queue_depth > 0) ? 0 : 1;
         candidates.push_back(RuntimeCandidate{
@@ -509,11 +495,8 @@ EmbeddingModelPool::routeOrCreateRuntimeLocked(
         }
     }
 
-    // Growing a replica still consumes a resident-runtime slot, so it must
-    // respect max_active_models the same way the first replica of a model
-    // does in reserve() — otherwise a hot model's replica growth can push
-    // the pool past its configured capacity. If no slot can be freed, fall
-    // through to the existing-replica fallback below instead of growing.
+    // A new replica uses a resident slot, so respect max_active_models as
+    // reserve() does; if none can be freed, fall back to an existing replica.
     if (replicas_it->second.size() < config_.max_replicas_per_model &&
         ensureCapacityLocked(model_id)) {
         replicas_it = replicas_by_model_.find(model_id);
@@ -769,6 +752,12 @@ long EmbeddingModelPool::availableMemoryMb() const {
 }
 
 long EmbeddingModelPool::modelMemoryMb(const std::string& model_id) const {
+    // Reported footprint of an already-loaded replica beats any estimate.
+    const int observed = ModelConfigManager::getInstance().getObservedMemoryMb(model_id);
+    if (observed > 0) {
+        return observed;
+    }
+
     const auto config =
         ModelConfigManager::getInstance().getModelConfig(model_id);
     if (!config) {

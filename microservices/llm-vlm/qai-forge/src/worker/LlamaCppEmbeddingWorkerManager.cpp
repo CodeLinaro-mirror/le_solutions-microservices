@@ -3,6 +3,8 @@
 
 #include "qai_forge/worker/LlamaCppEmbeddingWorkerManager.h"
 #include "qai_forge/InternalDTOs.h"
+#include "qai_forge/managers/ModelConfigManager.h"
+#include "qai_forge/utils/Logger.h"
 
 #include <stdexcept>
 #include <cstring>
@@ -45,8 +47,12 @@ json LlamaCppEmbeddingWorkerManager::executeEmbeddingRequest(
         }
         auto response = future.get();
         if (response.value("type", "") == "ERROR") {
+            // http_status 400 = caller error: INVALID_REQUEST (client 400, worker
+            // kept) rather than a 500 that restarts the worker.
+            const bool client_error = response.value("http_status", 500) == 400;
             throw GenAIException(
-                GenAIErrorCode::INFERENCE_FAILED,
+                client_error ? GenAIErrorCode::INVALID_REQUEST
+                             : GenAIErrorCode::INFERENCE_FAILED,
                 response.value("message", "Embedding inference failed"));
         }
         endCustomRequest();
@@ -124,7 +130,7 @@ void LlamaCppEmbeddingWorkerManager::ensureEmbeddingWorkerRunning(
     const auto expected_selector = options.contains("llamacpp")
         ? options.at("llamacpp").value("hexagon_devices", "") : std::string{};
     ensureWorkerRunning(model_id, model_path, "",
-        [this, expected_selector] (const json& ready) {
+        [this, expected_selector, model_id] (const json& ready) {
             if (!ready.value("embedding_mode", false) ||
                 ready.value("native_dimensions", 0) <= 0) {
                 throw std::runtime_error("Worker did not initialize embedding mode");
@@ -139,6 +145,22 @@ void LlamaCppEmbeddingWorkerManager::ensureEmbeddingWorkerRunning(
             }
 
             native_dimensions_ = ready.at("native_dimensions").get<int>();
+
+            // Real footprint, for admitting further replicas.
+            if (ready.contains("memory") && ready["memory"].is_object()) {
+                const json& memory = ready["memory"];
+                const int total_mb = memory.value("total_mb", 0);
+                if (total_mb > 0) {
+                    ModelConfigManager::getInstance().recordObservedMemoryMb(
+                        model_id, total_mb);
+                    LOG_INFO("[LlamaCppEmbeddingWorkerManager] Observed footprint: model="
+                             << model_id << " total=" << total_mb << "MiB (model="
+                             << memory.value("model_mb", 0) << " context="
+                             << memory.value("kv_mb", 0) << " compute="
+                             << memory.value("compute_mb", 0) << " mmproj="
+                             << memory.value("mmproj_mb", 0) << ")");
+                }
+            }
         });
 }
 

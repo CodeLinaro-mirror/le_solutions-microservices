@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <deque>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -275,21 +276,27 @@ void EmbeddingModelRuntime::executorLoop() {
             }
             setState(ModelRuntimeState::Idle);
         } catch (const GenAIException& error) {
-            // Same policy as PredictiveModelRuntime/ModelRuntime: only
-            // force-unload the worker when the error code says the backend
-            // may be corrupted. Client errors (e.g. INVALID_REQUEST) leave a
-            // loaded, healthy worker alone -- a forced kill skips graceful
-            // native-SDK teardown (Hexagon DSP session cleanup).
+            // As in ModelRuntime: force-unload only when the error may mean a
+            // corrupted backend; client errors keep the healthy worker (a
+            // forced kill skips Hexagon session cleanup).
             bool backend_loaded = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 backend_loaded = backend_started_ && backend_healthy_;
             }
-            LOG_ERROR("[EmbeddingModelRuntime] Embedding failed: model="
-                      << model_id_ << " replica=" << runtime_id_.replica_id
-                      << " request=" << job->job_id
-                      << " status=" << qai_forge::errors::httpStatusFor(error.code)
-                      << " error=" << error.message);
+            // 4xx is the caller's mistake: log as a warning, not an outage.
+            const int http_status = qai_forge::errors::httpStatusFor(error.code);
+            std::ostringstream failure;
+            failure << "[EmbeddingModelRuntime] Embedding failed: model="
+                    << model_id_ << " replica=" << runtime_id_.replica_id
+                    << " request=" << job->job_id
+                    << " status=" << http_status
+                    << " error=" << error.message;
+            if (http_status >= 500) {
+                LOG_ERROR(failure.str());
+            } else {
+                LOG_WARN(failure.str());
+            }
             LOG_DEBUG("[EmbeddingModelRuntime] trace model=" << model_id_
                       << " replica=" << runtime_id_.replica_id
                       << " request=" << job->job_id << " "

@@ -22,6 +22,14 @@
 #include <vector>
 #include <cstdint>
 #include <exception>
+#include <stdexcept>
+
+// A worker refused a load for a reason that cannot change between attempts
+// (e.g. over the NPU session budget); ModelRuntime skips the second attempt.
+class NonRetryableLoadError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // InferenceWorkerManager — Layer 3 (Process Management & IPC)

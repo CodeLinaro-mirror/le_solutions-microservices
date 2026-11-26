@@ -24,6 +24,17 @@ void guardedKvClear(llama_context* ctx) {
     }
 }
 
+// llama_decode / llama_process abort the whole worker (GGML_ASSERT) when a batch
+// exceeds n_batch, so refuse such a prompt as a normal invalid request instead.
+void checkBatchFits(llama_context* ctx, std::size_t n_tokens) {
+    const std::size_t limit = llama_n_batch(ctx);
+    if (n_tokens > limit) {
+        throw std::invalid_argument("decision prompt is " + std::to_string(n_tokens) +
+                                    " tokens, over the model's limit of " +
+                                    std::to_string(limit));
+    }
+}
+
 std::vector<uint8_t> mediaBytes(const std::vector<DecisionMediaRef>& refs,
                                 std::size_t index,
                                 const std::string& expected_kind) {
@@ -146,6 +157,7 @@ void runPlainBatch(llama_context* ctx,
     if (tokens.empty()) {
         throw std::runtime_error("unexpected layout of the decision prompt");
     }
+    checkBatchFits(ctx, tokens.size());
 
     llama_batch batch = llama_batch_init(static_cast<int32_t>(tokens.size()), 0, 1);
     const bool mark_every = plan.needsEmbd();
@@ -256,6 +268,8 @@ void runLabelFamilyMediaBatch(DecisionExecContext& exec,
     if (tok_res != 0) {
         throw std::invalid_argument("mtmd_tokenize failed (code " + std::to_string(tok_res) + ")");
     }
+    // Before encoding any media: the whole text + image/audio prompt is one batch.
+    checkBatchFits(exec.ctx, mtmd_helper_get_n_tokens(chunks.ptr.get()));
 
     llama_batch_ext* batch = llama_batch_ext_init(exec.ctx);
     llama_pos pos = 0;
@@ -316,6 +330,8 @@ void runOmniMediaBatch(DecisionExecContext& exec,
                         const DecisionReadPlan& plan,
                         long long& out_items) {
     std::unordered_set<std::size_t> marker_set(plan.markers.begin(), plan.markers.end());
+
+    checkBatchFits(exec.ctx, media.n_tokens + text_tokens.size());
 
     llama_batch_ext* batch = llama_batch_ext_init(exec.ctx);
     llama_pos pos = 0;

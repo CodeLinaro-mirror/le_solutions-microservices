@@ -218,6 +218,33 @@ git checkout -q FETCH_HEAD
 echo "Patching GGML_SCHED_MAX_SPLIT_INPUTS..."
 sed -i 's/GGML_SCHED_MAX_SPLIT_INPUTS [0-9]*/GGML_SCHED_MAX_SPLIT_INPUTS 256/' ggml/src/ggml-backend.cpp
 
+# Export a release hook via get_proc_address. ggml-hexagon never deletes its
+# registry, so session teardown never runs and each worker leaks ~17 MB of DSP
+# buffers until reboot (v73). The hook deletes the registry; workers call it
+# before exiting.
+echo "Patching ggml-hexagon: exporting the registry release hook..."
+HEX_CPP=ggml/src/ggml-hexagon/ggml-hexagon.cpp
+sed -i '/^static void \* ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char \* name) {$/i \
+// Destroys the registry and with it every session. ggml never does this by itself;\
+// call it once, when nothing uses the backend any more (process shutdown).\
+static void ggml_backend_hexagon_release_registry(ggml_backend_reg_t reg) {\
+    auto * hreg = static_cast<ggml_hexagon_registry *>(reg->context);\
+    reg->context = NULL;\
+    delete hreg;\
+}\
+' "${HEX_CPP}"
+sed -i '/ggml_backend_hexagon_get_proc_address(ggml_backend_reg_t reg, const char \* name) {$/,/^}$/ {
+/^    GGML_UNUSED(reg);$/a \
+    if (strcmp(name, "ggml_backend_hexagon_release") == 0) {\
+        return (void *) ggml_backend_hexagon_release_registry;\
+    }
+}' "${HEX_CPP}"
+# Fail the build loudly if the anchors moved and the patch did not apply.
+if [ "$(grep -c 'ggml_backend_hexagon_release_registry' "${HEX_CPP}")" -ne 2 ]; then
+    echo "ERROR: ggml-hexagon registry release patch did not apply" >&2
+    exit 1
+fi
+
 # Drop htp-v85 skel (#30854) — our pinned SDK (6.6.0.0) can't build it; we only target v73 anyway.
 sed -i '/^build_htp_skel(v85)$/d' ggml/src/ggml-hexagon/CMakeLists.txt
 
@@ -225,11 +252,16 @@ sed -i '/^build_htp_skel(v85)$/d' ggml/src/ggml-hexagon/CMakeLists.txt
 # Build llama.cpp with Hexagon backend
 # ─────────────────────────────────────────────────────────────────────────────
 echo "Building llama.cpp with Hexagon backend..."
+# GGML_NATIVE=OFF alone gives a baseline armv8-a CPU backend: no SDOT, so layers that stay
+# on the CPU (and the ARM Q4_0 repack kernels) run slowly. dotprod + fp16 are available on
+# every Cortex-A78 and newer core; override LLAMACPP_CPU_ARM_ARCH for older targets.
+LLAMACPP_CPU_ARM_ARCH="${LLAMACPP_CPU_ARM_ARCH:-armv8.2-a+dotprod+fp16}"
 cmake -S . -B build \
     ${LLAMACPP_CROSS_CMAKE_ARGS} \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_HEXAGON=ON \
     -DGGML_NATIVE=OFF \
+    -DGGML_CPU_ARM_ARCH="${LLAMACPP_CPU_ARM_ARCH}" \
     -DGGML_BACKEND_DL=OFF \
     -DBUILD_SHARED_LIBS=ON \
     -DLLAMA_BUILD_TESTS=OFF \

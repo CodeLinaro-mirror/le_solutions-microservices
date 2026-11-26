@@ -818,6 +818,7 @@ void ModelConfigManager::scanModelBundles() {
         default_model_id_ = new_default;
         current_generation_ = generation;
     }
+    restoreObservedMemory();
     LOG_INFO("[ModelConfigManager] Scan complete. " << models_.size()
              << " model(s) loaded in " << published_dir);
 }
@@ -2162,10 +2163,213 @@ bool ModelConfigManager::hasSharedEngine(const std::string& model_id) const {
     return (it != models_.end() && it->second) && it->second->shared_engine;
 }
 
+namespace {
+
+// Env settings that change what a worker allocates. Saved footprints and
+// auto-NGL results carry this key and are ignored when it differs.
+std::string llamaCppSettingsKey() {
+    static const char* const kNames[] = {
+        "GENAI_LLAMACPP_NGL",        "GENAI_LLAMACPP_N_UBATCH",
+        "GENAI_LLAMACPP_KV_QUANT",   "GENAI_LLAMACPP_KV_REUSE",
+        "GENAI_LLAMACPP_N_SEQ_MAX",  "GGML_HEXAGON_HOSTBUF",
+        "GENAI_HEXAGON_SESSION_LIMIT_MB", "GENAI_LLAMACPP_KV_OVERRIDES",
+    };
+    std::string key;
+    for (const char* name : kNames) {
+        const char* value = std::getenv(name);
+        key += name;
+        key += '=';
+        key += (value ? value : "");
+        key += ';';
+    }
+    return key;
+}
+
+}  // namespace
+
 int ModelConfigManager::getMemoryRequirementMb(const std::string& model_id) const {
     std::shared_lock lock(mutex_);
+    const auto observed = observed_memory_.find(model_id);
+    if (observed != observed_memory_.end() && observed->second.total_mb > 0 &&
+        observed->second.settings_key == llamaCppSettingsKey()) {
+        return observed->second.total_mb;
+    }
     auto it = models_.find(model_id);
     return (it != models_.end() && it->second) ? it->second->memory_requirement_mb : 4096;
+}
+
+void ModelConfigManager::recordObservedMemoryMb(const std::string& model_id, int memory_mb) {
+    if (model_id.empty() || memory_mb <= 0) {
+        return;
+    }
+    const std::string key = llamaCppSettingsKey();
+    std::unordered_map<std::string, ObservedMemory> snapshot;
+    {
+        std::unique_lock lock(mutex_);
+        ObservedMemory entry;
+        entry.total_mb = memory_mb;
+        entry.settings_key = key;
+        const auto it = models_.find(model_id);
+        if (it != models_.end() && it->second) {
+            entry.static_estimate_mb = it->second->memory_requirement_mb;
+            entry.context_size = it->second->context_size;
+        }
+        // Keep the cached auto-NGL result only if nothing it depends on changed.
+        const auto previous = observed_memory_.find(model_id);
+        if (previous != observed_memory_.end() && previous->second.settings_key == key &&
+            previous->second.static_estimate_mb == entry.static_estimate_mb &&
+            previous->second.context_size == entry.context_size) {
+            entry.gpu_layers = previous->second.gpu_layers;
+        }
+        observed_memory_[model_id] = entry;
+        snapshot = observed_memory_;
+    }
+    persistObservedMemory(snapshot);
+}
+
+int ModelConfigManager::getObservedMemoryMb(const std::string& model_id) const {
+    std::shared_lock lock(mutex_);
+    const auto it = observed_memory_.find(model_id);
+    return (it != observed_memory_.end() && it->second.settings_key == llamaCppSettingsKey())
+               ? it->second.total_mb : 0;
+}
+
+void ModelConfigManager::recordAutoGpuLayers(const std::string& model_id, int gpu_layers) {
+    if (model_id.empty() || gpu_layers <= 0) {
+        return;
+    }
+    const std::string key = llamaCppSettingsKey();
+    std::unordered_map<std::string, ObservedMemory> snapshot;
+    {
+        std::unique_lock lock(mutex_);
+        auto it = observed_memory_.find(model_id);
+        if (it == observed_memory_.end() || it->second.settings_key != key) {
+            return;  // recordObservedMemoryMb() runs first and creates the entry
+        }
+        if (it->second.gpu_layers == gpu_layers) {
+            return;  // already saved
+        }
+        it->second.gpu_layers = gpu_layers;
+        snapshot = observed_memory_;
+    }
+    persistObservedMemory(snapshot);
+}
+
+int ModelConfigManager::getCachedGpuLayers(const std::string& model_id) const {
+    std::shared_lock lock(mutex_);
+    const auto it = observed_memory_.find(model_id);
+    if (it == observed_memory_.end() || it->second.settings_key != llamaCppSettingsKey()) {
+        return 0;
+    }
+    return it->second.gpu_layers;
+}
+
+void ModelConfigManager::clearCachedGpuLayers(const std::string& model_id) {
+    std::unordered_map<std::string, ObservedMemory> snapshot;
+    {
+        std::unique_lock lock(mutex_);
+        const auto it = observed_memory_.find(model_id);
+        if (it == observed_memory_.end() || it->second.gpu_layers == 0) {
+            return;
+        }
+        it->second.gpu_layers = 0;
+        snapshot = observed_memory_;
+    }
+    persistObservedMemory(snapshot);
+}
+
+std::string ModelConfigManager::observedMemoryPath() const {
+    return (fs::path(models_dir_) / ".locks" / "qaiserve.observed_memory.json").string();
+}
+
+// Best effort: failures are logged and ignored.
+void ModelConfigManager::persistObservedMemory(
+    const std::unordered_map<std::string, ObservedMemory>& snapshot) const {
+    const fs::path path = observedMemoryPath();
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec) {
+        LOG_WARN("[ModelConfigManager] Cannot persist observed memory (" << path.string()
+                 << "): " << ec.message());
+        return;
+    }
+
+    json models = json::object();
+    for (const auto& [id, entry] : snapshot) {
+        models[id] = {
+            {"total_mb", entry.total_mb},
+            {"static_estimate_mb", entry.static_estimate_mb},
+            {"context_size", entry.context_size},
+            {"settings_key", entry.settings_key},
+            {"gpu_layers", entry.gpu_layers},
+        };
+    }
+    const json doc = {{"version", 1}, {"models", std::move(models)}};
+
+    // Temp file + rename: no torn file on crash.
+    const fs::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) {
+            LOG_WARN("[ModelConfigManager] Cannot write " << tmp.string());
+            return;
+        }
+        out << doc.dump(2);
+    }
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        LOG_WARN("[ModelConfigManager] Cannot replace " << path.string() << ": " << ec.message());
+        fs::remove(tmp, ec);
+    }
+}
+
+void ModelConfigManager::restoreObservedMemory() {
+    const fs::path path = observedMemoryPath();
+    std::error_code ec;
+    if (!fs::exists(path, ec)) {
+        return;
+    }
+
+    json doc;
+    try {
+        std::ifstream in(path);
+        in >> doc;
+    } catch (const std::exception& e) {
+        LOG_WARN("[ModelConfigManager] Ignoring unreadable " << path.string() << ": " << e.what());
+        return;
+    }
+    if (!doc.is_object() || !doc.contains("models") || !doc["models"].is_object()) {
+        return;
+    }
+
+    size_t restored = 0, stale = 0;
+    std::unique_lock lock(mutex_);
+    for (const auto& [id, value] : doc["models"].items()) {
+        const auto it = models_.find(id);
+        if (it == models_.end() || !it->second || !value.is_object()) {
+            continue;  // model no longer present
+        }
+        ObservedMemory entry;
+        entry.total_mb = value.value("total_mb", 0);
+        entry.static_estimate_mb = value.value("static_estimate_mb", 0);
+        entry.context_size = value.value("context_size", 0);
+        entry.settings_key = value.value("settings_key", std::string());
+        entry.gpu_layers = value.value("gpu_layers", 0);
+        // Reuse only if the model and settings match the measurement.
+        if (entry.total_mb <= 0 ||
+            entry.static_estimate_mb != it->second->memory_requirement_mb ||
+            entry.context_size != it->second->context_size ||
+            entry.settings_key != llamaCppSettingsKey()) {
+            ++stale;
+            continue;
+        }
+        observed_memory_[id] = entry;
+        ++restored;
+    }
+    if (restored > 0 || stale > 0) {
+        LOG_INFO("[ModelConfigManager] Observed memory: restored " << restored
+                 << " model(s) from " << path.string() << ", ignored " << stale << " stale");
+    }
 }
 
 bool ModelConfigManager::supportsVision(const std::string& model_id) const {

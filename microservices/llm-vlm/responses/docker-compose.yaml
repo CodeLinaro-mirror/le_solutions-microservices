@@ -58,7 +58,10 @@ services:
           memory: 8G
 
     stop_signal: SIGTERM
-    stop_grace_period: 20s
+    # A worker killed mid-request leaks its NPU buffers until reboot. On stop the
+    # server waits GENAI_STOP_DRAIN_MS (10 s), aborts requests, then waits up to
+    # GENAI_STOP_GRACE_MS (20 s) for workers to exit: keep this above 30 s.
+    stop_grace_period: 45s
 
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-ERROR}
@@ -100,6 +103,32 @@ services:
       #                                 KV memory grows as context_size x N
       # - GENAI_LLAMACPP_KV_REUSE=${GENAI_LLAMACPP_KV_REUSE:-}
       # - GENAI_LLAMACPP_N_SEQ_MAX=${GENAI_LLAMACPP_N_SEQ_MAX:-}
+
+      # llama.cpp only: q8_0 KV cache instead of f16 (~47% smaller). on|1|true = try
+      # q8_0; off (default) = f16. Falls back to f16 with a warning if the model or
+      # backend can't use it (needs flash attention, head size % 32).
+      - GENAI_LLAMACPP_KV_QUANT=${GENAI_LLAMACPP_KV_QUANT:-off}
+
+      # llama.cpp on Hexagon: keep models inside one NPU session's mapping budget.
+      # Don't use the ${VAR:-} form for GGML_HEXAGON_*: empty is not the same as unset.
+      #   GENAI_LLAMACPP_NGL=auto      as many layers on the NPU as the budget allows,
+      #                                measured per model at load. A number N offloads the
+      #                                LAST N-1 layers plus the output layer for every model.
+      #   GENAI_LLAMACPP_N_UBATCH=128  smaller compute buffers (default 512)
+      #   GGML_HEXAGON_HOSTBUF=0       keep CPU-assigned weights out of NPU-mapped memory
+      #   GGML_HEXAGON_OPBATCH=64      ops per NPU batch (default 2048). 64 avoided a mapping
+      #                                crash on long prompts and sped up small models' prefill
+      #   GENAI_HEXAGON_SESSION_LIMIT_MB=1900   reject a load over this per NPU session
+      #                                instead of crashing the worker (0 = off). Default
+      #                                measured on IQ9 (v73) only: calibrate per board.
+      # Optional: override model metadata (llama.cpp --override-kv syntax, comma-separated).
+      # Keys a model doesn't have are ignored. Example: use 3 of 4 experts per token on the
+      # LFM2.5-8B-A1B MoE (faster prefill/decode, check quality first):
+      #   - GENAI_LLAMACPP_KV_OVERRIDES=lfm2moe.expert_used_count=int:3
+      - GENAI_LLAMACPP_NGL=auto
+      - GENAI_LLAMACPP_N_UBATCH=128
+      - GGML_HEXAGON_HOSTBUF=0
+      - GGML_HEXAGON_OPBATCH=64
 
       # Unset so QnnTopologyProbe auto-detects this board's HTP topology;
       # set only to force a built-in preset (iq9|ventunoq) if auto-probing fails.

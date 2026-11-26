@@ -6,19 +6,24 @@
 #include "qai_forge/backend/BackendAdapter.h"
 #include "qai_forge/errors/ErrorCodeMapping.h"
 #include "qai_forge/managers/MetricsManager.h"
+#include "qai_forge/managers/ModelConfigManager.h"
 #include "qai_forge/orchestration/OrchestratorAdapter.h"
 #include "qai_forge/scheduler/PostTurnWorker.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/utils/RequestTrace.h"
 #include "qai_forge/utils/UseLock.h"
+#include "qai_forge/worker/InferenceWorkerManager.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace scheduler {
 
@@ -51,6 +56,81 @@ std::optional<float> computeTokensPerSecond(
         return (static_cast<float>(tokens_generated) / total_pipeline_latency_ms) * 1000.0f;
     }
     return std::nullopt;
+}
+
+// How long a forced stop waits for the worker to exit before killing it
+// (GENAI_STOP_GRACE_MS, default 20000, 0 = kill at once). A worker killed
+// mid-request cannot release its NPU sessions.
+std::chrono::milliseconds stopGracePeriod() {
+    long ms = 20000;
+    if (const char* env = std::getenv("GENAI_STOP_GRACE_MS"); env && env[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && parsed >= 0) {
+            ms = parsed;
+        }
+    }
+    return std::chrono::milliseconds(ms);
+}
+
+// How long a normal stop lets running requests finish before aborting them
+// (GENAI_STOP_DRAIN_MS, default 10000).
+std::chrono::milliseconds stopDrainPeriod() {
+    long ms = 10000;
+    if (const char* env = std::getenv("GENAI_STOP_DRAIN_MS"); env && env[0] != '\0') {
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && parsed >= 0) {
+            ms = parsed;
+        }
+    }
+    return std::chrono::milliseconds(ms);
+}
+
+// Stops a worker that has running jobs: abort their sessions, ask the worker
+// to exit and wait; it is killed only after the grace period.
+template <class Backend>
+void stopWorkerGracefully(Backend& backend,
+                          const std::vector<std::string>& session_ids,
+                          const std::string& model_id) {
+    const auto grace = stopGracePeriod();
+    if (grace.count() == 0) {
+        backend.terminateWorker(/*force=*/true);
+        return;
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread killer([&] {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!cv.wait_for(lock, grace, [&] { return done; })) {
+            LOG_WARN("[ModelRuntime] Worker did not exit within the stop grace period; "
+                     "killing it: model=" << model_id);
+            try {
+                backend.forceKillActiveWorker();
+            } catch (...) {
+            }
+        }
+    });
+
+    try {
+        for (const auto& session_id : session_ids) {
+            try {
+                backend.sendAbort(session_id);
+            } catch (...) {
+            }
+        }
+        backend.terminateWorker(/*force=*/false);
+    } catch (...) {
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        done = true;
+    }
+    cv.notify_all();
+    killer.join();
 }
 
 GenAIException stoppedError(const std::string& model_id) {
@@ -424,6 +504,7 @@ void ModelRuntime::stop(bool force) {
 
     ModelLoadCoordinator::LoadReservation pending_load_reservation;
     std::vector<std::string> running_job_ids;
+    std::vector<std::string> running_session_ids;
     bool post_turn_active = false;
     bool should_join = false;
     bool was_started = false;
@@ -446,6 +527,7 @@ void ModelRuntime::stop(bool force) {
                 running_job_ids.reserve(running_jobs_.size());
                 for (auto& entry : running_jobs_) {
                     running_job_ids.push_back(entry.first);
+                    running_session_ids.push_back(entry.second->session_id);
                     entry.second->cancel();
                 }
             }
@@ -463,10 +545,50 @@ void ModelRuntime::stop(bool force) {
         return;
     }
 
+    const bool llamacpp_runtime =
+        ModelConfigManager::getInstance().getRuntime(model_id_) == "llamacpp";
+
     if (force && (!running_job_ids.empty() || post_turn_active)) {
         try {
-            backend_->terminateWorker(/*force=*/true);
+            // Only the llama.cpp worker handles ABORT/SHUTDOWN mid-request;
+            // other runtimes keep the immediate kill.
+            if (llamacpp_runtime) {
+                stopWorkerGracefully(*backend_, running_session_ids, model_id_);
+            } else {
+                backend_->terminateWorker(/*force=*/true);
+            }
         } catch (...) {
+        }
+    } else if (!force && llamacpp_runtime) {
+        // A normal stop lets running requests finish for the drain window, then
+        // aborts them and stops the worker cleanly.
+        const auto deadline = std::chrono::steady_clock::now() + stopDrainPeriod();
+        std::vector<std::string> sessions;
+        bool expired = false;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (running_jobs_.empty()) {
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    for (auto& entry : running_jobs_) {
+                        sessions.push_back(entry.second->session_id);
+                        entry.second->cancel();
+                    }
+                    expired = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (expired) {
+            LOG_WARN("[ModelRuntime] Stop drain window expired with requests still running; "
+                     "aborting them: model=" << model_id_);
+            try {
+                stopWorkerGracefully(*backend_, sessions, model_id_);
+            } catch (...) {
+            }
         }
     }
 
@@ -687,7 +809,8 @@ void ModelRuntime::executorLoop() {
                 notifyStateChanges(loading_events);
 
                 auto handle_load_failure =
-                    [this, attempt, &reservation](const GenAIException& error) {
+                    [this, attempt, &reservation](const GenAIException& error,
+                                                  bool retryable = true) {
                         std::vector<ModelRuntimeState> eviction_events;
                         {
                             std::lock_guard<std::mutex> lock(mutex_);
@@ -713,7 +836,8 @@ void ModelRuntime::executorLoop() {
                         bool retry = false;
                         {
                             std::lock_guard<std::mutex> lock(mutex_);
-                            if (!stop_requested_ && attempt < kMaxLoadAttempts) {
+                            if (!stop_requested_ && retryable &&
+                                attempt < kMaxLoadAttempts) {
                                 retry = true;
                             } else if (!stop_requested_) {
                                 setStateLocked(
@@ -805,8 +929,11 @@ void ModelRuntime::executorLoop() {
                               << model_id_ << " attempt=" << attempt
                               << "/" << kMaxLoadAttempts
                               << " message=\"" << error.what() << "\"");
+                    // A deterministic refusal (over the NPU budget) is not retried.
+                    const bool retryable =
+                        dynamic_cast<const NonRetryableLoadError*>(&error) == nullptr;
                     if (!handle_load_failure(
-                            loadFailureError(model_id_, error))) {
+                            loadFailureError(model_id_, error), retryable)) {
                         break;
                     }
                 }

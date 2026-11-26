@@ -1388,6 +1388,12 @@ if(QAI_FORGE_BUILD_LLAMACPP AND QAI_FORGE_BUILD_WORKERS AND LLAMACPP_LLAMA_LIB A
         ${LLAMACPP_INCLUDE_PATH}
         ${LLAMACPP_INCLUDE_PATH}/ggml/include
     )
+    # libllama-common: common_memory_breakdown_rows() for the memory report and
+    # budget check. Optional; link before llama/ggml.
+    if(LLAMACPP_COMMON_LIB)
+        target_compile_definitions(llamacpp-embedding-worker PRIVATE QAI_FORGE_LLAMACPP_COMMON)
+        target_link_libraries(llamacpp-embedding-worker PRIVATE ${LLAMACPP_COMMON_LIB})
+    endif()
     target_link_libraries(llamacpp-embedding-worker PRIVATE
         ${LLAMACPP_LLAMA_LIB} ${LLAMACPP_GGML_LIB}
         nlohmann_json::nlohmann_json Threads::Threads

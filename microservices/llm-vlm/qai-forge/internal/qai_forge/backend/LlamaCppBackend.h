@@ -180,6 +180,8 @@ private:
 
     std::string current_model_id_;
     bool kv_reuse_ = false;
+    // The current load uses NGL=auto; the layer count the worker reports is cached.
+    bool ngl_auto_in_use_ = false;
     bool loaded_worker_supports_image_ = false;
     bool loaded_worker_supports_audio_ = false;
     std::unique_ptr<LlamaCppWorkerManager> worker_;

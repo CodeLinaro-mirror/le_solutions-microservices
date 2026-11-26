@@ -188,7 +188,19 @@ public:
     std::string getDefaultModelId() const;
     bool validateModel(const std::string& model_id) const;
     int getContextSize(const std::string& model_id) const;
+    // Memory to reserve for one more replica: the footprint a worker reported
+    // after load if known, else the static file-size estimate.
     int getMemoryRequirementMb(const std::string& model_id) const;
+    // Records the footprint a worker reported (ignored if <= 0).
+    void recordObservedMemoryMb(const std::string& model_id, int memory_mb);
+    // Observed footprint, or 0 if none yet.
+    int getObservedMemoryMb(const std::string& model_id) const;
+    // NGL=auto result for this model, persisted across restarts and valid only
+    // for the settings it was measured under. recordAutoGpuLayers needs
+    // recordObservedMemoryMb to have run first.
+    void recordAutoGpuLayers(const std::string& model_id, int gpu_layers);
+    int getCachedGpuLayers(const std::string& model_id) const;  // 0 = none
+    void clearCachedGpuLayers(const std::string& model_id);
     bool supportsVision(const std::string& model_id) const;
     bool supportsAudio(const std::string& model_id) const;
     bool supportsThinking(const std::string& model_id) const;
@@ -351,6 +363,21 @@ private:
     // ── State ──────────────────────────────────────────────────────────────────
     mutable std::shared_mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<const ModelConfig>> models_;
+    // model_id -> footprint reported by a worker. Survives rescans and is
+    // persisted to <models dir>/.locks/qaiserve.observed_memory.json; a restored
+    // entry is reused only while static_estimate_mb, context_size and the
+    // settings key still match.
+    struct ObservedMemory {
+        int total_mb = 0;
+        int static_estimate_mb = 0;
+        int context_size = 0;
+        std::string settings_key;  // llama.cpp env settings (llamaCppSettingsKey)
+        int gpu_layers = 0;        // NGL=auto result (999 = all), 0 = none
+    };
+    std::unordered_map<std::string, ObservedMemory> observed_memory_;
+    std::string observedMemoryPath() const;
+    void persistObservedMemory(const std::unordered_map<std::string, ObservedMemory>& snapshot) const;
+    void restoreObservedMemory();
     std::shared_ptr<const void> current_generation_;
     uint64_t next_generation_id_ = 1;
     std::string default_model_id_;

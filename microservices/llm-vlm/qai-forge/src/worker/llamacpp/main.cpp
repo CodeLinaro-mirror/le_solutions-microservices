@@ -55,7 +55,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <csignal>
+#include <atomic>
+#include <exception>
 #include <cerrno>
+#include <filesystem>
 #include <fstream>
 #include <thread>
 #include <algorithm>
@@ -79,6 +82,7 @@
 #include "common/chat.h"
 #include "common/log.h"
 #include "common/json.h"
+#include "common/fit.h"
 
 #include "KvSlots.h"
 
@@ -454,23 +458,29 @@ static json readMessage() {
 
 static void sendReady(const std::string& command_id = "",
                       bool supports_image = false,
-                      bool supports_audio = false) {
+                      bool supports_audio = false,
+                      const json& memory = json()) {
     json msg = {{"type", "READY"}};
     if (!command_id.empty()) msg["command_id"] = command_id;
     msg["supports_image"] = supports_image;
     msg["supports_audio"] = supports_audio;
+    // Optional: real footprint (buildMemoryReport) for replica admission.
+    if (memory.is_object() && !memory.empty()) msg["memory"] = memory;
     sendMessage(msg);
 }
 
 static void sendError(const std::string& event_id,
                       const std::string& message,
-                      const std::string& code = "") {
+                      const std::string& code = "",
+                      bool retryable = true) {
     json msg = {
         {"type", "ERROR"},
         {"event_id", event_id},
         {"message", message}
     };
     if (!code.empty()) msg["code"] = code;
+    // false: deterministic failure (e.g. over the NPU session budget).
+    if (!retryable) msg["retryable"] = false;
     sendMessage(msg);
 }
 
@@ -507,6 +517,20 @@ static void pumpSocket() {
             LOG_WARN("[LlamaCppWorker] Dropping malformed command while generating: " << e.what());
         }
     }
+}
+
+// Tokens per llama_decode call during prefill (GENAI_LLAMACPP_PREFILL_CHUNK,
+// default 512, 0 = whole prompt). ABORT/shutdown is polled between chunks.
+static size_t prefillChunkTokens() {
+    static const size_t value = [] {
+        const char* env = std::getenv("GENAI_LLAMACPP_PREFILL_CHUNK");
+        if (!env || env[0] == '\0') return static_cast<size_t>(512);
+        char* end = nullptr;
+        const long parsed = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || parsed < 0) return static_cast<size_t>(512);
+        return static_cast<size_t>(parsed);
+    }();
+    return value;
 }
 
 // Called once per decode step. Returns true when the running generation
@@ -555,6 +579,7 @@ struct LlamaCppSession {
     // request starts from a clean context on sequence 0, as before.
     bool kv_reuse = false;
     int  n_seq_max = 1;
+    std::string kv_cache_type = "f16"; // effective K/V cache type: "f16" or "q8_0"
     int  kv_checkpoints = 4;           // checkpoints kept per slot
     // GENAI_SESSION_IDLE_TIMEOUT_SECONDS: a session slot idle this long is
     // released (tokens, checkpoints, sequence KV). 0 disables.
@@ -578,10 +603,335 @@ struct LlamaCppSession {
 #endif
 
     bool loaded = false;
+    // Decision (non-causal) model: llama_decode needs n_ubatch >= prompt tokens,
+    // so the context uses n_ubatch = n_batch and ignores GENAI_LLAMACPP_N_UBATCH.
+    bool decision_model = false;
+    // Why loadModel() refused, when it is something the caller can act on
+    // (reported to the client in the load error instead of a generic message).
+    std::string load_error;
 
     // Initialized on first use; failures are retried rather than cached.
     std::unique_ptr<qai_forge::llamacpp_decision::DecisionTypeInfo> decision_type;
 };
+
+// Memory held after load (weights, KV, compute per device/host) from llama.cpp's
+// own breakdown, plus the mmproj file size, which the breakdown omits.
+// Empty object if the breakdown is unavailable.
+
+static json buildMemoryReport(const LlamaCppSession& sess) {
+    constexpr size_t kMiB = 1024ull * 1024ull;
+    const auto to_mb = [kMiB](size_t bytes) -> long {
+        return static_cast<long>((bytes + kMiB - 1) / kMiB);
+    };
+
+    json report = json::object();
+    if (!sess.ctx) return report;
+
+    try {
+        size_t model_bytes = 0, context_bytes = 0, compute_bytes = 0;
+        json rows = json::array();
+        for (const auto& row : common_memory_breakdown_rows(sess.ctx)) {
+            model_bytes   += row.model;
+            context_bytes += row.context;
+            compute_bytes += row.compute;
+            if (row.model + row.context + row.compute == 0) continue;
+            const char* kind =
+                row.kind == common_memory_breakdown_row::DEVICE ? "device" :
+                row.kind == common_memory_breakdown_row::HOST   ? "host"   : "buffer_type";
+            rows.push_back({
+                {"name", row.name},
+                {"kind", kind},
+                {"model_mb", to_mb(row.model)},
+                {"kv_mb", to_mb(row.context)},
+                {"compute_mb", to_mb(row.compute)},
+            });
+        }
+
+        size_t mmproj_bytes = 0;
+#ifdef QAI_FORGE_LLAMACPP_MTMD
+        if (sess.mtmd_ctx && !sess.mmproj_path.empty()) {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(sess.mmproj_path, ec);
+            if (!ec) mmproj_bytes = static_cast<size_t>(size);
+        }
+#endif
+
+        report = {
+            {"model_mb", to_mb(model_bytes)},
+            {"kv_mb", to_mb(context_bytes)},
+            {"compute_mb", to_mb(compute_bytes)},
+            {"mmproj_mb", to_mb(mmproj_bytes)},
+            {"total_mb", to_mb(model_bytes + context_bytes + compute_bytes + mmproj_bytes)},
+            {"n_ctx", static_cast<long>(llama_n_ctx(sess.ctx))},
+            {"n_seq_max", sess.n_seq_max},
+            {"kv_type", sess.kv_cache_type},
+            {"n_gpu_layers", sess.n_gpu_layers},
+            {"rows", std::move(rows)},
+        };
+    } catch (const std::exception& e) {
+        LOG_WARN("[LlamaCppWorker] Memory report unavailable: " << e.what());
+        return json::object();
+    }
+    return report;
+}
+
+// Refuse a load that one NPU session cannot map. A failed fastrpc mapping aborts
+// the worker during the first decode and leaves DSP-side buffers allocated until
+// reboot, so the per-session total (weights + KV + compute, plus host-buffer
+// weights when GGML_HEXAGON_HOSTBUF is on) is checked right after the context
+// exists and the load fails cleanly instead.
+
+// Per-session budget in MiB (GENAI_HEXAGON_SESSION_LIMIT_MB, 0 = off). The 1900
+// default is measured on IQ9 (Hexagon v73) only: 1780 MiB mapped, 2170 MiB
+// crashed. Calibrate per board; llama.cpp's own VA limit is higher than what
+// fastrpc actually allows.
+static long hexagonSessionLimitMb() {
+    constexpr long kDefaultLimitMb = 1900;
+    if (const char* env = std::getenv("GENAI_HEXAGON_SESSION_LIMIT_MB"); env && env[0] != '\0') {
+        char* end = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || value < 0) {
+            LOG_WARN("[LlamaCppWorker] GENAI_HEXAGON_SESSION_LIMIT_MB='" << env
+                     << "' is not a non-negative integer; using " << kDefaultLimitMb);
+            return kDefaultLimitMb;
+        }
+        return value;
+    }
+    return kDefaultLimitMb;
+}
+
+struct HexagonBudgetVerdict {
+    bool ok = true;
+    std::string error;  // first offending session, ready to show to the caller
+};
+
+// Compares each NPU session's weights + KV + compute (from llama.cpp's own
+// memory breakdown) with the budget. Works on a real context and on a
+// no_alloc probe alike. Rows without a Hexagon device give an ok verdict.
+static HexagonBudgetVerdict evaluateHexagonBudget(
+        const std::vector<common_memory_breakdown_row>& rows, long limit_mb, bool log_sessions) {
+    constexpr size_t kMiB = 1024ull * 1024ull;
+    HexagonBudgetVerdict verdict;
+    if (limit_mb == 0) return verdict;  // check disabled
+
+    const char* hostbuf_env = std::getenv("GGML_HEXAGON_HOSTBUF");
+    const bool hostbuf = !(hostbuf_env && hostbuf_env[0] != '\0' && std::atoi(hostbuf_env) == 0);
+
+    struct SessionUse { std::string name; size_t model = 0, kv = 0, compute = 0; };
+    std::vector<SessionUse> sessions;
+    size_t host_model = 0;
+    for (const auto& row : rows) {
+        if (row.kind == common_memory_breakdown_row::DEVICE && row.name.rfind("HTP", 0) == 0) {
+            sessions.push_back({row.name, row.model, row.context, row.compute});
+        } else if (row.kind == common_memory_breakdown_row::HOST) {
+            host_model = row.model;
+        }
+    }
+    if (sessions.empty()) return verdict;  // no Hexagon device in use
+
+    // CPU-assigned weights live in a host buffer mapped through the first session.
+    if (hostbuf) sessions.front().model += host_model;
+
+    const size_t limit_bytes = static_cast<size_t>(limit_mb) * kMiB;
+    for (const auto& s : sessions) {
+        const size_t total = s.model + s.kv + s.compute;
+        if (log_sessions) {
+            LOG_INFO("[LlamaCppWorker] Hexagon session " << s.name << ": " << (total / kMiB)
+                     << " MiB mapped (weights " << (s.model / kMiB) << ", KV " << (s.kv / kMiB)
+                     << ", compute " << (s.compute / kMiB) << "), budget " << limit_mb << " MiB"
+                     << (std::getenv("GENAI_HEXAGON_SESSION_LIMIT_MB") ? " (configured)"
+                                                                        : " (default, measured on IQ9/v73 only)"));
+        }
+        if (total <= limit_bytes) continue;
+        verdict.ok = false;
+        if (verdict.error.empty()) {
+            verdict.error =
+                "NPU session " + s.name + " would map " + std::to_string(total / kMiB) +
+                " MiB (weights " + std::to_string(s.model / kMiB) + ", KV " +
+                std::to_string(s.kv / kMiB) + ", compute " + std::to_string(s.compute / kMiB) +
+                "), over the " + std::to_string(limit_mb) +
+                " MiB per-session budget. Lower GENAI_LLAMACPP_NGL (or set it to auto), set "
+                "GENAI_LLAMACPP_N_UBATCH (e.g. 128) or GGML_HEXAGON_HOSTBUF=0, or use a "
+                "smaller quantization.";
+        }
+    }
+    return verdict;
+}
+
+static bool checkHexagonSessionBudget(LlamaCppSession& sess) {
+    const long limit_mb = hexagonSessionLimitMb();
+    if (limit_mb == 0 || !sess.ctx) return true;  // check disabled
+
+    try {
+        const HexagonBudgetVerdict verdict =
+            evaluateHexagonBudget(common_memory_breakdown_rows(sess.ctx), limit_mb, true);
+        if (!verdict.ok) {
+            if (sess.load_error.empty()) sess.load_error = verdict.error;
+            LOG_ERROR("[LlamaCppWorker] " << verdict.error << " Loading it would make the NPU "
+                      "mapping fail and abort the worker. Raise GENAI_HEXAGON_SESSION_LIMIT_MB "
+                      "only if this configuration is known to work (0 disables the check).");
+        }
+        return verdict.ok;
+    } catch (const std::exception& e) {
+        LOG_WARN("[LlamaCppWorker] Hexagon session budget check skipped: " << e.what());
+        return true;
+    }
+}
+
+// Context parameters shared by the real context and the auto-NGL probes, so a
+// probe measures what the load will allocate.
+
+static int workerThreadCount() {
+    // All cores: GGML_DEFAULT_N_THREADS (4) leaves some idle.
+    const unsigned int hw_threads = std::thread::hardware_concurrency();
+    return hw_threads > 0 ? static_cast<int>(hw_threads) : 4;
+}
+
+// GENAI_LLAMACPP_KV_QUANT=on|1|true requests a q8_0 KV cache (~47% smaller than
+// f16). It needs flash attention and head size % 32; if context creation fails
+// the caller falls back to f16. Anything else keeps f16.
+static bool kvQuantRequestedFromEnv(bool log) {
+    const char* env = std::getenv("GENAI_LLAMACPP_KV_QUANT");
+    if (!env || env[0] == '\0') return false;
+    const std::string value(env);
+    const bool on = value == "on" || value == "1" || value == "true";
+    if (log && !on && value != "off" && value != "0" && value != "false") {
+        LOG_WARN("[LlamaCppWorker] GENAI_LLAMACPP_KV_QUANT='" << value
+                 << "' is not on/off; using the f16 KV cache");
+    }
+    return on;
+}
+
+static llama_context_params makeContextParams(
+        const LlamaCppSession& sess, int n_seq, bool quantized_kv, bool log) {
+    llama_context_params p = llama_context_default_params();
+    // context_size is the per-sequence capacity; the context holds n_seq_max
+    // sequences. n_batch covers one full prompt.
+    p.n_ctx     = sess.context_size * n_seq;
+    p.n_seq_max = n_seq;
+    p.n_batch   = sess.context_size;
+    p.n_threads       = workerThreadCount();
+    p.n_threads_batch = p.n_threads;
+
+    // GENAI_LLAMACPP_N_UBATCH (default 512): compute buffers scale with it, so a
+    // smaller value shrinks the NPU memory a session maps, at some prefill cost.
+    // Not for decision models: non-causal attention decodes the whole prompt in
+    // one ubatch (llama-context.cpp asserts n_ubatch >= n_tokens, aborting the worker).
+    if (sess.decision_model) {
+        p.n_ubatch = p.n_batch;
+    } else if (const char* env = std::getenv("GENAI_LLAMACPP_N_UBATCH"); env && env[0] != '\0') {
+        char* end = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || value < 1) {
+            if (log) {
+                LOG_WARN("[LlamaCppWorker] GENAI_LLAMACPP_N_UBATCH='" << env
+                         << "' is not a positive integer; keeping the default");
+            }
+        } else {
+            p.n_ubatch = static_cast<uint32_t>(std::min<long>(value, sess.context_size));
+            if (log) {
+                LOG_INFO("[LlamaCppWorker] n_ubatch=" << p.n_ubatch << " (GENAI_LLAMACPP_N_UBATCH)");
+            }
+        }
+    }
+    if (quantized_kv) {
+        p.type_k = GGML_TYPE_Q8_0;
+        p.type_v = GGML_TYPE_Q8_0;
+    }
+    return p;
+}
+
+// GENAI_LLAMACPP_NGL=auto: the largest n_gpu_layers whose NPU sessions all fit the
+// budget. Probes use no_alloc (metadata only, nothing mapped): first all layers,
+// then a binary search over [0, n_layer] (NPU memory grows with layer count).
+// Returns n_gpu_layers (999 = all), or -1 if probing failed; the caller then
+// keeps its configured value and the post-load budget check still applies.
+
+static int chooseAutoGpuLayers(const LlamaCppSession& sess, const llama_model_params& base_params) {
+    const long limit_mb = hexagonSessionLimitMb();
+    if (limit_mb == 0) {
+        LOG_WARN("[LlamaCppWorker] NGL=auto needs the session budget "
+                 "(GENAI_HEXAGON_SESSION_LIMIT_MB=0 disables it); offloading everything");
+        return -1;
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    const bool want_quant = kvQuantRequestedFromEnv(false);
+    int probes = 0;
+    int n_layer = 0;
+
+    try {
+        const auto fits = [&](int ngl) -> bool {
+            ++probes;
+            llama_model_params mp = base_params;
+            mp.n_gpu_layers = ngl;
+            mp.no_alloc  = true;
+            mp.load_mode = LLAMA_LOAD_MODE_NONE;
+            llama_model* model = llama_model_load_from_file(sess.model_path.c_str(), mp);
+            if (!model) throw std::runtime_error("model metadata could not be loaded");
+            n_layer = llama_model_n_layer(model);
+
+            // Same q8_0 -> f16 fallback as the real load.
+            llama_context* ctx = nullptr;
+            if (want_quant) {
+                ctx = llama_init_from_model(
+                    model, makeContextParams(sess, sess.n_seq_max, true, false));
+            }
+            if (!ctx) {
+                ctx = llama_init_from_model(
+                    model, makeContextParams(sess, sess.n_seq_max, false, false));
+            }
+            std::vector<common_memory_breakdown_row> rows;
+            const bool measured = ctx != nullptr;
+            if (ctx) {
+                rows = common_memory_breakdown_rows(ctx);
+                llama_free(ctx);
+            }
+            llama_model_free(model);
+            if (!measured) throw std::runtime_error("context could not be sized");
+            return evaluateHexagonBudget(rows, limit_mb, false).ok;
+        };
+
+        int chosen = 999;  // everything
+        if (!fits(chosen)) {
+            int lo = 0, hi = n_layer;  // 0 (CPU only) always fits; n_layer+1 just failed
+            while (lo < hi) {
+                const int mid = (lo + hi + 1) / 2;
+                if (fits(mid)) lo = mid; else hi = mid - 1;
+            }
+            chosen = lo;
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        LOG_INFO("[LlamaCppWorker] Auto NGL: n_gpu_layers="
+                 << (chosen == 999 ? std::string("all") : std::to_string(chosen))
+                 << " of " << (n_layer + 1) << " (" << probes << " probe(s), " << ms << " ms)");
+        return chosen;
+    } catch (const std::exception& e) {
+        LOG_WARN("[LlamaCppWorker] Auto NGL probe failed after " << probes << " probe(s): "
+                 << e.what() << "; offloading everything (the budget check still applies)");
+        return -1;
+    }
+}
+
+// ggml-hexagon never deletes its registry, so session teardown never runs and
+// each worker leaks ~17 MB of DSP buffers until reboot. The llama.cpp build is
+// patched (build-llamacpp-hexagon.sh) to export a release hook; call it once,
+// after the last llama object is freed. No-op if the hook is absent.
+
+static void releaseHexagonSessions() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("HTP");
+    if (!reg) return;
+    using release_fn = void (*)(ggml_backend_reg_t);
+    const auto release = reinterpret_cast<release_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_release"));
+    if (!release) {
+        LOG_DEBUG("[LlamaCppWorker] Hexagon release hook not available in this llama.cpp build");
+        return;
+    }
+    LOG_INFO("[LlamaCppWorker] Releasing Hexagon sessions");
+    release(reg);
+}
 
 static bool sessionSupportsImage(const LlamaCppSession& sess) {
 #ifdef QAI_FORGE_LLAMACPP_MTMD
@@ -599,6 +949,33 @@ static bool sessionSupportsAudio(const LlamaCppSession& sess) {
     (void)sess;
     return false;
 #endif
+}
+
+// Best-effort session release on an abnormal death (uncaught exception, abort).
+// SIGKILL cannot be caught and still leaks. Runs once, under an 8 s alarm so a
+// broken session cannot keep the process alive.
+static std::atomic<bool> g_crash_release_started{false};
+
+static void releaseOnCrash(const char* why) {
+    if (g_crash_release_started.exchange(true)) return;
+    ::alarm(8);  // SIGALRM's default action ends the process if the release hangs
+    LOG_ERROR("[LlamaCppWorker] Abnormal exit (" << why << "): releasing Hexagon sessions");
+    releaseHexagonSessions();
+}
+
+static void crashSignalHandler(int sig) {
+    releaseOnCrash(sig == SIGSEGV ? "SIGSEGV" : "SIGABRT");
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
+static void installCrashRelease() {
+    std::set_terminate([] {
+        releaseOnCrash("uncaught exception");
+        std::abort();
+    });
+    ::signal(SIGABRT, crashSignalHandler);
+    ::signal(SIGSEGV, crashSignalHandler);
 }
 
 // Batch with explicit sequence and positions (llama_batch_get_one is fixed to
@@ -673,6 +1050,9 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
     sess.mmproj_path  = cfg.value("mmproj_path", "");
     sess.context_size = cfg.value("context_size", 4096);
     sess.n_gpu_layers  = cfg.value("n_gpu_layers", 0);
+    sess.decision_model = cfg.value("decision_model", false);
+    // NGL=auto: measured by chooseAutoGpuLayers; n_gpu_layers is the fallback.
+    const bool ngl_auto = cfg.value("n_gpu_layers_auto", false);
     sess.clip_npu        = cfg.value("clip_npu", false);
     sess.flash_attn_type = cfg.value("flash_attn_type", std::string("disabled"));
     const int kv_sessions = std::clamp(cfg.value("kv_sessions", 0), 0, 16);
@@ -728,6 +1108,41 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
         model_params.tensor_split = tensor_split_buf.data();
     }
 
+    // GENAI_LLAMACPP_KV_OVERRIDES (forwarded in the sidecar): llama.cpp --override-kv
+    // syntax, e.g. "lfm2moe.expert_used_count=int:3". The array must outlive the model
+    // load (the auto-NGL probes use it too) and end with an empty key.
+    std::vector<llama_model_kv_override> kv_overrides;
+    {
+        const std::string kv_text = cfg.value("kv_overrides", std::string());
+        size_t start = 0;
+        while (start <= kv_text.size() && !kv_text.empty()) {
+            size_t end = kv_text.find(',', start);
+            if (end == std::string::npos) end = kv_text.size();
+            const std::string item = kv_text.substr(start, end - start);
+            if (!item.empty() && !string_parse_kv_override(item.c_str(), kv_overrides)) {
+                sess.load_error = "invalid GENAI_LLAMACPP_KV_OVERRIDES entry '" + item +
+                                  "' (expected KEY=TYPE:VALUE, TYPE is int|float|bool|str)";
+                LOG_ERROR("[LlamaCppWorker] " << sess.load_error);
+                return false;
+            }
+            start = end + 1;
+        }
+    }
+    if (!kv_overrides.empty()) {
+        LOG_INFO("[LlamaCppWorker] KV overrides applied: " << cfg.value("kv_overrides", std::string()));
+        kv_overrides.emplace_back();
+        kv_overrides.back().key[0] = 0;
+        model_params.kv_overrides = kv_overrides.data();
+    }
+
+    if (ngl_auto) {
+        const int chosen = chooseAutoGpuLayers(sess, model_params);
+        if (chosen >= 0) {
+            sess.n_gpu_layers = chosen;
+            model_params.n_gpu_layers = chosen;
+        }
+    }
+
     sess.model = llama_model_load_from_file(sess.model_path.c_str(), model_params);
     if (!sess.model) {
         LOG_ERROR("[LlamaCppWorker] Failed to load model: " << sess.model_path);
@@ -736,24 +1151,66 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
 
     sess.vocab = llama_model_get_vocab(sess.model);
 
-    // GGML_DEFAULT_N_THREADS (4) leaves cores idle on multi-core boards —
-    // use all detected cores for CPU-side work (sampling, any op the NPU
-    // backend doesn't cover, and the CLIP encoder's own CPU fallback).
-    const unsigned int hw_threads = std::thread::hardware_concurrency();
-    const int n_threads = hw_threads > 0 ? static_cast<int>(hw_threads) : 4;
+    const int n_threads = workerThreadCount();
 
-    llama_context_params ctx_params = llama_context_default_params();
-    // context_size is the per-sequence capacity; the context holds n_seq_max
-    // sequences. n_batch covers one full prompt.
+    llama_context_params ctx_params = makeContextParams(sess, sess.n_seq_max, false, true);
+    const bool kv_quant_requested = kvQuantRequestedFromEnv(true);
+
+    const auto create_context = [&](int n_seq, bool quantized) -> llama_context* {
+        return llama_init_from_model(
+            sess.model, makeContextParams(sess, n_seq, quantized, false));
+    };
+
+    // KV is allocated up front for context_size x n_seq_max, so a large
+    // n_seq_max can fail context creation (null context). At each size try q8_0
+    // (if requested) then f16, then halve n_seq_max rather than fail the load.
+    // The context size is never reduced silently.
+    const int requested_n_seq_max = sess.n_seq_max;
+    bool kv_quant_active = false;
+    int n_seq = sess.n_seq_max;
+    while (true) {
+        if (kv_quant_requested) {
+            sess.ctx = create_context(n_seq, /*quantized=*/true);
+            if (sess.ctx) {
+                kv_quant_active = true;
+                break;
+            }
+        }
+        sess.ctx = create_context(n_seq, /*quantized=*/false);
+        if (sess.ctx || n_seq <= 1) {
+            break;
+        }
+        const int reduced = std::max(1, n_seq / 2);
+        LOG_WARN("[LlamaCppWorker] Context creation failed with n_seq_max=" << n_seq
+                 << "; retrying with n_seq_max=" << reduced);
+        n_seq = reduced;
+    }
+    if (n_seq != sess.n_seq_max) {
+        sess.n_seq_max = n_seq;
+        sess.slots = llamacpp_kv::SlotTable(static_cast<size_t>(n_seq));
+    }
     ctx_params.n_ctx     = sess.context_size * sess.n_seq_max;
     ctx_params.n_seq_max = sess.n_seq_max;
-    ctx_params.n_batch   = sess.context_size;
-    ctx_params.n_threads       = n_threads;
-    ctx_params.n_threads_batch = n_threads;
-
-    sess.ctx = llama_init_from_model(sess.model, ctx_params);
+    if (sess.ctx) {
+        sess.kv_cache_type = kv_quant_active ? "q8_0" : "f16";
+        if (kv_quant_requested && !kv_quant_active) {
+            LOG_WARN("[LlamaCppWorker] q8_0 KV cache requested but not usable for this "
+                     "model/backend (needs flash attention and a head size divisible by 32, "
+                     "and enough memory); using f16");
+        }
+        if (sess.n_seq_max < requested_n_seq_max) {
+            LOG_WARN("[LlamaCppWorker] KV reuse capacity reduced: sessions " << requested_n_seq_max
+                     << " -> " << sess.n_seq_max << " (the larger KV cache did not fit)");
+        }
+        LOG_INFO("[LlamaCppWorker] KV cache: type=" << sess.kv_cache_type
+                 << " quant_requested=" << (kv_quant_requested ? "on" : "off")
+                 << " n_ctx=" << ctx_params.n_ctx << " n_seq_max=" << sess.n_seq_max);
+    }
     if (!sess.ctx) {
-        LOG_ERROR("[LlamaCppWorker] Failed to create context for: " << sess.model_path);
+        LOG_ERROR("[LlamaCppWorker] Failed to create context for: " << sess.model_path
+                  << " (context_size=" << sess.context_size << " n_seq_max=" << sess.n_seq_max
+                  << "). The KV cache did not fit; lower GENAI_CONTEXT_CAPPING or the model's "
+                     "context size. See the preceding llama.cpp / ggml-hex errors for the limit hit.");
         llama_model_free(sess.model);
         sess.model = nullptr;
         return false;
@@ -791,6 +1248,21 @@ static bool loadModel(LlamaCppSession& sess, const std::string& config_file) {
                      << " n_swa=" << sess.n_swa
                      << " checkpoints=" << sess.kv_checkpoints);
         }
+    }
+
+    if (!checkHexagonSessionBudget(sess)) {
+        // Free here, while the worker is healthy, so the NPU buffers are released.
+#ifdef QAI_FORGE_LLAMACPP_MTMD
+        if (sess.mtmd_ctx) {
+            mtmd_free(sess.mtmd_ctx);
+            sess.mtmd_ctx = nullptr;
+        }
+#endif
+        llama_free(sess.ctx);
+        sess.ctx = nullptr;
+        llama_model_free(sess.model);
+        sess.model = nullptr;
+        return false;
     }
 
     sess.loaded = true;
@@ -1059,6 +1531,8 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     const char* kv_strategy = sess.kv_reuse ? "clear" : "off";
     llama_batch pending_batch{};
     bool have_pending_batch = false;
+    // ABORT/shutdown seen between prefill chunks (the abort is consumed there).
+    bool prefill_aborted = false;
     int prompt_positions = 0;
     int text_positions = 0;
     int image_positions = 0;
@@ -1247,15 +1721,25 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
         }
         n_reused = reuse;
 
-        // Prefill the tail here so a checkpoint can be taken at the prompt end.
-        prompt_batch.set(prompt_tokens.data() + reuse, prompt_tokens.size() - reuse,
-                         static_cast<llama_pos>(reuse), seq);
-        if (llama_decode(sess.ctx, prompt_batch.batch) != 0) {
-            sendError(event_id, "llama_decode failed");
-            sendReady();
-            return;
+        // Prefill the tail here so a checkpoint can be taken at the prompt end,
+        // in chunks so ABORT/shutdown is seen within one chunk.
+        const size_t tail_tokens = prompt_tokens.size() - reuse;
+        const size_t chunk_tokens = prefillChunkTokens() > 0 ? prefillChunkTokens() : tail_tokens;
+        for (size_t off = 0; off < tail_tokens; off += chunk_tokens) {
+            if (off > 0 && generationAbortRequested(session_id)) {
+                prefill_aborted = true;
+                break;
+            }
+            const size_t n = std::min(chunk_tokens, tail_tokens - off);
+            prompt_batch.set(prompt_tokens.data() + reuse + off, n,
+                             static_cast<llama_pos>(reuse + off), seq);
+            if (llama_decode(sess.ctx, prompt_batch.batch) != 0) {
+                sendError(event_id, "llama_decode failed");
+                sendReady();
+                return;
+            }
         }
-        if (sess.kv_reuse && sess.kv_use_checkpoints) {
+        if (!prefill_aborted && sess.kv_reuse && sess.kv_use_checkpoints) {
             saveKvCheckpoint(sess, slot_index, seq, prompt_tokens.size());
         }
         // have_pending_batch stays false: logits for the first sample below
@@ -1292,7 +1776,7 @@ static void handleExecute(LlamaCppSession& sess, const json& cmd) {
     size_t sent_chars = 0;
 
     while (true) {
-        if (generationAbortRequested(session_id)) {
+        if (prefill_aborted || generationAbortRequested(session_id)) {
             finish_reason = "abort";
             break;
         }
@@ -1628,6 +2112,7 @@ int main() {
     // interactive/debug use (e.g. Ctrl-C).
     ::signal(SIGTERM, handleTermSignal);
     ::signal(SIGINT, handleTermSignal);
+    installCrashRelease();
 
     // llama.cpp's own logging (LLAMA_LOG_*/LOG_DBG macros) is independent of
     // QAIServe's LOG_LEVEL — it defaults to a threshold that hides the
@@ -1718,12 +2203,28 @@ int main() {
     // Step 3: Load model
     LlamaCppSession sess;
     if (!loadModel(sess, config_file)) {
-        sendError("", "Failed to load model from config_file: " + config_file);
+        // A budget rejection (load_error set) is deterministic: no retry.
+        sendError("", "Failed to load model from config_file: " + config_file +
+                      (sess.load_error.empty() ? std::string() : " — " + sess.load_error),
+                  /*code=*/"", /*retryable=*/sess.load_error.empty());
+        releaseHexagonSessions();
         return 1;
     }
 
-    // Step 4: Send READY (model loaded, ready for inference)
-    sendReady("", sessionSupportsImage(sess), sessionSupportsAudio(sess));
+    // Step 4: Send READY with the memory footprint.
+    const json memory_report = buildMemoryReport(sess);
+    if (!memory_report.empty()) {
+        LOG_INFO("[LlamaCppWorker] Memory: total=" << memory_report.value("total_mb", 0L)
+                 << "MiB model=" << memory_report.value("model_mb", 0L)
+                 << "MiB kv=" << memory_report.value("kv_mb", 0L)
+                 << "MiB compute=" << memory_report.value("compute_mb", 0L)
+                 << "MiB mmproj=" << memory_report.value("mmproj_mb", 0L)
+                 << "MiB kv_type=" << memory_report.value("kv_type", std::string("f16"))
+                 << " ngl=" << memory_report.value("n_gpu_layers", 0)
+                 << " n_ctx=" << memory_report.value("n_ctx", 0L)
+                 << " n_seq_max=" << memory_report.value("n_seq_max", 0));
+    }
+    sendReady("", sessionSupportsImage(sess), sessionSupportsAudio(sess), memory_report);
 
     LOG_INFO("[LlamaCppWorker] Ready for inference: model=" << model_id);
 
@@ -1807,6 +2308,7 @@ int main() {
         sess.model = nullptr;
     }
 
+    releaseHexagonSessions();
     LOG_INFO("[LlamaCppWorker] Exiting cleanly");
     return 0;
 }

@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 
 #include "llama-embedding-engine.hpp"
+#include <ggml-backend.h>
 #include <nlohmann/json.hpp>
+#include <atomic>
+#include <csignal>
+#include <exception>
 #include <cerrno>
 #include <cstdlib>
 #include <iostream>
@@ -20,6 +24,44 @@ using json = nlohmann::ordered_json;
 
 namespace {
 int socket_fd = -1;
+
+// Releases the NPU sessions before exit (otherwise DSP buffers leak until
+// reboot). Uses the hook patched in by build-llamacpp-hexagon.sh; call after
+// the engine is freed. No-op without the hook.
+void releaseHexagonSessions() {
+    ggml_backend_reg_t reg = ggml_backend_reg_by_name("HTP");
+    if (!reg) return;
+    using release_fn = void (*)(ggml_backend_reg_t);
+    const auto release = reinterpret_cast<release_fn>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_hexagon_release"));
+    if (release) release(reg);
+}
+
+// Best-effort session release on an abnormal death; SIGKILL cannot be caught.
+std::atomic<bool> g_crash_release_started{false};
+
+void releaseOnCrash(const char* why) {
+    if (g_crash_release_started.exchange(true)) return;
+    ::alarm(8);
+    std::cerr << "[LlamaCppEmbeddingWorker] Abnormal exit (" << why
+              << "): releasing Hexagon sessions\n";
+    releaseHexagonSessions();
+}
+
+void crashSignalHandler(int sig) {
+    releaseOnCrash(sig == SIGSEGV ? "SIGSEGV" : "SIGABRT");
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
+void installCrashRelease() {
+    std::set_terminate([] {
+        releaseOnCrash("uncaught exception");
+        std::abort();
+    });
+    ::signal(SIGABRT, crashSignalHandler);
+    ::signal(SIGSEGV, crashSignalHandler);
+}
 
 struct OutputMemory {
     uint8_t* data = nullptr;
@@ -211,6 +253,7 @@ json execute(qai_forge::LlamaEmbeddingEngine& engine, OutputMemory& memory,
 } // namespace
 
 int main() {
+    installCrashRelease();
     try {
         const char* fd = std::getenv("LLM_SOCKET_FD");
 
@@ -228,6 +271,7 @@ int main() {
 
         OutputMemory memory;
         std::unique_ptr<qai_forge::LlamaEmbeddingEngine> engine;
+        bool load_refused = false;
 
         try {
             const auto init = readMessage();
@@ -263,13 +307,57 @@ int main() {
 
             engine->initialize(config);
 
+            // Same per-session NPU budget as the generative worker.
+            {
+                long limit_mb = 1900;
+                if (const char* env = std::getenv("GENAI_HEXAGON_SESSION_LIMIT_MB");
+                    env && env[0] != '\0') {
+                    char* end = nullptr;
+                    const long value = std::strtol(env, &end, 10);
+                    if (end != env && *end == '\0' && value >= 0) {
+                        limit_mb = value;
+                    }
+                }
+                const char* hostbuf_env = std::getenv("GGML_HEXAGON_HOSTBUF");
+                const bool hostbuf =
+                    !(hostbuf_env && hostbuf_env[0] != '\0' && std::atoi(hostbuf_env) == 0);
+                const auto budget_error = engine->sessionBudgetError(limit_mb, hostbuf);
+                if (!budget_error.empty()) {
+                    load_refused = true;
+                    throw std::runtime_error(budget_error);
+                }
+            }
+
             const char* selector = std::getenv("GGML_HEXAGON_DEVICES");
-            sendMessage({{"type", "READY"}, {"embedding_mode", true},
-                         {"provider", "llamacpp"},
-                         {"llamacpp", {{"hexagon_devices", selector ? selector : ""}}},
-                         {"native_dimensions", engine->nativeDimension()}});
+            json ready = {{"type", "READY"}, {"embedding_mode", true},
+                          {"provider", "llamacpp"},
+                          {"llamacpp", {{"hexagon_devices", selector ? selector : ""}}},
+                          {"native_dimensions", engine->nativeDimension()}};
+
+            // Real footprint for replica admission.
+            const auto usage = engine->memoryUsage();
+            if (usage.valid) {
+                constexpr std::size_t kMiB = 1024ull * 1024ull;
+                const auto to_mb = [kMiB](std::size_t bytes) {
+                    return static_cast<long>((bytes + kMiB - 1) / kMiB);
+                };
+                ready["memory"] = {
+                    {"model_mb", to_mb(usage.model_bytes)},
+                    {"kv_mb", to_mb(usage.context_bytes)},
+                    {"compute_mb", to_mb(usage.compute_bytes)},
+                    {"mmproj_mb", to_mb(usage.mmproj_bytes)},
+                    {"total_mb", to_mb(usage.totalBytes())},
+                };
+            }
+            sendMessage(ready);
         } catch (const std::exception& e) {
-            sendMessage({{"type", "ERROR"}, {"message", e.what()}});
+            json error = {{"type", "ERROR"}, {"message", e.what()}};
+            if (load_refused) {
+                error["retryable"] = false;
+            }
+            sendMessage(error);
+            engine.reset();
+            releaseHexagonSessions();
             return 1;
         }
 
@@ -283,6 +371,8 @@ int main() {
             sendMessage(execute(*engine, memory, command));
         }
 
+        engine.reset();
+        releaseHexagonSessions();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[LlamaCppEmbeddingWorker] " << e.what() << '\n';

@@ -16,6 +16,7 @@
 #include "qai_forge/utils/Logger.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 
@@ -98,20 +99,40 @@ std::string LlamaCppBackend::writeWorkerConfigFile(const std::string& model_id,
 
     const fs::path sidecar_path = dir / (model_id + ".llamacpp.json");
 
-    // Default 999 (offload everything); per-model GpuLayers overrides it;
-    // GENAI_LLAMACPP_NGL (operator debug escape hatch) overrides both.
+    // Default 999 (all layers); per-model GpuLayers overrides it; the
+    // GENAI_LLAMACPP_NGL number overrides both. "auto" lets the worker measure
+    // (unless the model sets GpuLayers).
     int n_gpu_layers = 999;
     if (model_config.gpu_layers.has_value()) {
         n_gpu_layers = model_config.gpu_layers.value();
     }
+    bool ngl_auto = false;
+    bool ngl_auto_cached = false;
     const char* ngl_env = std::getenv("GENAI_LLAMACPP_NGL");
     if (ngl_env) {
-        try {
-            n_gpu_layers = std::stoi(ngl_env);
-        } catch (...) {}
+        std::string ngl_text(ngl_env);
+        std::transform(ngl_text.begin(), ngl_text.end(), ngl_text.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ngl_text == "auto") {
+            ngl_auto = !model_config.gpu_layers.has_value();
+            // Reuse a layer count measured by an earlier load (skips probing).
+            const int cached = ngl_auto
+                ? ModelConfigManager::getInstance().getCachedGpuLayers(model_id) : 0;
+            if (cached > 0) {
+                n_gpu_layers = cached;
+                ngl_auto_cached = true;
+            }
+        } else {
+            try {
+                n_gpu_layers = std::stoi(ngl_env);
+            } catch (...) {}
+        }
     }
+    ngl_auto_in_use_ = ngl_auto;
     LOG_INFO("[LlamaCppBackend] writeWorkerConfigFile: model=" << model_id
-             << " n_gpu_layers=" << n_gpu_layers
+             << " n_gpu_layers="
+             << (ngl_auto_cached ? std::to_string(n_gpu_layers) + " (cached auto result)"
+                 : ngl_auto ? std::string("auto") : std::to_string(n_gpu_layers))
              << " (GENAI_LLAMACPP_NGL=" << (ngl_env ? ngl_env : "<unset>") << ")");
 
     json cfg = {
@@ -119,6 +140,19 @@ std::string LlamaCppBackend::writeWorkerConfigFile(const std::string& model_id,
         {"context_size", model_config.context_size},
         {"n_gpu_layers", n_gpu_layers},
     };
+    if (ngl_auto && !ngl_auto_cached) {
+        cfg["n_gpu_layers_auto"] = true;
+    }
+    if (model_config.model_type == "decision") {
+        cfg["decision_model"] = true;
+    }
+    // Model-metadata overrides in llama.cpp --override-kv syntax, e.g.
+    // lfm2moe.expert_used_count=int:3. Keys a model does not have are ignored.
+    if (const char* kv_env = std::getenv("GENAI_LLAMACPP_KV_OVERRIDES");
+        kv_env && kv_env[0] != '\0') {
+        cfg["kv_overrides"] = kv_env;
+        LOG_INFO("[LlamaCppBackend] KV overrides: " << kv_env);
+    }
     if (!model_config.mmproj_path.empty()) {
         cfg["mmproj_path"] = model_config.mmproj_path;
         // Unset ClipNpu (bundle predates this feature) defaults to CPU.
@@ -131,10 +165,8 @@ std::string LlamaCppBackend::writeWorkerConfigFile(const std::string& model_id,
         cfg["tensor_split"] = model_config.tensor_split;
     }
 
-    // Per-session KV reuse: per-model manifest KvReuse / NSeqMax. Operator
-    // overrides: GENAI_LLAMACPP_KV_REUSE (1 = on, anything else = off) and
-    // GENAI_LLAMACPP_N_SEQ_MAX (sessions that keep KV); empty values are
-    // ignored. The per-session checkpoint count is fixed inside the worker.
+    // Per-session KV reuse: manifest KvReuse / NSeqMax, overridden by
+    // GENAI_LLAMACPP_KV_REUSE (1 = on) and GENAI_LLAMACPP_N_SEQ_MAX.
     bool kv_reuse = model_config.kv_reuse;
     int n_seq_max = model_config.n_seq_max;
     if (const char* env = std::getenv("GENAI_LLAMACPP_KV_REUSE"); env && env[0] != '\0') {
@@ -154,14 +186,12 @@ std::string LlamaCppBackend::writeWorkerConfigFile(const std::string& model_id,
         }
     }
     if (n_seq_max > 16) {
-        // The worker clamps kv_sessions to 16; say so instead of silently capping.
+        // The worker clamps kv_sessions to 16.
         LOG_WARN("[LlamaCppBackend] N_SEQ_MAX=" << n_seq_max
                  << " exceeds the worker limit of 16; it will be capped");
     }
     kv_reuse_ = kv_reuse;
     if (kv_reuse_) {
-        // The worker reads the session count (0 = off). It may still turn
-        // reuse off at load if the context has no sequence memory.
         cfg["kv_sessions"] = std::max(1, n_seq_max);
         LOG_INFO("[LlamaCppBackend] KV reuse on: model=" << model_id
                  << " sessions=" << std::max(1, n_seq_max));
@@ -261,15 +291,46 @@ void LlamaCppBackend::ensureWorkerRunning(const std::string& model_id,
             model_id,
             config_file,
             sampler_file,
-            [this](const json& ready) {
+            [this, model_id](const json& ready) {
                 loaded_worker_supports_image_ =
                     ready.value("supports_image", false);
                 loaded_worker_supports_audio_ =
                     ready.value("supports_audio", false);
+
+                // Admit later replicas against the reported footprint, not the
+                // file-size estimate.
+                if (ready.contains("memory") && ready["memory"].is_object()) {
+                    const json& memory = ready["memory"];
+                    const int total_mb = memory.value("total_mb", 0);
+                    if (total_mb > 0) {
+                        const int previous =
+                            ModelConfigManager::getInstance().getMemoryRequirementMb(model_id);
+                        ModelConfigManager::getInstance().recordObservedMemoryMb(
+                            model_id, total_mb);
+                        LOG_INFO("[LlamaCppBackend] Observed footprint: model=" << model_id
+                                 << " total=" << total_mb << "MiB (model="
+                                 << memory.value("model_mb", 0) << " kv="
+                                 << memory.value("kv_mb", 0) << " compute="
+                                 << memory.value("compute_mb", 0) << " mmproj="
+                                 << memory.value("mmproj_mb", 0)
+                                 << "), previous estimate=" << previous << "MiB");
+
+                        // NGL=auto: remember the layer count (persisted).
+                        const int gpu_layers = memory.value("n_gpu_layers", 0);
+                        if (ngl_auto_in_use_ && gpu_layers > 0) {
+                            ModelConfigManager::getInstance().recordAutoGpuLayers(
+                                model_id, gpu_layers);
+                        }
+                    }
+                }
             });
     } catch (...) {
         loaded_worker_supports_image_ = false;
         loaded_worker_supports_audio_ = false;
+        // Drop a cached layer count that no longer loads so the retry probes.
+        if (ngl_auto_in_use_) {
+            ModelConfigManager::getInstance().clearCachedGpuLayers(model_id);
+        }
         throw;
     }
 }
