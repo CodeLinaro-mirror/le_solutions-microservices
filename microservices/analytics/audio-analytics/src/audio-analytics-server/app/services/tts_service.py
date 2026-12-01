@@ -1,6 +1,7 @@
 # Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
 # SPDX-License-Identifier: BSD-3-Clause-Clear
 
+import json
 from typing import Dict, Callable
 import asyncio
 import os
@@ -15,6 +16,7 @@ import tempfile
 import base64
 import queue
 import threading
+from typing import Any
 from common.base_service import BaseService
 from common.redis_client import RedisClient
 from common.config import Config
@@ -93,7 +95,7 @@ class TTSService(BaseService):
         }
 
         # Previous TTS Parameters
-        self._prev_tts_param = None
+        self._prev_tts_param = {}
 
         if not self.dev_mode:
             self.logger.info("Running in production mode - initializing TTS engine")
@@ -429,28 +431,18 @@ class TTSService(BaseService):
         # Convert the model config to the format expected by the API
         self.available_models = ModelLoader.convert_tts_models_to_api_format(self.model_config)
 
-    async def _prewarm_default_model(self):
-        """Pre-warm the TTS engine for the default (first) model at startup.
-
-        This runs `init_dir` in a background thread so that:
-        - The packed .qnn cache file is generated/validated before the first
-          real request arrives.
-        - Subsequent requests skip `generate_model()` entirely and go straight
-          to `init_model_file`, which is dramatically faster.
-
-        The instance is stored in the singleton so the first real request
-        reuses it without any re-initialization.
-        """
+    async def _prewarm_model(self, model: Dict[str, Any]):
         try:
             # Resolve the model path for the first available model
-            first_model_config = self.model_config[0] if self.model_config else None
-            if not first_model_config:
+            if not model:
                 self.logger.warning("Pre-warm skipped: no model config available")
                 return
 
+            self.logger.info(f"Warming up {model.get('name')}")
+
             first_voice = (
-                first_model_config.get("voices", [None])[0]
-                if first_model_config.get("voices")
+                model.get("voices", [None])[0]
+                if model.get("voices")
                 else None
             )
             if not first_voice:
@@ -463,7 +455,7 @@ class TTSService(BaseService):
                 return
 
             self.logger.info(
-                f"Pre-warming TTS engine for default model: {first_model_config.get('name')} "
+                f"Pre-warming TTS engine for default model: {model.get('name')} "
                 f"at {model_path}"
             )
             t_start = time.time()
@@ -474,8 +466,14 @@ class TTSService(BaseService):
                     self.logger.info("Pre-warm skipped: TTS instance already exists")
                     return
 
+                tts_param = {
+                    "speaking_rate": 1.0,
+                    "pitch": 0,
+                    "volume_gain": 0
+                }
+
                 instance = self.tts_wrapper_class()
-                handle = await asyncio.to_thread(instance.init_dir, model_path)
+                handle = await asyncio.to_thread(instance.init_dir, model_path, tts_param)
 
                 if not handle:
                     self.logger.error(
@@ -492,8 +490,24 @@ class TTSService(BaseService):
             )
         except Exception as e:
             self.logger.error(f"Error during TTS pre-warm: {e}", exc_info=True)
-    
-    
+
+    async def _prewarm_default_model(self):
+        """Pre-warm the TTS engine for the default (first) model at startup.
+
+        This runs `init_dir` in a background thread so that:
+        - The packed .qnn cache file is generated/validated before the first
+          real request arrives.
+        - Subsequent requests skip `generate_model()` entirely and go straight
+          to `init_model_file`, which is dramatically faster.
+
+        The instance is stored in the singleton so the first real request
+        reuses it without any re-initialization.
+        """
+        # Resolve the model path for the first available model
+        print(self.model_config)
+        first_model_config = self.model_config[0] if self.model_config else None
+        await self._prewarm_model(first_model_config)
+
     async def cleanup_tts_resources_after_synthesis(self):
         """Cleanup TTS resources after synthesis when keep_alive=False."""
         self.logger.info('Cleaning up TTS resources after synthesis...')
@@ -535,11 +549,12 @@ class TTSService(BaseService):
                     # The deinit() call may return before DSP has fully freed resources
                     self.logger.info("Waiting for DSP/NPU resources to be fully released...")
                     await asyncio.sleep(0.5)
-                    self.tts_instance = None
-                    self.current_model_path = None
                     self.logger.info("TTS instance deinitialized and DSP resources released")
                 except Exception as e:
                     self.logger.error(f"Error deinitializing TTS instance: {e}", exc_info=True)
+                finally:
+                    self.tts_instance = None
+                    self.current_model_path = None
         
         # Clear audio chunks
         self.audio_chunks = []
@@ -572,11 +587,12 @@ class TTSService(BaseService):
                 try:
                     await asyncio.to_thread(self.tts_instance.deinit)
                     await asyncio.sleep(0.1)
-                    self.tts_instance = None
-                    self.current_model_path = None
                     self.logger.info("TTS instance cleaned up successfully")
                 except Exception as e:
                     self.logger.error(f"Error cleaning up TTS instance: {e}", exc_info=True)
+                finally:
+                    self.tts_instance = None
+                    self.current_model_path = None
     
     async def _request_queue_worker(self):
         """Process TTS synthesis requests sequentially — one sync_id at a time."""
@@ -696,7 +712,10 @@ class TTSService(BaseService):
             # Validate voice if specified
             model = next(m for m in self.available_models if m["name"] == request.model)
             if request.voice:
-                voice_names = [v["name"] for v in model["voices"]]
+                voice_names = [
+                    v["name"] for v in model["voices"]
+                    if not request.language or v["language"] == request.language
+                ]
                 if request.voice not in voice_names:
                     await self.send_error(
                         Config.TTS_AUDIO_OUT,
@@ -923,7 +942,12 @@ class TTSService(BaseService):
             # Find the voice configuration
             voice_config = None
             if request.voice:
-                voice_config = next((v for v in model_config.get("voices", []) if v["name"] == request.voice), None)
+                voice_config = next(
+                    (v for v in model_config.get("voices", [])
+                     if v["name"] == request.voice
+                     and (not request.language or v["language"] == request.language)),
+                    None
+                )
             elif request.language:
                 voice_config = next((v for v in model_config.get("voices", []) if v["language"] == request.language), None)
             else:
@@ -988,7 +1012,9 @@ class TTSService(BaseService):
                     self.logger.info(
                         f"TTS instance state: instance={'exists' if self.tts_instance else 'None'}, "
                         f"current_path={self.current_model_path}, requested_path={model_path}, "
-                        f"paths_match={self.current_model_path == model_path}"
+                        f"paths_match={self.current_model_path == model_path}, "
+                        f"prev tts_param={json.dumps(self._prev_tts_param, indent=2)}, "
+                        f"current tts_param={json.dumps(tts_param, indent=2)}"
                     )
                     # Need to create or recreate instance
                     if self.tts_instance is not None:
@@ -1139,20 +1165,34 @@ class TTSService(BaseService):
                     if not on_device_playback:
                         chunk_queue.put(None)  # Signal error to stream consumer
 
+            # Failures raised or returned inside the worker thread are recorded here
+            # and checked after the thread finishes
+            worker_error = []
+
             # Start processing in a separate thread
             def process_tts():
                 try:
                     text_index = 0
                     batch_number = 0
                     while text_index < len(text):
+                        if self._cancelled:
+                            break
                         chunked_text = text[text_index: text_index + self.tts_max_char_len - 1]
                         result = tts_instance.process_with_callback(chunked_text, chunk_callback)
                         if result != 0:
+                            # A non-zero engine code is a failure, not a silent skip
                             self.logger.error(f"TTS process failed with code {result}")
-                        else:
-                            self.logger.info(f"TTS processed batch #{batch_number} of text from {text_index} to {text_index + len(chunked_text)}")
+                            worker_error.append(
+                                f"TTS engine returned error code {result} (batch {batch_number})"
+                            )
+                            break
+                        self.logger.info(f"TTS processed batch #{batch_number} of text from {text_index} to {text_index + len(chunked_text)}")
                         text_index += len(chunked_text)
                         batch_number += 1
+                except Exception as e:
+                    # Previously this killed the thread silently
+                    self.logger.error(f"TTS worker thread failed: {e}", exc_info=True)
+                    worker_error.append(f"TTS engine error: {e}")
                 finally:
                     chunk_queue.put(None)  # Signal completion (only used in stream mode)
 
@@ -1170,7 +1210,9 @@ class TTSService(BaseService):
                             self.speaker.clear_buffer()
                         break
                     await asyncio.sleep(0.05)
-                tts_thread.join(timeout=1.0)
+                # Wait for the process to actually return (no timeout)
+                # so reset/deinit/'done' never overlap an in-flight synthesis
+                await asyncio.to_thread(tts_thread.join)
                 self.logger.info(f"TTS processing complete (on-device playback, {chunk_count_ref[0]} chunks fed to speaker)")
                 # Speaker keeps running — no mark_buffer_finished needed
             else:
@@ -1220,8 +1262,32 @@ class TTSService(BaseService):
                         self.logger.error(f"Error processing chunk: {e}", exc_info=True)
                         break
 
-                await asyncio.to_thread(tts_thread.join, timeout=1.0)
+                # Wait for the process() to actually return (no timeout)
+                await asyncio.to_thread(tts_thread.join)
                 self.logger.info(f"TTS processing complete, sent {chunk_count} chunks")
+
+                # Reset after processing to restore a clean slate.
+                # A concurrent close may already have deinitialised the engine.
+                if tts_instance.handle is not None:
+                    tts_instance.reset()
+
+            # Report engine failures instead of 'done'
+            if worker_error:
+                if on_device_playback and tts_instance.handle is not None:
+                    # The stream path already reset above, do it here for on-device
+                    try:
+                        tts_instance.reset()
+                    except Exception as e:
+                        self.logger.error(f"TTS reset after failure failed: {e}")
+                await self.send_error(
+                    Config.TTS_AUDIO_OUT,
+                    worker_error[0],
+                    sync_id=request.sync_id,
+                    code="tts_engine_error",
+                )
+                if not request.keep_alive:
+                    await self.cleanup_tts_resources_after_synthesis()
+                return  # do NOT publish TTSComplete
 
             # Capture KPI metrics after synthesis (both on-device and stream paths)
             try:

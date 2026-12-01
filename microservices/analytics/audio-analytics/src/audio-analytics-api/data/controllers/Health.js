@@ -37,7 +37,7 @@ module.exports.healthCheck = async function healthCheck (req, res, next, body) {
             status: "ok",
             uptime: Math.floor(process.uptime()),
             active_sessions: active_sessions,
-            version: "1.0.0",
+            version: "1.0.7",
             mode: config.blackboxContainer ? "blackbox" : "standard",
             timestamp: new Date().toISOString()
         };

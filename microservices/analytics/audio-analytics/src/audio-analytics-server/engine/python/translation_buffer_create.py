@@ -12,6 +12,112 @@ import math
 
 align_num = 256
 
+# Language code mapping derived from OPUS_LANGUAGE_CODE in opus_api.h.
+# Keep this mapping in sync with the native runtime because the value is
+# embedded in every generated model structure.
+OPUS_LANGUAGE_CODE = {
+    "en": 0,
+    "zh": 1,
+    "de": 2,
+    "es": 3,
+    "ru": 4,
+    "ko": 5,
+    "fr": 6,
+    "ja": 7,
+    "pt": 8,
+    "tr": 9,
+    "pl": 10,
+    "ca": 11,
+    "nl": 12,
+    "ar": 13,
+    "sv": 14,
+    "it": 15,
+    "id": 16,
+    "hi": 17,
+    "fi": 18,
+    "vi": 19,
+    "he": 20,
+    "uk": 21,
+    "el": 22,
+    "ms": 23,
+    "cs": 24,
+    "ro": 25,
+    "da": 26,
+    "hu": 27,
+    "ta": 28,
+    "no": 29,
+    "th": 30,
+    "ur": 31,
+    "hr": 32,
+    "bg": 33,
+    "lt": 34,
+    "la": 35,
+    "mi": 36,
+    "ml": 37,
+    "cy": 38,
+    "sk": 39,
+    "te": 40,
+    "fa": 41,
+    "lv": 42,
+    "bn": 43,
+    "sr": 44,
+    "az": 45,
+    "sl": 46,
+    "kn": 47,
+    "et": 48,
+    "mk": 49,
+    "br": 50,
+    "eu": 51,
+    "is": 52,
+    "hy": 53,
+    "ne": 54,
+    "mn": 55,
+    "bs": 56,
+    "kk": 57,
+    "sq": 58,
+    "sw": 59,
+    "gl": 60,
+    "mr": 61,
+    "pa": 62,
+    "si": 63,
+    "km": 64,
+    "sn": 65,
+    "yo": 66,
+    "so": 67,
+    "af": 68,
+    "oc": 69,
+    "ka": 70,
+    "be": 71,
+    "tg": 72,
+    "sd": 73,
+    "gu": 74,
+    "am": 75,
+    "yi": 76,
+    "lo": 77,
+    "uz": 78,
+    "fo": 79,
+    "ht": 80,
+    "ps": 81,
+    "tk": 82,
+    "nn": 83,
+    "mt": 84,
+    "sa": 85,
+    "lb": 86,
+    "my": 87,
+    "bo": 88,
+    "tl": 89,
+    "mg": 90,
+    "as": 91,
+    "tt": 92,
+    "haw": 93,
+    "ln": 94,
+    "ha": 95,
+    "ba": 96,
+    "jw": 97,
+    "su": 98,
+    "xh": 99,
+}
+
 def align_n(x, n=8):
     assert type(x) == int, '  input not of type int in align_n'
     assert type(n) == int, '  align not of type int in align_n'
@@ -28,6 +134,8 @@ def build_structure_opus(opus_encoder_model_org_size,
             model_version_major, model_version_minor,
             model_lang, enc_model_max_seq_len, dec_model_max_seq_len,
             rep_penalty,
+            pad_token_id=65000, eos_token_id=0,
+            num_layers=6, num_heads=8,
             align_num=align_num,):
 
     parts = []
@@ -44,8 +152,19 @@ def build_structure_opus(opus_encoder_model_org_size,
     repeat_count_threshold = 10
     dsp_kpps = 100000
     so_filename_size = 20
-    opus_start_of_sequence = 65000
-    opus_end_of_sequence = 0
+    try:
+        model_lang_code = OPUS_LANGUAGE_CODE[model_lang]
+    except KeyError as exc:
+        raise ValueError(f"Unsupported Opus model language: {model_lang!r}") from exc
+
+    pad_token_id = int(pad_token_id)
+    eos_token_id = int(eos_token_id)
+    num_layers = int(num_layers)
+    num_heads = int(num_heads)
+    if pad_token_id < 0 or eos_token_id < 0:
+        raise ValueError("Opus token IDs must be non-negative")
+    if num_layers <= 0 or num_heads <= 0:
+        raise ValueError("Opus layer and head counts must be positive")
 
     backend_file_name = "libQnnHtpV73.so"
     system_file_name = "libQnnSystem.so"
@@ -72,21 +191,16 @@ def build_structure_opus(opus_encoder_model_org_size,
     parts.append(struct.pack(f'{so_filename_size}s', backend_file_name.encode('utf-8')))
     parts.append(struct.pack(f'{so_filename_size}s', system_file_name.encode('utf-8')))
 
-    if "en" == model_lang:
-        parts.append(struct.pack('I', 0))
-    elif "zh" == model_lang:
-        parts.append(struct.pack('I', 1))
-    elif "es" == model_lang:
-        parts.append(struct.pack('I', 3))
+    parts.append(struct.pack('I', model_lang_code))
 
     parts.append(struct.pack('I', 0))                              # opus_num_valid_out_tokens
-    parts.append(struct.pack('II', 6, 8))                          # opus_num_layers, opus_num_heads
+    parts.append(struct.pack('II', num_layers, num_heads))         # opus_num_layers, opus_num_heads
     parts.append(struct.pack('II', enc_model_max_seq_len, dec_model_max_seq_len))
     parts.append(struct.pack('I', 64))                             # opus_dec_tensor_col_size
-    parts.append(struct.pack('ii', opus_start_of_sequence, opus_end_of_sequence))
+    parts.append(struct.pack('ii', pad_token_id, eos_token_id))
     parts.append(struct.pack('I', 0))                              # opus_is_final
     parts.append(struct.pack('i' * opus_max_num_suppress_logits,
-                             opus_start_of_sequence, -1, -1, -1, -1, -1))
+                             pad_token_id, -1, -1, -1, -1, -1))    # suppress <pad> logits only
     parts.append(struct.pack('I', repeat_count_threshold))
     parts.append(bytes(4))                                         # reserved_1[4]
 
@@ -190,6 +304,10 @@ def generate_model_blob_from_bytes(
     rep_penalty: float,
     model_lang: str,
     scratch_mem_size_req: int,
+    pad_token_id: int = 65000,
+    eos_token_id: int = 0,
+    num_layers: int = 6,
+    num_heads: int = 8,
     model_version_major: int = 1,
     model_version_minor: int = 0,
 )->bytes:
@@ -232,6 +350,10 @@ def generate_model_blob_from_bytes(
                     enc_model_max_seq_len=int(enc_model_max_seq_len),
                     dec_model_max_seq_len=int(dec_model_max_seq_len),
                     rep_penalty=float(rep_penalty),
+                    pad_token_id=pad_token_id,
+                    eos_token_id=eos_token_id,
+                    num_layers=num_layers,
+                    num_heads=num_heads,
                     align_num=align_num,)
 
     full_body = b"".join([

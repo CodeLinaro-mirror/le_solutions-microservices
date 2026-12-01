@@ -43,6 +43,7 @@ class AudioAnalyticsServer:
         self.services: List[BaseService] = []
         self.running = False
         self._kpi_listener_task = None
+        self._kpi_benchmark_running = False
         logger.info('=================================================================')
         logger.info('   NEW SESSION')
         logger.info('=================================================================')
@@ -192,6 +193,8 @@ class AudioAnalyticsServer:
                         logger.error(f'TTS init_dir ({name}): {e}', exc_info=True)
                         result["tts"][name] = {"note": f"init_dir error: {e}"}
                         continue
+                    finally:
+                        _tts_inst.deinit()
 
                     print(f'[KPI] TTS {name}: benchmarking...')
                     try:
@@ -227,6 +230,13 @@ class AudioAnalyticsServer:
                         if _synth_priority is None or _SYNTH_RANK[_rank] < _SYNTH_RANK[_synth_priority]:
                             print(f'[KPI] TTS {name}: synthesizing ASR audio (rank={_rank})...')
                             try:
+                                # Re-init here since we deinitialized after the caching above
+                                # *Important*: benchmark function runs its own tts lifecycle internally.
+                                #              If this Python-side handle were still live when benchmark(...)
+                                #              runs, two model instances would be loaded on the DSP at once — for larger
+                                #              models this can exceed available DSP memory and fail with errors
+                                _tts_inst.init_dir(model_dir, {})
+
                                 _s_chunks = []
                                 _l_chunks = []
                                 def _cb_s(p, n): _s_chunks.append(_ct.string_at(p, n))
@@ -240,11 +250,8 @@ class AudioAnalyticsServer:
                             except Exception as e:
                                 logger.error(f'TTS synthesize ASR audio ({name}): {e}', exc_info=True)
                                 synth_note = f"TTS synthesis failed ({name}): {e}"
-
-                    try:
-                        _tts_inst.deinit()
-                    except Exception:
-                        pass
+                            finally:
+                                _tts_inst.deinit()
 
                 if not tts.model_config:
                     synth_note = "no TTS models configured; ASR audio synthesis skipped"
@@ -442,6 +449,16 @@ class AudioAnalyticsServer:
                 print('[KPI] ' + '─' * W)
 
         async def _run_kpi_benchmark(sync_id):
+            if self._kpi_benchmark_running:
+                response = json.dumps({
+                    'sync_id': sync_id,
+                    'message_type': 'kpis_response',
+                    'result': '{"error": "KPI benchmark request already running"}',
+                })
+                await CommunicationFactory.publish(self.comm_client, Config.KPI_CHANNEL, response)
+                return
+
+            self._kpi_benchmark_running = True
             try:
                 print('[KPI] ── benchmark start ──────────────────────────')
                 print(f'[KPI] Short text: "{_SHORT_TEXT}"')
@@ -456,6 +473,8 @@ class AudioAnalyticsServer:
                 logger.info('KPI benchmark complete')
             except Exception as e:
                 logger.error(f'KPI benchmark error: {e}', exc_info=True)
+            finally:
+                self._kpi_benchmark_running = False
 
         async def _run_kpi_last(sync_id):
             try:

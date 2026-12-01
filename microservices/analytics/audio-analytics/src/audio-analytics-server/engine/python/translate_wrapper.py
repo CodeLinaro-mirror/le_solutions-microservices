@@ -519,6 +519,10 @@ class TranslationWrapper:
             rep_penalty=runtimes.get("rep_penalty"),
             model_lang=runtimes.get("model_lang"),
             scratch_mem_size_req=runtimes.get("scratch_mem_size_req"),
+            pad_token_id=runtimes.get("pad_token_id", 65000),
+            eos_token_id=runtimes.get("eos_token_id", 0),
+            num_layers=runtimes.get("num_layers", 6),
+            num_heads=runtimes.get("num_heads", 8),
         )
 
         # Start cache write immediately — runs concurrently with the 3-minute DSP init below
@@ -1228,6 +1232,10 @@ class TranslationWrapper:
                 rep_penalty=runtimes.get("rep_penalty"),
                 model_lang=runtimes.get("model_lang"),
                 scratch_mem_size_req=runtimes.get("scratch_mem_size_req"),
+                pad_token_id=runtimes.get("pad_token_id", 65000),
+                eos_token_id=runtimes.get("eos_token_id", 0),
+                num_layers=runtimes.get("num_layers", 6),
+                num_heads=runtimes.get("num_heads", 8),
             )
             model_size_bytes = len(model_buffer)
 

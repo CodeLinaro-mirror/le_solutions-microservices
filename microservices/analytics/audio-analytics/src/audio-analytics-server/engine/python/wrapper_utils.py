@@ -120,54 +120,71 @@ def check_assests(config_json,expect_model_files,model_dir):
         model_dict[file] = file_path
     return model_dict
 
-def check_t2t_runtime(config_json,input_lang_code):
+def check_t2t_runtime(config_json, input_lang_code):
+    """Validate the runtime fields needed to build an Opus model blob.
+
+    Values such as sequence length, repetition penalty, scratch memory, and
+    token IDs belong to the model and must not be restricted to the legacy
+    en/es/zh configuration.  Missing token/layer/head fields retain the
+    original runtime defaults for backward compatibility.
+    """
     if "runtime" not in config_json:
         print("Config file does not contain runtime")
         return False
+
     runtime = config_json["runtime"]
-    # # Check QNN version
-    # if runtime["qnn_version"].get("major") != 2 or runtime["qnn_version"].get("minor") != 33:
-    #     print(f"Unsupported QNN version: {runtime["qnn_version"].get('qnn_version_major', 'N/A')}.{runtime["qnn_version"].get('qnn_version_minor', 'N/A')}")
-    #     print("Required QNN version: 2.33")
-    #     return False
-    
-    # # Check QNN patch version
-    # if runtime.get("patch") != 0:
-    #     print(f"Warning: QNN patch version is {runtime.get('qnn_version_patch')}, expected 0")
-    
-    # Check architecture
+    qnn_version = runtime.get("qnn_version")
+    if not isinstance(qnn_version, dict):
+        print("Config file contains no valid qnn_version object")
+        return False
+    if any(not isinstance(qnn_version.get(key), int) or qnn_version[key] < 0
+           for key in ("major", "minor", "patch")):
+        print(f"Invalid QNN version: {qnn_version}")
+        return False
+
     if runtime.get("arch") != 64:
         print(f"Unsupported architecture: {runtime.get('arch')}-bit")
         print("Required architecture: 64-bit")
         return False
-    
-    # Check encoder model max sequence length
-    if runtime.get("enc_model_max_seq_len") != 256:
-        print(f"Invalid encoder max sequence length: {runtime.get('enc_model_max_seq_len')}")
-        print("Required encoder max sequence length: 256")
+
+    for key in ("enc_model_max_seq_len", "dec_model_max_seq_len"):
+        value = runtime.get(key)
+        if not isinstance(value, int) or value <= 0:
+            print(f"Invalid {key}: {value}")
+            return False
+
+    rep_penalty = runtime.get("rep_penalty")
+    if not isinstance(rep_penalty, (int, float)) or rep_penalty <= 0:
+        print(f"Invalid repetition penalty: {rep_penalty}")
         return False
-    
-    # Check decoder model max sequence length
-    if runtime.get("dec_model_max_seq_len") != 256:
-        print(f"Invalid decoder max sequence length: {runtime.get('dec_model_max_seq_len')}")
-        print("Required decoder max sequence length: 256")
+
+    scratch_mem_size = runtime.get("scratch_mem_size_req")
+    if not isinstance(scratch_mem_size, int) or scratch_mem_size <= 0:
+        print(f"Invalid scratch memory size: {scratch_mem_size}")
         return False
-    
-    # Check repetition penalty
-    if runtime.get("rep_penalty") != 1.2:
-        print(f"Invalid repetition penalty: {runtime.get('rep_penalty')}")
-        print("Required repetition penalty: 1.2")
-        return False
-    
-    # Check scratch memory size requirement
-    if runtime.get("scratch_mem_size_req") != 3200000:
-        print(f"Invalid scratch memory size: {runtime.get('scratch_mem_size_req')}")
-        print("Required scratch memory size: 3200000 bytes")
-        return False
-    
-    #check lang code 
+
     model_lang = runtime.get("model_lang")
-    if model_lang!= input_lang_code:
-        print(f"Language mismatch: input language '{input_lang_code}' does not match model language '{model_lang}'")
+    if model_lang != input_lang_code:
+        print(f"Language mismatch: input language '{input_lang_code}' "
+              f"does not match model language '{model_lang}'")
         return False
+
+    defaults = {
+        "pad_token_id": 65000,
+        "eos_token_id": 0,
+        "num_layers": 6,
+        "num_heads": 8,
+    }
+    for key, default in defaults.items():
+        value = runtime.get(key, default)
+        if not isinstance(value, int):
+            print(f"Invalid {key}: {value}")
+            return False
+        if key.startswith("num_") and value <= 0:
+            print(f"Invalid {key}: {value}")
+            return False
+        if key.endswith("token_id") and value < 0:
+            print(f"Invalid {key}: {value}")
+            return False
+
     return True

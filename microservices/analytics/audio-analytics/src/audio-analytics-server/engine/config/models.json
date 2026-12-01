@@ -1,7 +1,7 @@
 {
   "_comment": "Audio Analytics Models Configuration",
   "_version": "1.0.0",
-  "_description": "This file defines all available models for ASR, T2T, and TTS services. This file is automatically copied to /opt/audio/models/models.json on the device by the init container.",
+  "_description": "This file defines all available models for ASR, T2T, and TTS services. This file is automatically copied to /opt/audio/models/models.json on the device by the init container. Opus translation config.json runtime fields pad_token_id, eos_token_id, num_layers, and num_heads are optional; omitted values default to 65000, 0, 6, and 8 respectively.",
   
   "asr": {
     "default_model": "whisper-small",

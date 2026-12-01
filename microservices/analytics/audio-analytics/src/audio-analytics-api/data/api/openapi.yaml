@@ -3,7 +3,7 @@
 openapi: "3.0.3"
 info:
   title: "Audio Analytics API"
-  version: "1.0.0"
+  version: "1.0.7"
   description: |
     REST API providing AI-powered audio processing: speech recognition (ASR),
     text translation (T2T), and speech synthesis (TTS).
@@ -1458,6 +1458,11 @@ components:
           type: boolean
           description: "Output audio data results to speaker"
           example: false
+        keep_alive:
+          type: boolean
+          description: "Keeps current model alive for additional usage"
+          default: false
+          example: true
       required:
         - text
         - model
