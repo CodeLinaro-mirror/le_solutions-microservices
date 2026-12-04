@@ -240,6 +240,31 @@ std::string assetRuntime(const std::string& runtime) {
     return runtime;
 }
 
+// Normalizes a runtime string like ModelConfigManager, so enum-spelled
+// values (e.g. "RUNTIME_QNN_DLC") match the lowercase set below.
+std::string normalizeRuntimeTag(std::string runtime) {
+    std::transform(runtime.begin(), runtime.end(), runtime.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    std::replace(runtime.begin(), runtime.end(), '-', '_');
+    const std::string runtime_enum_prefix = "runtime_";
+    if (runtime.rfind(runtime_enum_prefix, 0) == 0) {
+        runtime.erase(0, runtime_enum_prefix.size());
+    }
+    return runtime;
+}
+
+// Mirrors ModelConfigManager's normalizePrecision(), so enum-spelled
+// values (e.g. "PRECISION_W8A8") match the installed model id below.
+std::string normalizePrecisionTag(std::string precision) {
+    std::transform(precision.begin(), precision.end(), precision.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    const std::string precision_enum_prefix = "precision_";
+    if (precision.rfind(precision_enum_prefix, 0) == 0) {
+        precision.erase(0, precision_enum_prefix.size());
+    }
+    return precision;
+}
+
 // Predictive AI backends (QNN, SNPE, LiteRT) accept either the logical
 // runtime name or the AI-Hub asset tag it maps to (see assetRuntime() /
 // BackendFactory) — metadata.json downloaded from AI Hub carries the asset
@@ -250,7 +275,7 @@ bool isPredictiveRuntime(const std::string& runtime) {
         "snpe", "qnn_dlc",
         "litert", "tflite",
     };
-    return predictive_runtimes.count(runtime) > 0;
+    return predictive_runtimes.count(normalizeRuntimeTag(runtime)) > 0;
 }
 
 // AI Hub's published metadata.json has no "model_type" field — backfill it
@@ -565,6 +590,12 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
         callback(errorResp("'runtime' is required.", k400BadRequest));
         return;
     }
+    // litert-lm HF repos publish one file per chipset variant — without a
+    // chipset, the HF-direct fallback downloader would fetch every variant.
+    if ((runtime == "litert-lm" || runtime == "litert_lm") && chipset.empty()) {
+        callback(errorResp("'chipset' is required when runtime is 'litert-lm'.", k400BadRequest));
+        return;
+    }
 
     // If version not specified, fetch latest from PyPI (aihub path only —
     // GenieX does not use qai-hub-models package versions).
@@ -731,7 +762,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         }
 
                         HfDirectClient::pull(
-                            model, models_dir,
+                            model, models_dir, chipset,
                             [&job](int64_t done, int64_t total) {
                                 job->bytes_downloaded.store(done);
                                 job->total_bytes.store(total);
@@ -973,8 +1004,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         std::ifstream f(meta_path);
                         json meta = json::parse(f);
                         std::string mid = meta.value("model_id", model);
-                        std::string rt  = meta.value("runtime", asset_rt);
-                        std::string prec = meta.value("precision", precision);
+                        std::string rt  = normalizeRuntimeTag(meta.value("runtime", asset_rt));
+                        std::string prec = normalizePrecisionTag(meta.value("precision", precision));
                         installed_id = mid + "-" + rt + "-" + prec;
                     } catch (...) {}
                 }

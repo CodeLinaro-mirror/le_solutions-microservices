@@ -51,6 +51,16 @@ std::string fileExtension(const std::string& filename) {
     return ext;
 }
 
+std::string normalizeForMatch(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (c == '_' || c == '-') continue;
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -135,6 +145,7 @@ std::vector<HfDirectClient::FileInfo> HfDirectClient::listFiles(
 std::string HfDirectClient::pull(
         const std::string& repo,
         const std::string& dest_dir,
+        const std::string& chipset,
         std::function<void(int64_t, int64_t)> progress_cb) {
 
     // 1. Check local cache before any network I/O.
@@ -168,6 +179,25 @@ std::string HfDirectClient::pull(
         throw HfDirectError(
             std::string("HfDirectClient: no supported model files (.task/.tflite/.litertlm) "
                         "found in repo: ") + repo);
+    }
+
+    // 3b. Narrow to the requested chipset's file(s).
+    if (!chipset.empty()) {
+        const std::string needle = normalizeForMatch(chipset);
+        std::vector<FileInfo> matched;
+        for (const auto& fi : model_files) {
+            if (normalizeForMatch(fi.name).find(needle) != std::string::npos) {
+                matched.push_back(fi);
+            }
+        }
+        if (!matched.empty()) {
+            model_files = std::move(matched);
+        } else {
+            std::cout << "[HfDirectClient] No file in " << repo
+                      << " matched chipset '" << chipset
+                      << "' — downloading all " << model_files.size()
+                      << " supported file(s) instead\n";
+        }
     }
 
     // 4. Create destination directory: dest_dir/{org}/{repo-leaf}/

@@ -55,18 +55,37 @@ namespace {
 
 constexpr int kMaxConfiguredGenieSlots = 16;
 
-std::string runtimeAliasKey(std::string runtime) {
+// Lowercase, fold '-' to '_', strip AI Hub Models' leaked enum prefixes
+// ("GENIEX_"/"RUNTIME_"); no-op for already-correct values.
+std::string stripRuntimeEnumPrefix(std::string runtime) {
     std::transform(runtime.begin(), runtime.end(), runtime.begin(),
                    [](unsigned char c) {
                        return static_cast<char>(std::tolower(c));
                    });
     std::replace(runtime.begin(), runtime.end(), '-', '_');
 
+    // AI Hub can stack enum prefixes (e.g. "RUNTIME_GENIEX_QAIRT"), so
+    // strip "runtime_"/"geniex_" repeatedly until neither matches.
     const std::string geniex_prefix = "geniex_";
-    if (runtime.rfind(geniex_prefix, 0) == 0) {
-        runtime.erase(0, geniex_prefix.size());
+    const std::string runtime_enum_prefix = "runtime_";
+    bool stripped = true;
+    while (stripped) {
+        stripped = false;
+        if (runtime.rfind(runtime_enum_prefix, 0) == 0) {
+            runtime.erase(0, runtime_enum_prefix.size());
+            stripped = true;
+        }
+        if (runtime.rfind(geniex_prefix, 0) == 0) {
+            runtime.erase(0, geniex_prefix.size());
+            stripped = true;
+        }
     }
 
+    return runtime;
+}
+
+std::string runtimeAliasKey(std::string runtime) {
+    runtime = stripRuntimeEnumPrefix(std::move(runtime));
     runtime.erase(std::remove(runtime.begin(), runtime.end(), '_'),
                   runtime.end());
     return runtime;
@@ -84,7 +103,26 @@ std::string normalizeRuntime(const std::string& runtime) {
 
     const std::string key = runtimeAliasKey(runtime);
     auto it = aliases.find(key);
-    return it != aliases.end() ? it->second : runtime;
+    if (it != aliases.end()) {
+        return it->second;
+    }
+    // No alias hit: fall back to prefix-stripped spelling so any leaked
+    // "RUNTIME_<X>" resolves; already-correct values pass through as-is.
+    return stripRuntimeEnumPrefix(runtime);
+}
+
+// Mirrors normalizeRuntime's enum-leak fix for "precision" (e.g.
+// "PRECISION_W4A16" -> "w4a16"); already-correct values unchanged.
+std::string normalizePrecision(std::string precision) {
+    std::transform(precision.begin(), precision.end(), precision.begin(),
+                   [](unsigned char c) {
+                       return static_cast<char>(std::tolower(c));
+                   });
+    const std::string precision_enum_prefix = "precision_";
+    if (precision.rfind(precision_enum_prefix, 0) == 0) {
+        precision.erase(0, precision_enum_prefix.size());
+    }
+    return precision;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -185,6 +223,18 @@ bool mmprojHasAudioEncoder(const std::string& mmproj_path) {
     return has_audio.value_or(false);
 }
 #endif
+
+// Returns the {filename, spec} pair for the first model_files entry,
+// accepting AI-Hub array shape or the legacy filename-keyed dict shape.
+std::pair<std::string, json> firstModelFileEntry(const json& model_files) {
+    if (model_files.is_array() && !model_files.empty()) {
+        return {model_files.front().value("filename", ""), model_files.front()};
+    }
+    if (model_files.is_object() && !model_files.empty()) {
+        return {model_files.begin().key(), model_files.begin().value()};
+    }
+    return {"", json()};
+}
 
 fs::path resolveBundleRelativePath(
     const std::string& relative_path,
@@ -302,8 +352,8 @@ void ModelConfigManager::scanModelBundles() {
                 std::vector<ModelConfig> components = parseMetadataJson(metadata, bundle_path, processed_dir);
                 // ID: "{model_id}-{runtime}-{precision}", or with a
                 // "_{role}" suffix for a split component.
-                std::string runtime_str = metadata.value("runtime", "genie");
-                std::string precision_str = metadata.value("precision", "float");
+                std::string runtime_str = normalizeRuntime(metadata.value("runtime", "genie"));
+                std::string precision_str = normalizePrecision(metadata.value("precision", "float"));
                 for (auto& config : components) {
                     config.id = config.role.empty()
                         ? model_id + "-" + runtime_str + "-" + precision_str
@@ -1117,9 +1167,9 @@ std::vector<ModelConfig> ModelConfigManager::parseMetadataJson(const json& metad
         }
     }
     else if (config.model_type == "predictive") {
-        auto model_files = metadata.value("model_files", json::object());
-        if (!model_files.empty()) {
-            const std::string model_file = model_files.begin().key();
+        const auto model_files = metadata.value("model_files", json::object());
+        const auto [model_file, _] = firstModelFileEntry(model_files);
+        if (!model_file.empty()) {
             config.config_file = resolveBundleRelativePath(
                 model_file, bundle_path, "model file").string();
         }
@@ -1303,6 +1353,13 @@ std::vector<ModelConfig> ModelConfigManager::parseMetadataJson(const json& metad
         std::string upper;
         for (char c : dt) upper += static_cast<char>(std::toupper(c));
 
+        // Strip AI Hub's leaked "DTYPE_" enum prefix (e.g. "DTYPE_UINT8"),
+        // mirroring stripRuntimeEnumPrefix/normalizePrecision for dtype.
+        const std::string dtype_enum_prefix = "DTYPE_";
+        if (upper.rfind(dtype_enum_prefix, 0) == 0) {
+            upper.erase(0, dtype_enum_prefix.size());
+        }
+
         // Some model bundles spell dtypes out in full (e.g. "FLOAT32") instead
         // of the KFServing v2 abbreviated form ("FP32") — canonicalize known
         // aliases so every consumer (OIP JSON, gRPC InferService, TensorDTOs)
@@ -1328,6 +1385,20 @@ std::vector<ModelConfig> ModelConfigManager::parseMetadataJson(const json& metad
         }
     };
 
+    // Builds one ModelTensorSpec; name comes from the dict key (legacy
+    // shape) or is passed in from the entry's own "name" field (AI-Hub).
+    auto makeTensorSpec = [&](const std::string& name, const json& tensor_info) {
+        ModelTensorSpec spec;
+        spec.name  = name;
+        spec.dtype = normalizeDtype(tensor_info.value("dtype", "FP32"));
+        if (tensor_info.contains("shape") && tensor_info["shape"].is_array()) {
+            for (const auto& d : tensor_info["shape"])
+                spec.shape.push_back(d.get<int64_t>());
+        }
+        applyQuantParams(spec, tensor_info);
+        return spec;
+    };
+
     if (metadata.contains("input_specs") && metadata["input_specs"].is_array()) {
         for (const auto& spec_json : metadata["input_specs"]) {
             ModelTensorSpec spec;
@@ -1340,20 +1411,18 @@ std::vector<ModelConfig> ModelConfigManager::parseMetadataJson(const json& metad
             applyQuantParams(spec, spec_json);
             config.input_specs.push_back(spec);
         }
-    } else if (metadata.contains("model_files") && metadata["model_files"].is_object()) {
-        // Use the first model file entry
-        const auto& first_file = metadata["model_files"].begin().value();
-        if (first_file.contains("inputs") && first_file["inputs"].is_object()) {
-            for (const auto& [tensor_name, tensor_info] : first_file["inputs"].items()) {
-                ModelTensorSpec spec;
-                spec.name  = tensor_name;
-                spec.dtype = normalizeDtype(tensor_info.value("dtype", "FP32"));
-                if (tensor_info.contains("shape") && tensor_info["shape"].is_array()) {
-                    for (const auto& d : tensor_info["shape"])
-                        spec.shape.push_back(d.get<int64_t>());
-                }
-                applyQuantParams(spec, tensor_info);
-                config.input_specs.push_back(spec);
+    } else if (metadata.contains("model_files")) {
+        // Use the first model file entry (array or legacy dict shape).
+        const auto [_, first_file] = firstModelFileEntry(metadata["model_files"]);
+        if (first_file.contains("inputs")) {
+            const auto& inputs = first_file["inputs"];
+            if (inputs.is_array()) {
+                // AI-Hub shape: each entry carries its own "name" field.
+                for (const auto& t : inputs)
+                    config.input_specs.push_back(makeTensorSpec(t.value("name", ""), t));
+            } else if (inputs.is_object()) {
+                for (const auto& [tensor_name, tensor_info] : inputs.items())
+                    config.input_specs.push_back(makeTensorSpec(tensor_name, tensor_info));
             }
         }
     }
@@ -1370,19 +1439,16 @@ std::vector<ModelConfig> ModelConfigManager::parseMetadataJson(const json& metad
             applyQuantParams(spec, spec_json);
             config.output_specs.push_back(spec);
         }
-    } else if (metadata.contains("model_files") && metadata["model_files"].is_object()) {
-        const auto& first_file = metadata["model_files"].begin().value();
-        if (first_file.contains("outputs") && first_file["outputs"].is_object()) {
-            for (const auto& [tensor_name, tensor_info] : first_file["outputs"].items()) {
-                ModelTensorSpec spec;
-                spec.name  = tensor_name;
-                spec.dtype = normalizeDtype(tensor_info.value("dtype", "FP32"));
-                if (tensor_info.contains("shape") && tensor_info["shape"].is_array()) {
-                    for (const auto& d : tensor_info["shape"])
-                        spec.shape.push_back(d.get<int64_t>());
-                }
-                applyQuantParams(spec, tensor_info);
-                config.output_specs.push_back(spec);
+    } else if (metadata.contains("model_files")) {
+        const auto [_, first_file] = firstModelFileEntry(metadata["model_files"]);
+        if (first_file.contains("outputs")) {
+            const auto& outputs = first_file["outputs"];
+            if (outputs.is_array()) {
+                for (const auto& t : outputs)
+                    config.output_specs.push_back(makeTensorSpec(t.value("name", ""), t));
+            } else if (outputs.is_object()) {
+                for (const auto& [tensor_name, tensor_info] : outputs.items())
+                    config.output_specs.push_back(makeTensorSpec(tensor_name, tensor_info));
             }
         }
     }
@@ -1831,7 +1897,17 @@ std::string ModelConfigManager::generateVlmGenieConfig(const json& metadata, con
 int ModelConfigManager::calculateMemoryFromBinFiles(const std::string& bundle_path, const json& model_files) const {
     uintmax_t total_bytes = 0;
 
-    if (!model_files.empty()) {
+    if (model_files.is_array() && !model_files.empty()) {
+        // AI-Hub array shape: filename lives in each entry, not the key
+        // .items() would yield (that's just the stringified index here).
+        for (const auto& file_spec : model_files) {
+            const std::string filename = file_spec.value("filename", "");
+            if (filename.empty()) continue;
+            const fs::path p = resolveBundleRelativePath(
+                filename, bundle_path, "memory-estimation model file");
+            if (fs::is_regular_file(p)) total_bytes += fs::file_size(p);
+        }
+    } else if (model_files.is_object() && !model_files.empty()) {
         for (const auto& [filename, _] : model_files.items()) {
             const fs::path p = resolveBundleRelativePath(
                 filename, bundle_path, "memory-estimation model file");
@@ -1857,7 +1933,10 @@ json ModelConfigManager::rewritePaths(const json& data, const std::string& bundl
     if (data.is_object()) {
         json result = json::object();
         for (const auto& [k, v] : data.items()) {
-            result[k] = rewritePaths(v, bundle_path, processed_config_dir);
+            // model_files entries are plain bundle-relative filenames that
+            // parseMetadataJson resolves itself; never absolutize them here.
+            result[k] = (k == "model_files")
+                ? v : rewritePaths(v, bundle_path, processed_config_dir);
         }
         return result;
     } else if (data.is_array()) {

@@ -58,7 +58,7 @@ public:
     static bool isSupportedModelFile(const std::string& filename);
 
     /**
-     * Download all supported model files from `repo` into
+     * Download supported model files from `repo` into
      * `dest_dir/{org}/{repo}/`, then write `hf_manifest.json`.
      *
      * progress_cb(bytes_done, total_bytes) is called periodically.
@@ -70,5 +70,6 @@ public:
     static std::string pull(
         const std::string& repo,
         const std::string& dest_dir,
+        const std::string& chipset = "",
         std::function<void(int64_t, int64_t)> progress_cb = {});
 };
