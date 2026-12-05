@@ -130,6 +130,60 @@ if [ "${BUILD_ARCH}" != "arm64" ]; then
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Linux performance patch (LITERT_LM_LINUX_PERF_PATCH=false to skip)
+#
+# LiteRT-LM enables these only on Android; this build is Linux aarch64:
+#   - Qualcomm HTP burst mode and QNN log-off for the LLM NPU executor
+#   - NEON argmax over logits and NEON KV-cache slice update
+# Each edit must match exactly, or the build stops (source layout changed).
+# ─────────────────────────────────────────────────────────────────────────────
+if [ "${LITERT_LM_LINUX_PERF_PATCH:-true}" = "true" ]; then
+    echo "Applying Linux performance patch..."
+    python3 - <<'PY'
+import re
+import sys
+
+EXEC = "runtime/executor/llm_litert_npu_compiled_model_executor"
+NEON_OLD = "defined(__ANDROID__) && defined(__ARM_NEON)"
+NEON_NEW = "defined(__ARM_NEON)"
+
+
+def edit(path, old, new, expected, regex=False):
+    text = open(path).read()
+    if regex:
+        text, count = re.subn(old, new, text, flags=re.S)
+    else:
+        count = text.count(old)
+        text = text.replace(old, new)
+    if count != expected:
+        sys.exit("perf patch: %s: expected %d match(es), found %d" % (path, expected, count))
+    open(path, "w").write(text)
+
+
+# Qualcomm options header on all platforms (Google Tensor stays Android-only).
+edit(EXEC + ".cc",
+     '#if defined(__ANDROID__)\n#include "litert/cc/options/litert_google_tensor_options.h"  // from @litert\n'
+     '#include "litert/cc/options/litert_qualcomm_options.h"  // from @litert\n#endif\n',
+     '#include "litert/cc/options/litert_qualcomm_options.h"  // from @litert\n'
+     '#if defined(__ANDROID__)\n#include "litert/cc/options/litert_google_tensor_options.h"  // from @litert\n#endif\n',
+     1)
+
+# Burst mode: run the Qualcomm block on all platforms, keep Google Tensor Android-only.
+edit(EXEC + ".cc",
+     r'#if defined\(__ANDROID__\)\n(  LITERT_ASSIGN_OR_RETURN\(::litert::qualcomm::QualcommOptions & qnn_opts,\n'
+     r'.*?HtpPerformanceMode::kBurst\);\n)(  LITERT_ASSIGN_OR_RETURN\(auto& google_tensor_opts,)',
+     r'\1#if defined(__ANDROID__)\n\2',
+     1, regex=True)
+
+# NEON argmax and KV-cache update.
+edit(EXEC + ".cc", NEON_OLD, NEON_NEW, 3)
+edit(EXEC + "_utils.cc", NEON_OLD, NEON_NEW, 5)
+edit(EXEC + "_utils.h", NEON_OLD, NEON_NEW, 2)
+print("perf patch applied")
+PY
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Build LiteRT-LM with Bazel (using already-built LiteRT via --override_repository)
 # ─────────────────────────────────────────────────────────────────────────────
 echo "Building LiteRT-LM with Bazel (--jobs=${BAZEL_JOBS})..."

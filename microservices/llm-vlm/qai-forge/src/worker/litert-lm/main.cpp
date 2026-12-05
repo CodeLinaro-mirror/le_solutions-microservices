@@ -101,6 +101,16 @@ static void handleTermSignal(int /*signum*/) {
     g_shutdown_requested = 1;
 }
 
+// No SA_RESTART: signal() would restart the blocking read(), so the EINTR
+// check in readMessage() would never see the shutdown flag.
+static void installTermHandler(int signum) {
+    struct sigaction sa;
+    sa.sa_handler = handleTermSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    ::sigaction(signum, &sa, nullptr);
+}
+
 // Thrown by readMessage() when g_shutdown_requested was observed on an
 // EINTR instead of a parsed message.
 struct ShutdownRequested {};
@@ -831,8 +841,8 @@ int main() {
     // See g_shutdown_requested's declaration comment: lets a signal from
     // any source fall through to the bottom-of-main() cleanup instead of
     // being killed immediately via SIGTERM/SIGINT's default disposition.
-    ::signal(SIGTERM, handleTermSignal);
-    ::signal(SIGINT, handleTermSignal);
+    installTermHandler(SIGTERM);
+    installTermHandler(SIGINT);
 
     // Get socket FD from environment (set by InferenceWorkerManager::startWorker)
     const char* sock_fd_env = std::getenv("LLM_SOCKET_FD");
