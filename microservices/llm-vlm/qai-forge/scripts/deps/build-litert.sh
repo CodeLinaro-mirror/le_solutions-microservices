@@ -115,12 +115,13 @@ git config --global http.lowSpeedLimit 0
 git config --global http.lowSpeedTime 999999
 git config --global core.compression 0
 
+git lfs install
+
 i=1
 while [ "$i" -le 8 ]; do
-    # timeout guards against a stalled connection that never errors out on its
-    # own (observed on some networks: the clone hangs indefinitely at 0 bytes/s
-    # instead of failing), which would otherwise bypass this retry loop entirely.
-    if timeout 300 git clone --branch "v${LITERT_VERSION}" --depth 1 https://github.com/google-ai-edge/LiteRT.git "${LITERT_SRC_DIR}"; then
+    # Skip LFS smudge during checkout (it fails the whole clone on one slow
+    # object); LFS content is pulled separately below. timeout guards stalls.
+    if GIT_LFS_SKIP_SMUDGE=1 timeout "${LITERT_GIT_TIMEOUT:-900}" git clone --branch "v${LITERT_VERSION}" --depth 1 https://github.com/google-ai-edge/LiteRT.git "${LITERT_SRC_DIR}"; then
         break
     else
         echo "Clone failed or timed out, retrying in 15 seconds..."
@@ -132,6 +133,19 @@ done
 [ -d "${LITERT_SRC_DIR}/.git" ] || { echo "ERROR: LiteRT clone failed after 8 attempts"; exit 1; }
 
 cd "${LITERT_SRC_DIR}"
+
+i=1
+while [ "$i" -le 8 ]; do
+    if timeout 600 git lfs pull; then
+        break
+    else
+        echo "LFS pull failed or timed out, retrying in 15 seconds..."
+        sleep 15
+        i=$((i + 1))
+    fi
+done
+[ "$i" -le 8 ] || { echo "ERROR: LiteRT LFS pull failed after 8 attempts"; exit 1; }
+
 # Export Qualcomm option C APIs (Lrt*) from libLiteRt.so.
 LITERT_RUNTIME_EXPORTS="${LITERT_SRC_DIR}/litert/build_common/export_litert_runtime_only_linux.lds"
 if [ -f "${LITERT_RUNTIME_EXPORTS}" ] && ! grep -q '^    Lrt\*;' "${LITERT_RUNTIME_EXPORTS}"; then

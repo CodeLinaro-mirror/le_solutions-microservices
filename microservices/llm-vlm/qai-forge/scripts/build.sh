@@ -16,7 +16,7 @@
 #   --deploy-dir PATH           Deployment directory (default: /build/deploy)
 #   --jobs N                    Number of parallel jobs (default: nproc)
 #   --enable-litert             Build LiteRT v2.1.5
-#   --enable-litert-lm          Build LiteRT-LM v0.14.0
+#   --enable-litert-lm          Build LiteRT v2.1.x and LiteRT-LM v0.14.0 on top
 #   --enable-llamacpp           Build llama.cpp (plain variant)
 #   --enable-llamacpp-hexagon   Build llama.cpp with Hexagon NPU
 #   --skip-fastrpc              Skip fastrpc build (use platform package)
@@ -189,8 +189,8 @@ if [ "$SKIP_DEPS" = "false" ]; then
         (cd "${STB_SRC_DIR}" && git checkout "${STB_GIT_REF}")
     fi
 
-    # Build LiteRT if requested
-    if [ "$BUILD_LITERT" = "true" ]; then
+    # LiteRT-LM builds on top of LiteRT, so --enable-litert-lm builds both.
+    if [ "$BUILD_LITERT" = "true" ] || [ "$BUILD_LITERT_LM" = "true" ]; then
         echo "Building LiteRT..."
         sh "${SCRIPT_DIR}/deps/build-litert.sh"
     fi
@@ -208,12 +208,10 @@ if [ "$SKIP_DEPS" = "false" ]; then
             (cd "${MINJA_SRC_DIR}" && git checkout "${MINJA_GIT_REF}")
         fi
 
+        # Same build as the QAIServe and responses images (includes Rust wrappers).
         echo "Building LiteRT-LM..."
-        sh "${SCRIPT_DIR}/deps/build-litert-lm-standalone.sh"
-
-        # Build Rust wrappers after LiteRT-LM
-        echo "Building Rust wrappers..."
-        sh "${SCRIPT_DIR}/deps/build-rust-wrappers.sh"
+        BUILD_LITERT_LM_CLI_TOOLS="${BUILD_LITERT_LM_CLI_TOOLS:-false}" \
+            sh "${SCRIPT_DIR}/deps/build-litert-lm-incremental.sh"
     fi
 
     # Build llama.cpp (plain variant)
@@ -258,7 +256,8 @@ cmake -S "${QAI_FORGE_DIR}" -B "${QAI_FORGE_DIR}/build" \
     -DQAI_FORGE_BUILD_LITERT_LM="${BUILD_LITERT_LM}" \
     -DLITERT_LM_INCLUDE_PATH=/usr/include \
     -DQAI_FORGE_BUILD_LLAMACPP="${BUILD_LLAMACPP}" \
-    -DLLAMACPP_INCLUDE_PATH=/usr/include
+    -DLLAMACPP_INCLUDE_PATH=/usr/include \
+    -DLLAMACPP_LIB_PATH=/usr/lib
 
 # Build
 echo "Building qai-forge..."

@@ -5,6 +5,10 @@
 # Build arguments for modular backend configuration
 # ─────────────────────────────────────────────────────────────────────────────
 ARG BUILD_LITERT_LM=true
+ARG BUILD_LITERT_LM_CLI_TOOLS=false
+ARG LITERT_VERSION=2.1.6
+ARG LITERT_LM_VERSION=0.14.0
+ARG BAZEL_JOBS=4
 ARG BUILD_LLAMACPP=false
 ARG QAIRT_SDK_VERSION=2.51.0.260929
 ARG BUILD_GENIE=true
@@ -19,30 +23,53 @@ ARG BUILD_QNN=true
 # source for /run/device-model DSP RPC path; Drogon built from source with
 # DB/cache backends disabled (avoids libpq via apt).
 #
-# Stages: 0 litert_lm_builder, 1 llamacpp_builder (both conditional via
-# shell if), 2 builder (compile+strip), 3 stager (cherry-pick runtime .so),
-# 4 runtime (distroless/cc-debian13). Privilege drop by the C++ binary.
+# Stages: qairt_fetcher, 0 litert_builder, 0b litert_lm_builder (LiteRT and
+# LiteRT-LM are built exactly as in QAIServe/Dockerfile), 1 llamacpp_builder
+# (conditional via shell if), 2 builder (compile+strip), 3 stager
+# (cherry-pick runtime .so), 4 runtime (distroless/cc-debian13). Privilege
+# drop by the C++ binary.
 #
 # Match QAIServe's trixie builder/stager and Debian 13 runtime so llama.cpp
 # uses the same compiler and the deployed libraries share a compatible ABI.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Stage 0: LiteRT-LM Builder (conditional via shell if) — cross-compiles for
-# AArch64 natively on $BUILDPLATFORM when BUILD_LITERT_LM=true, avoiding
-# QEMU (see QAIServe/Dockerfile's litert_lm_builder stage for full rationale).
-FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS litert_lm_builder
+# qairt_fetcher: downloads the QAIRT SDK once, reused by later stages.
+FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS qairt_fetcher
 
-# Re-declare ARG after FROM (required for ARG to be available in this stage)
-ARG BUILD_LITERT_LM=false
 ARG QAIRT_SDK_VERSION
 
-# Always create minimal directory structure (required for COPY --from= to succeed)
-ENV LITERT_LM_DEPLOY_DIR=/mnt/work/deploy/usr
-RUN mkdir -p ${LITERT_LM_DEPLOY_DIR}/lib ${LITERT_LM_DEPLOY_DIR}/include ${LITERT_LM_DEPLOY_DIR}/bin
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        wget \
+        unzip \
+        ca-certificates \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
 
-# Conditional build using modular scripts when BUILD_LITERT_LM=true
+RUN mkdir -p /opt/qairt-sdk && \
+    cd /opt/qairt-sdk && \
+    i=1; \
+    while [ "$i" -le 10 ]; do \
+        wget -c -t 1 -T 120 --no-verbose -O "v${QAIRT_SDK_VERSION}.zip" \
+            "https://softwarecenter.qualcomm.com/api/download/software/sdks/Qualcomm_AI_Runtime_Community/All/${QAIRT_SDK_VERSION}/v${QAIRT_SDK_VERSION}.zip" && break; \
+        echo "Download attempt $i failed, retrying in 15 seconds..."; \
+        sleep 15; \
+        i=$((i + 1)); \
+    done && \
+    [ -f "v${QAIRT_SDK_VERSION}.zip" ] || { echo "ERROR: QAIRT SDK download failed after 10 attempts"; exit 1; } && \
+    unzip "v${QAIRT_SDK_VERSION}.zip" && \
+    rm -f "v${QAIRT_SDK_VERSION}.zip"
+
+# litert_builder: LiteRT with QNN dispatch and compiler plugin, as in QAIServe.
+# Skipped (empty tree) unless BUILD_LITERT_LM=true.
+FROM --platform=$BUILDPLATFORM ubuntu:22.04 AS litert_builder
+
+ARG BUILD_LITERT_LM
+ARG QAIRT_SDK_VERSION
+ARG LITERT_VERSION
+ARG BAZEL_JOBS
+ENV BAZEL_JOBS=${BAZEL_JOBS}
+
 RUN if [ "$BUILD_LITERT_LM" = "true" ]; then \
-        echo "=== Building LiteRT-LM (BUILD_LITERT_LM=true) ===" && \
         apt-get update && apt-get install -y --no-install-recommends \
             build-essential \
             clang \
@@ -65,25 +92,46 @@ RUN if [ "$BUILD_LITERT_LM" = "true" ]; then \
             patch \
             pkg-config \
             file \
-            default-jdk-headless \
-            binutils \
             patchelf \
+            default-jdk-headless \
         && apt-get clean \
         && rm -rf /var/lib/apt/lists/*; \
-    else \
-        echo "=== Skipping LiteRT-LM build (BUILD_LITERT_LM=false) ==="; \
     fi
 
-# Build LiteRT-LM and Rust wrappers using modular scripts (only if BUILD_LITERT_LM=true)
-ENV LITERT_LM_VERSION=v0.14.0
-ENV QAIRT_VERSION=${QAIRT_SDK_VERSION}
-ENV LITERT_LM_SRC_DIR=/mnt/work/src/litert-lm
-ENV QAIRT_DIR=/tmp/qairt
 ENV BAZELISK_VERSION=v1.28.1
+RUN if [ "$BUILD_LITERT_LM" = "true" ]; then \
+        BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
+        wget -t 3 -T 120 --no-verbose \
+            -O /usr/local/bin/bazel \
+            "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-${BUILD_ARCH}" && \
+        chmod +x /usr/local/bin/bazel; \
+    fi
 
-# Registers local_config_embedded_arm as a platform-aware toolchain —
-# required for --platforms=...:linux_aarch64 resolution when cross-compiling
-# (see QAIServe/Dockerfile's litert_builder stage for the full rationale).
+ENV LITERT_VERSION=${LITERT_VERSION}
+ENV QAIRT_LITERT_VERSION=${QAIRT_SDK_VERSION}
+ENV LITERT_SRC_DIR=/mnt/work/src/litert
+ENV LITERT_DEPLOY_DIR=/mnt/work/deploy/usr
+ENV QAIRT_LITERT_DIR=/tmp/qairt-litert
+ENV LITERT_QAIRT_SDK=/tmp/qairt-litert/
+ENV HERMETIC_PYTHON_VERSION=3.10
+ENV PYTHON_BIN_PATH=/usr/bin/python3
+ENV PYTHON_LIB_PATH=/usr/lib/python3/dist-packages
+ENV TF_NEED_CUDA=0
+ENV TF_NEED_ROCM=0
+ENV TF_NEED_TENSORRT=0
+ENV TF_NEED_OPENCL_SYCL=0
+ENV TF_NEED_OPENCL=0
+ENV TF_NEED_MPI=0
+ENV TF_NEED_COMPUTECPP=0
+ENV TF_NEED_CLANG=1
+ENV CLANG_COMPILER_PATH=/usr/bin/clang
+ENV TF_SET_ANDROID_WORKSPACE=0
+ENV TF_DOWNLOAD_CLANG=0
+ENV TF_ENABLE_XLA=0
+
+COPY --from=qairt_fetcher /opt/qairt-sdk ${QAIRT_LITERT_DIR}
+
+# Platform-aware aarch64 toolchain (see build-litert.sh).
 RUN { \
       echo '# SPDX-License-Identifier: BSD-3-Clause-Clear'; \
       echo 'package(default_visibility = ["//visibility:public"])'; \
@@ -103,17 +151,61 @@ RUN { \
       echo ')'; \
     } > /tmp/litert-cross-compile-toolchains-BUILD
 
-COPY qai-forge/scripts/deps/build-litert-lm-standalone.sh /tmp/
+COPY qai-forge/scripts/deps/build-litert.sh /tmp/
+RUN mkdir -p ${LITERT_DEPLOY_DIR}/lib ${LITERT_DEPLOY_DIR}/bin ${LITERT_DEPLOY_DIR}/include && \
+    chmod +x /tmp/build-litert.sh && \
+    if [ "$BUILD_LITERT_LM" = "true" ]; then \
+        /tmp/build-litert.sh; \
+    else \
+        echo "=== Skipping LiteRT build (BUILD_LITERT_LM=false) ==="; \
+    fi && \
+    rm /tmp/build-litert.sh /tmp/litert-cross-compile-toolchains-BUILD
+
+# litert_lm_builder: LiteRT-LM on top of LiteRT. Identical to QAIServe.
+FROM litert_builder AS litert_lm_builder
+
+ARG BUILD_LITERT_LM
+ARG BUILD_LITERT_LM_CLI_TOOLS
+ARG LITERT_LM_VERSION
+ARG BAZEL_JOBS
+ENV BUILD_LITERT_LM_CLI_TOOLS=${BUILD_LITERT_LM_CLI_TOOLS}
+ENV LITERT_LM_VERSION=${LITERT_LM_VERSION}
+ENV BAZEL_JOBS=${BAZEL_JOBS}
+
+ENV LITERT_SRC_DIR=/mnt/work/src/litert
+ENV LITERT_LM_SRC_DIR=/mnt/work/src/litert-lm
+ENV LITERT_LM_DEPLOY_DIR=/mnt/work/deploy/usr
+
+RUN mkdir -p ${LITERT_LM_DEPLOY_DIR}/lib ${LITERT_LM_DEPLOY_DIR}/bin ${LITERT_LM_DEPLOY_DIR}/include
+
+RUN { \
+      echo '# SPDX-License-Identifier: BSD-3-Clause-Clear'; \
+      echo 'package(default_visibility = ["//visibility:public"])'; \
+      echo ''; \
+      echo 'toolchain('; \
+      echo '    name = "cc_toolchain_aarch64",'; \
+      echo '    exec_compatible_with = ['; \
+      echo '        "@platforms//cpu:x86_64",'; \
+      echo '        "@platforms//os:linux",'; \
+      echo '    ],'; \
+      echo '    target_compatible_with = ['; \
+      echo '        "@platforms//cpu:aarch64",'; \
+      echo '        "@platforms//os:linux",'; \
+      echo '    ],'; \
+      echo '    toolchain = "@local_config_embedded_arm//:cc-compiler-aarch64",'; \
+      echo '    toolchain_type = "@bazel_tools//tools/cpp:toolchain_type",'; \
+      echo ')'; \
+    } > /tmp/litert-cross-compile-toolchains-BUILD
+
+COPY qai-forge/scripts/deps/build-litert-lm-incremental.sh /tmp/
 COPY qai-forge/scripts/deps/build-rust-wrappers.sh /tmp/
-RUN if [ "$BUILD_LITERT_LM" = "true" ]; then \
-        chmod +x /tmp/build-litert-lm-standalone.sh && \
-        /tmp/build-litert-lm-standalone.sh && \
-        rm /tmp/build-litert-lm-standalone.sh && \
-        chmod +x /tmp/build-rust-wrappers.sh && \
-        /tmp/build-rust-wrappers.sh && \
-        rm /tmp/build-rust-wrappers.sh; \
-        rm -f /tmp/litert-cross-compile-toolchains-BUILD; \
-    fi
+RUN chmod +x /tmp/build-litert-lm-incremental.sh /tmp/build-rust-wrappers.sh && \
+    if [ "$BUILD_LITERT_LM" = "true" ]; then \
+        /tmp/build-litert-lm-incremental.sh; \
+    else \
+        echo "=== Skipping LiteRT-LM build (BUILD_LITERT_LM=false) ==="; \
+    fi && \
+    rm /tmp/build-litert-lm-incremental.sh /tmp/build-rust-wrappers.sh /tmp/litert-cross-compile-toolchains-BUILD
 
 # Stage 1: llama.cpp Builder (conditional via shell if) — cross-compiles
 # with Hexagon NPU backend for AArch64 when BUILD_LLAMACPP=true, no QEMU
@@ -238,6 +330,7 @@ RUN chmod +x /tmp/build-drogon.sh && /tmp/build-drogon.sh && rm /tmp/build-drogo
 # Fetch and install QAIRT SDK using modular script
 ENV QAIRT_VERSION=${QAIRT_SDK_VERSION}
 ENV QAIRT_DOWNLOAD_DIR=/tmp/qairt-download
+COPY --from=qairt_fetcher /opt/qairt-sdk ${QAIRT_DOWNLOAD_DIR}
 COPY qai-forge/scripts/deps/fetch-qairt-sdk.sh /tmp/
 RUN chmod +x /tmp/fetch-qairt-sdk.sh && /tmp/fetch-qairt-sdk.sh && rm /tmp/fetch-qairt-sdk.sh
 
@@ -374,6 +467,7 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
         -DLITERT_LM_INCLUDE_PATH=/usr/include \
         -DQAI_FORGE_BUILD_LLAMACPP=${BUILD_LLAMACPP} \
         -DLLAMACPP_INCLUDE_PATH=${LLAMACPP_HEADERS_DIR} \
+        -DLLAMACPP_LIB_PATH=${DEPLOY_DIR}/usr/lib \
         -DCMAKE_INSTALL_PREFIX=${DEPLOY_DIR}/usr \
         -DCMAKE_PREFIX_PATH=${DEPLOY_DIR}/usr && \
     cmake --build /build/qai-forge/build -j$(nproc) && \
@@ -407,6 +501,17 @@ RUN echo "Verifying LiteRT-LM library dependencies:" \
            }; \
        fi \
     && echo "✓ LiteRT-LM dependencies verified"
+
+# Fail the build if the Rust bridge symbols are missing from the C API library.
+RUN if [ -f "${DEPLOY_DIR}/usr/lib/liblitert_lm_c_api.so" ]; then \
+        missing="$(aarch64-linux-gnu-nm -D --undefined-only ${DEPLOY_DIR}/usr/lib/liblitert_lm_c_api.so \
+            | grep -E 'litert\$lm\$cxxbridge1\$|cxxbridge1\$(box|rust_vec)\$litert' || true)"; \
+        if [ -n "${missing}" ]; then \
+            echo "ERROR: liblitert_lm_c_api.so has undefined LiteRT-LM Rust bridge symbols:"; \
+            echo "${missing}" | head -5; \
+            exit 1; \
+        fi; \
+    fi
 
 # Uses aarch64 cross-strip when cross-compiling (native `strip` can't
 # operate on cross-compiled ELF files).
@@ -487,6 +592,8 @@ ENV GENAI_VLM_WORKER_BINARY=/usr/bin/genai-vlm-inference-worker
 ENV LLAMACPP_WORKER_BINARY=/usr/bin/llamacpp-inference-worker
 ENV LITERT_LM_WORKER_BINARY=/usr/bin/litert-lm-inference-worker
 ENV LITERT_LM_BACKEND=npu
+ENV LITERT_DISPATCH_DIR=/usr/lib
+ENV LITERT_COMPILER_PLUGIN_DIR=/usr/lib
 # Directory PluginLoader scans at startup for qaiforge_plugin_*.so files
 # (RuntimePluginRegistry). Matches QAI_FORGE_PLUGIN_INSTALL_SUBDIR's install
 # location relative to CMAKE_INSTALL_PREFIX in qai-forge/CMakeLists.txt —

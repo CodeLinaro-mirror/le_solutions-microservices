@@ -49,12 +49,15 @@ if [ "${BUILD_ARCH}" = "arm64" ]; then
     FASTRPC_CC=gcc
     FASTRPC_CXX=g++
     FASTRPC_CONFIGURE_ARGS=""
+    FASTRPC_PKG_CONFIG_DIR=""
     LLAMACPP_CROSS_CMAKE_ARGS=""
     STRIP_BIN=strip
 else
     FASTRPC_CC=aarch64-linux-gnu-gcc
     FASTRPC_CXX=aarch64-linux-gnu-g++
     FASTRPC_CONFIGURE_ARGS="--host=aarch64-linux-gnu"
+    # Only libyaml-dev:arm64 is installed; point pkg-config at it (as build-fastrpc.sh does).
+    FASTRPC_PKG_CONFIG_DIR=/usr/lib/aarch64-linux-gnu/pkgconfig
     # CMAKE_SYSTEM_NAME/CMAKE_SYSTEM_PROCESSOR required: ggml probes
     # CMAKE_SYSTEM_PROCESSOR for codegen flags, defaulting to x86_64 and
     # adding -mavx2 etc. that aarch64-linux-gnu-gcc rejects otherwise.
@@ -69,8 +72,14 @@ echo "Building fastrpc..."
 git clone --depth 1 https://github.com/quic/fastrpc.git /tmp/fastrpc
 cd /tmp/fastrpc
 autoreconf -is
-CC="${FASTRPC_CC}" CFLAGS='-UMACHINE_NAME_PATH -DMACHINE_NAME_PATH=\"/run/device-model\"' \
-    ./configure --prefix=/usr --libdir=/usr/lib ${FASTRPC_CONFIGURE_ARGS}
+(
+    if [ -n "${FASTRPC_PKG_CONFIG_DIR}" ]; then
+        export PKG_CONFIG_PATH="${FASTRPC_PKG_CONFIG_DIR}"
+        export PKG_CONFIG_LIBDIR="${FASTRPC_PKG_CONFIG_DIR}"
+    fi
+    CC="${FASTRPC_CC}" CFLAGS='-UMACHINE_NAME_PATH -DMACHINE_NAME_PATH=\"/run/device-model\"' \
+        ./configure --prefix=/usr --libdir=/usr/lib ${FASTRPC_CONFIGURE_ARGS}
+)
 make -j"$(nproc)"
 make install
 find /tmp/fastrpc -name 'remote.h' -exec cp {} /usr/include/ \;

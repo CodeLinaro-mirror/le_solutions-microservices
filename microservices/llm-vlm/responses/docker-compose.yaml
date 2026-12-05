@@ -130,6 +130,8 @@ services:
       - GGML_HEXAGON_HOSTBUF=0
       - GGML_HEXAGON_OPBATCH=64
 
+      - LITERT_LM_DISPATCH_LIB_DIR=${LITERT_LM_DISPATCH_LIB_DIR:-/usr/lib}
+
       # Unset so QnnTopologyProbe auto-detects this board's HTP topology;
       # set only to force a built-in preset (iq9|ventunoq) if auto-probing fails.
       - QAI_FORGE_PLATFORM=${QAI_FORGE_PLATFORM:-}
