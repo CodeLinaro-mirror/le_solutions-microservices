@@ -23,6 +23,7 @@ int httpStatusFor(GenAIErrorCode code) {
         case GenAIErrorCode::REQUEST_CONFLICT:         return 409;
         case GenAIErrorCode::RESPONSE_NOT_FOUND:       return 404;
         case GenAIErrorCode::NOT_IMPLEMENTED:          return 501;
+        case GenAIErrorCode::REQUEST_CANCELLED:        return 409;
     }
     return 500;  // unreachable: silences -Wreturn-type without a default: case
 }
@@ -47,6 +48,8 @@ bool requiresBackendRecovery(GenAIErrorCode code) {
         case GenAIErrorCode::REQUEST_CONFLICT:         return false;
         case GenAIErrorCode::RESPONSE_NOT_FOUND:       return false;
         case GenAIErrorCode::NOT_IMPLEMENTED:          return true;
+        // Cancellation is a client action, not a backend fault.
+        case GenAIErrorCode::REQUEST_CANCELLED:        return false;
     }
     return true;  // unreachable: silences -Wreturn-type without a default: case
 }
@@ -69,6 +72,7 @@ const char* wireCodeFor(GenAIErrorCode code) {
         case GenAIErrorCode::REQUEST_CONFLICT:         return "request_conflict";
         case GenAIErrorCode::RESPONSE_NOT_FOUND:       return "response_not_found";
         case GenAIErrorCode::NOT_IMPLEMENTED:          return "not_implemented";
+        case GenAIErrorCode::REQUEST_CANCELLED:        return "request_cancelled";
     }
     return "internal_error";  // unreachable
 }

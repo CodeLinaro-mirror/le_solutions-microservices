@@ -37,11 +37,14 @@
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/QaiForge.h"
 #include <nlohmann/json.hpp>
+#include <trantor/net/EventLoop.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <iostream>
 #include <optional>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1258,51 +1261,108 @@ void ResponsesController::createResponse(
 
             } else {
                 // ── MCP Non-streaming ─────────────────────────────────────────
-                McpAgenticLoop loop(registry, max_iterations);
-                McpLoopResult loop_result =
-                    loop.run(
-                        mcp_request,
-                        mcp_function_tools,
-                        response_id,
-                        mcp_options);
+                // Run the MCP loop on a background thread: it blocks
+                // for the whole tool-call cycle, unlike generate().
+                auto* loop_event =
+                    trantor::EventLoop::getEventLoopOfCurrentThread();
+                std::thread([mcp_request, mcp_function_tools, response_id,
+                             mcp_options, model, previous_response_id,
+                             metadata, max_iterations,
+                             begin_created_at = begin.created_at,
+                             loop_event, callback]() mutable {
+                    HttpResponsePtr response;
+                    try {
+                        McpAgenticLoop loop(
+                            McpClientRegistry::getInstance(), max_iterations);
+                        McpLoopResult loop_result =
+                            loop.run(
+                                mcp_request,
+                                mcp_function_tools,
+                                response_id,
+                                mcp_options);
 
-                json output = ResponsesUtils::build_output_array(
-                    loop_result.final_response, loop_result.call_records);
-                json response_obj = ResponsesUtils::build_response_object(
-                    response_id, model, output,
-                    loop_result.truncated ? "incomplete" : "completed",
-                    loop_result.final_response.prompt_tokens,
-                    loop_result.final_response.completion_tokens,
-                    begin.created_at,
-                    json(nullptr),
-                    loop_result.truncated
-                        ? json({{"reason", "max_tool_calls"}})
-                        : json(nullptr),
-                    previous_response_id,
-                    metadata);
-                bool completed = store.completeResponse(
-                    response_id,
-                    loop_result.generated_messages,
-                    output,
-                    response_obj,
-                    response_obj["usage"]);
-                if (!completed) {
-                    std::optional<json> cancelled_response =
-                        get_stored_cancelled_response_object(response_id);
-                    if (cancelled_response.has_value()) {
-                        callback(make_json_response(
-                            cancelled_response.value(), k200OK));
-                    } else {
-                        callback(make_error_response(
-                            409,
-                            "Response completion could not be stored",
-                            "invalid_request_error"));
+                        json output = ResponsesUtils::build_output_array(
+                            loop_result.final_response, loop_result.call_records);
+                        json response_obj = ResponsesUtils::build_response_object(
+                            response_id, model, output,
+                            loop_result.truncated ? "incomplete" : "completed",
+                            loop_result.final_response.prompt_tokens,
+                            loop_result.final_response.completion_tokens,
+                            begin_created_at,
+                            json(nullptr),
+                            loop_result.truncated
+                                ? json({{"reason", "max_tool_calls"}})
+                                : json(nullptr),
+                            previous_response_id,
+                            metadata);
+                        bool completed =
+                            ResponseStore::getInstance().completeResponse(
+                                response_id,
+                                loop_result.generated_messages,
+                                output,
+                                response_obj,
+                                response_obj["usage"]);
+                        if (!completed) {
+                            std::optional<json> cancelled_response =
+                                get_stored_cancelled_response_object(
+                                    response_id);
+                            if (cancelled_response.has_value()) {
+                                response = make_json_response(
+                                    cancelled_response.value(), k200OK);
+                            } else {
+                                response = make_error_response(
+                                    409,
+                                    "Response completion could not be stored",
+                                    "invalid_request_error");
+                            }
+                        } else {
+                            response = make_json_response(response_obj, k200OK);
+                        }
+                    } catch (const GenAIException& e) {
+                        qai_forge::QaiForge::getInstance().cancel(response_id);
+                        bool failed = ResponseStore::getInstance().failResponse(
+                            response_id,
+                            make_store_error_object(
+                                qai_forge::errors::httpStatusFor(e.code) >= 500
+                                    ? "server_error"
+                                    : "invalid_request_error",
+                                e.message));
+                        if (!failed) {
+                            std::optional<json> cancelled_response =
+                                get_stored_cancelled_response_object(
+                                    response_id);
+                            if (cancelled_response.has_value()) {
+                                response = make_json_response(
+                                    cancelled_response.value(), k200OK);
+                            }
+                        }
+                        if (!response) {
+                            response = common::errors::makeErrorResponse(e);
+                        }
+                    } catch (const std::exception& e) {
+                        qai_forge::QaiForge::getInstance().cancel(response_id);
+                        bool failed = ResponseStore::getInstance().failResponse(
+                            response_id,
+                            make_store_error_object(
+                                "server_error", e.what()));
+                        if (!failed) {
+                            std::optional<json> cancelled_response =
+                                get_stored_cancelled_response_object(
+                                    response_id);
+                            if (cancelled_response.has_value()) {
+                                response = make_json_response(
+                                    cancelled_response.value(), k200OK);
+                            }
+                        }
+                        if (!response) {
+                            response = make_error_response(500,
+                                std::string("Internal server error: ") + e.what());
+                        }
                     }
-                    return;
-                }
-
-                auto resp = make_json_response(response_obj, k200OK);
-                callback(resp);
+                    loop_event->queueInLoop([callback, response]() {
+                        callback(response);
+                    });
+                }).detach();
             }
 
         } catch (const GenAIException& e) {
@@ -1488,8 +1548,8 @@ void ResponsesController::createResponse(
              << response_id << " model=" << model
              << " stream=" << (streaming ? "true" : "false"));
 
-    try {
-        if (streaming) {
+    if (streaming) {
+        try {
             // ── Streaming: emit Responses API SSE events ──────────────────────
             auto resp = HttpResponse::newAsyncStreamResponse(
                 [standard_request, invoke_options, response_id, model,
@@ -1499,20 +1559,25 @@ void ResponsesController::createResponse(
                  begin_created_at = begin.created_at](ResponseStreamPtr stream) {
                 // Convert unique_ptr to shared_ptr so callbacks can keep stream alive
                 auto shared_stream = std::shared_ptr<ResponseStream>(std::move(stream));
-                auto stream_ptr = shared_stream.get();
 
-                // Create emit_event as a shared function that can be captured in callbacks
-                auto emit_event_impl = [](ResponseStream* stream, const std::string& event_type,
-                                          const json& data) {
-                    stream->send("event: " + event_type + "\n");
-                    stream->send("data: " + data.dump() + "\n\n");
-                    // Yield control to allow Drogon's event loop to flush the stream
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                // send() only reports a closed connection once the IO loop
+                // processes the close event; best-effort disconnect check.
+                auto cancelled = std::make_shared<std::atomic<bool>>(false);
+                auto trySend = [shared_stream, cancelled, response_id](
+                                   const std::string& data) {
+                    if (cancelled->load()) return;
+                    if (!shared_stream->send(data) && !cancelled->exchange(true)) {
+                        qai_forge::QaiForge::getInstance().cancel(response_id);
+                    }
                 };
 
-                auto emit_event = [stream_ptr, emit_event_impl](const std::string& event_type,
-                                                                 const json& data) {
-                    emit_event_impl(stream_ptr, event_type, data);
+                // Create emit_event as a shared function that can be captured in callbacks
+                auto emit_event = [trySend](const std::string& event_type,
+                                             const json& data) {
+                    trySend("event: " + event_type + "\n");
+                    trySend("data: " + data.dump() + "\n\n");
+                    // Yield control to allow Drogon's event loop to flush the stream
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 };
 
                     // response.created event
@@ -1569,11 +1634,10 @@ void ResponsesController::createResponse(
                             // Use new async API - callbacks will handle completion
                             qai_forge::StreamCallbacks callbacks;
 
-                            callbacks.onToken = [shared_stream, expose_function_tools,
+                            callbacks.onToken = [trySend, expose_function_tools,
                                                 message_output_index,
                                                 shared_full_text,
                                                 shared_callback_count](const StreamChunk& chunk) {
-                                auto stream_ptr = shared_stream.get();
                             (*shared_callback_count)++;
 
                             if (chunk.content_delta.has_value()
@@ -1581,8 +1645,8 @@ void ResponsesController::createResponse(
                                 *shared_full_text += chunk.content_delta.value();
 
                                 if (!expose_function_tools) {
-                                    stream_ptr->send("event: response.output_text.delta\n");
-                                    stream_ptr->send("data: " + json({
+                                    trySend("event: response.output_text.delta\n");
+                                    trySend("data: " + json({
                                         {"type",          "response.output_text.delta"},
                                         {"output_index",  message_output_index},
                                         {"content_index", 0},
@@ -1593,8 +1657,8 @@ void ResponsesController::createResponse(
                             }
                             if (chunk.reasoning_content.has_value()
                                 && !chunk.reasoning_content.value().empty()) {
-                                stream_ptr->send("event: response.reasoning.delta\n");
-                                stream_ptr->send("data: " + json({
+                                trySend("event: response.reasoning.delta\n");
+                                trySend("data: " + json({
                                     {"type",         "response.reasoning.delta"},
                                     {"output_index", message_output_index},
                                     {"delta",        chunk.reasoning_content.value()}
@@ -1603,7 +1667,7 @@ void ResponsesController::createResponse(
                             }
                         };
 
-                        callbacks.onComplete = [shared_stream, response_id, model,
+                        callbacks.onComplete = [shared_stream, trySend, response_id, model,
                                                previous_response_id, metadata, function_tool_policy,
                                                function_tools, has_function_tools, expose_function_tools,
                                                begin_created_at,
@@ -1612,10 +1676,9 @@ void ResponsesController::createResponse(
                                                    const StandardResponse& response) {
                             LOG_INFO("[ResponsesController] generateStream completed: response=" << response_id);
 
-                            auto stream_ptr = shared_stream.get();
-                            auto emit_event = [stream_ptr](const std::string& event_type, const json& data) {
-                                stream_ptr->send("event: " + event_type + "\n");
-                                stream_ptr->send("data: " + data.dump() + "\n\n");
+                            auto emit_event = [trySend](const std::string& event_type, const json& data) {
+                                trySend("event: " + event_type + "\n");
+                                trySend("data: " + data.dump() + "\n\n");
                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             };
 
@@ -1739,18 +1802,17 @@ void ResponsesController::createResponse(
                                 }
                             }
 
-                            stream_ptr->send("data: [DONE]\n\n");
-                            stream_ptr->close();
+                            trySend("data: [DONE]\n\n");
+                            shared_stream->close();
                         };
 
-                        callbacks.onError = [shared_stream, response_id](const GenAIException& error) {
+                        callbacks.onError = [shared_stream, trySend, response_id](const GenAIException& error) {
                             LOG_ERROR("[ResponsesController] generateStream error: response="
                                      << response_id << " error=" << error.message);
 
-                            auto stream_ptr = shared_stream.get();
-                            auto emit_event = [stream_ptr](const std::string& event_type, const json& data) {
-                                stream_ptr->send("event: " + event_type + "\n");
-                                stream_ptr->send("data: " + data.dump() + "\n\n");
+                            auto emit_event = [trySend](const std::string& event_type, const json& data) {
+                                trySend("event: " + event_type + "\n");
+                                trySend("data: " + data.dump() + "\n\n");
                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             };
 
@@ -1784,17 +1846,16 @@ void ResponsesController::createResponse(
                                 });
                             }
 
-                            stream_ptr->send("data: [DONE]\n\n");
-                            stream_ptr->close();
+                            trySend("data: [DONE]\n\n");
+                            shared_stream->close();
                         };
 
-                        callbacks.onCancelled = [shared_stream, response_id]() {
+                        callbacks.onCancelled = [shared_stream, trySend, response_id]() {
                             LOG_INFO("[ResponsesController] generateStream cancelled: response=" << response_id);
 
-                            auto stream_ptr = shared_stream.get();
-                            auto emit_event = [stream_ptr](const std::string& event_type, const json& data) {
-                                stream_ptr->send("event: " + event_type + "\n");
-                                stream_ptr->send("data: " + data.dump() + "\n\n");
+                            auto emit_event = [trySend](const std::string& event_type, const json& data) {
+                                trySend("event: " + event_type + "\n");
+                                trySend("data: " + data.dump() + "\n\n");
                                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                             };
 
@@ -1807,8 +1868,8 @@ void ResponsesController::createResponse(
                                 });
                             }
 
-                            stream_ptr->send("data: [DONE]\n\n");
-                            stream_ptr->close();
+                            trySend("data: [DONE]\n\n");
+                            shared_stream->close();
                         };
 
                         // Submit async - returns immediately, callbacks handle completion
@@ -1826,8 +1887,8 @@ void ResponsesController::createResponse(
                             {"code",    qai_forge::errors::wireCodeFor(e.code)},
                             {"message", e.message}
                         });
-                        stream->send("data: [DONE]\n\n");
-                        stream->close();
+                        trySend("data: [DONE]\n\n");
+                        shared_stream->close();
                     } catch (const std::exception& e) {
                         LOG_ERROR("[ResponsesController] Exception in generateStream setup: " << e.what());
                         emit_event("error", {
@@ -1835,8 +1896,8 @@ void ResponsesController::createResponse(
                             {"code",    "server_error"},
                             {"message", e.what()}
                         });
-                        stream->send("data: [DONE]\n\n");
-                        stream->close();
+                        trySend("data: [DONE]\n\n");
+                        shared_stream->close();
                     }
                 }
             );
@@ -1844,9 +1905,55 @@ void ResponsesController::createResponse(
             resp->addHeader("Cache-Control", "no-cache");
             resp->addHeader("Connection", "keep-alive");
             callback(resp);
+        } catch (const GenAIException& e) {
+            bool failed = store.failResponse(
+                response_id,
+                make_store_error_object(
+                    qai_forge::errors::httpStatusFor(e.code) >= 500
+                        ? "server_error" : "invalid_request_error",
+                    e.message));
+            if (!failed) {
+                std::optional<json> cancelled_response =
+                    get_stored_cancelled_response_object(response_id);
+                if (cancelled_response.has_value()) {
+                    callback(make_json_response(cancelled_response.value(), k200OK));
+                    return;
+                }
+            }
+            callback(common::errors::makeErrorResponse(e));
+            return;
+        } catch (const std::exception& e) {
+            bool failed = store.failResponse(
+                response_id,
+                make_store_error_object(
+                    "server_error",
+                    std::string("Internal server error: ") + e.what()));
+            if (!failed) {
+                std::optional<json> cancelled_response =
+                    get_stored_cancelled_response_object(response_id);
+                if (cancelled_response.has_value()) {
+                    callback(make_json_response(cancelled_response.value(), k200OK));
+                    return;
+                }
+            }
+            callback(make_error_response(500,
+                std::string("Internal server error: ") + e.what()));
+            return;
+        }
+        return;
+    }
 
-        } else {
-            // ── Non-streaming ─────────────────────────────────────────────────
+    // ── Non-streaming ───────────────────────────────────────────────────────
+    // Run generate() on a background thread: it blocks for the full
+    // duration of inference, which would otherwise pin a Drogon IO thread.
+    auto* loop_event = trantor::EventLoop::getEventLoopOfCurrentThread();
+    std::thread([standard_request, invoke_options, response_id, model,
+                 previous_response_id, metadata, function_tool_policy,
+                 function_tools, has_function_tools,
+                 begin_created_at = begin.created_at, loop_event,
+                 callback]() mutable {
+        HttpResponsePtr response;
+        try {
             StandardResponse result =
                 qai_forge::QaiForge::getInstance().generate(
                     standard_request, invoke_options);
@@ -1855,13 +1962,12 @@ void ResponsesController::createResponse(
             json output = ResponsesUtils::build_output_array(
                 result, {});
 
-            // Build response object
             const bool truncated = (result.finish_reason == "length");
             json response_obj = ResponsesUtils::build_response_object(
                 response_id, model, output,
                 truncated ? "incomplete" : "completed",
                 result.prompt_tokens, result.completion_tokens,
-                begin.created_at, json(nullptr),
+                begin_created_at, json(nullptr),
                 truncated
                     ? json({{"reason", "max_output_tokens"}})
                     : json(nullptr),
@@ -1872,9 +1978,8 @@ void ResponsesController::createResponse(
                 function_tool_policy,
                 has_function_tools);
 
-            // Add output_tokens_details.reasoning_tokens when thinking occurred
             add_reasoning_usage_details(response_obj, result);
-            bool completed = store.completeResponse(
+            bool completed = ResponseStore::getInstance().completeResponse(
                 response_id,
                 make_assistant_messages(result),
                 output,
@@ -1882,50 +1987,52 @@ void ResponsesController::createResponse(
                 response_obj["usage"]);
             if (!completed) {
                 std::optional<StoredResponse> stored =
-                    store.getResponse(response_id);
+                    ResponseStore::getInstance().getResponse(response_id);
                 if (stored.has_value()
                     && stored->response_object.is_object()) {
                     response_obj = stored->response_object;
                 }
             }
 
-            auto resp = make_json_response(response_obj, k200OK);
-            callback(resp);
-        }
+            response = make_json_response(response_obj, k200OK);
 
-    } catch (const GenAIException& e) {
-        bool failed = store.failResponse(
-            response_id,
-            make_store_error_object(
-                qai_forge::errors::httpStatusFor(e.code) >= 500
-                    ? "server_error" : "invalid_request_error",
-                e.message));
-        if (!failed) {
-            std::optional<json> cancelled_response =
-                get_stored_cancelled_response_object(response_id);
-            if (cancelled_response.has_value()) {
-                callback(make_json_response(cancelled_response.value(), k200OK));
-                return;
+        } catch (const GenAIException& e) {
+            bool failed = ResponseStore::getInstance().failResponse(
+                response_id,
+                make_store_error_object(
+                    qai_forge::errors::httpStatusFor(e.code) >= 500
+                        ? "server_error" : "invalid_request_error",
+                    e.message));
+            if (!failed) {
+                std::optional<json> cancelled_response =
+                    get_stored_cancelled_response_object(response_id);
+                if (cancelled_response.has_value()) {
+                    response = make_json_response(cancelled_response.value(), k200OK);
+                }
+            }
+            if (!response) {
+                response = common::errors::makeErrorResponse(e);
+            }
+        } catch (const std::exception& e) {
+            bool failed = ResponseStore::getInstance().failResponse(
+                response_id,
+                make_store_error_object(
+                    "server_error",
+                    std::string("Internal server error: ") + e.what()));
+            if (!failed) {
+                std::optional<json> cancelled_response =
+                    get_stored_cancelled_response_object(response_id);
+                if (cancelled_response.has_value()) {
+                    response = make_json_response(cancelled_response.value(), k200OK);
+                }
+            }
+            if (!response) {
+                response = make_error_response(500,
+                    std::string("Internal server error: ") + e.what());
             }
         }
-        callback(common::errors::makeErrorResponse(e));
-    } catch (const std::exception& e) {
-        bool failed = store.failResponse(
-            response_id,
-            make_store_error_object(
-                "server_error",
-                std::string("Internal server error: ") + e.what()));
-        if (!failed) {
-            std::optional<json> cancelled_response =
-                get_stored_cancelled_response_object(response_id);
-            if (cancelled_response.has_value()) {
-                callback(make_json_response(cancelled_response.value(), k200OK));
-                return;
-            }
-        }
-        callback(make_error_response(500,
-            std::string("Internal server error: ") + e.what()));
-    }
+        loop_event->queueInLoop([callback, response]() { callback(response); });
+    }).detach();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

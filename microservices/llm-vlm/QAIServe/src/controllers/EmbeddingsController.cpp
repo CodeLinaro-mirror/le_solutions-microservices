@@ -14,11 +14,13 @@
 #include <drogon/HttpResponse.h>
 #include <drogon/utils/Utilities.h>
 #include <nlohmann/json.hpp>
+#include <trantor/net/EventLoop.h>
 
 #include <cstring>
 #include <limits>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 // ModelConfigManager.h declares `using json = nlohmann::ordered_json`.
@@ -293,32 +295,40 @@ void EmbeddingsController::createEmbeddings(
         request.inputs.push_back(std::move(embedding_input));
     }
 
-    try {
-        const qai_forge::EmbeddingResponse response =
-            qai_forge::QaiForge::getInstance().embed(request);
+    // Run embed() on a background thread: it blocks for the full inference
+    // duration, which would otherwise pin one of the few Drogon IO threads.
+    auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    std::thread([request = std::move(request), encoding_format, model,
+                 loop, callback]() mutable {
+        HttpResponsePtr response;
+        try {
+            const qai_forge::EmbeddingResponse result =
+                qai_forge::QaiForge::getInstance().embed(request);
 
-        json data = json::array();
-        for (const auto& result : response.data) {
-            json item = {{"object", "embedding"}, {"index", result.index}};
-            if (encoding_format == "base64") {
-                item["embedding"] = toBase64(result.embedding);
-            } else {
-                item["embedding"] = result.embedding;
+            json data = json::array();
+            for (const auto& item_result : result.data) {
+                json item = {{"object", "embedding"}, {"index", item_result.index}};
+                if (encoding_format == "base64") {
+                    item["embedding"] = toBase64(item_result.embedding);
+                } else {
+                    item["embedding"] = item_result.embedding;
+                }
+                data.push_back(std::move(item));
             }
-            data.push_back(std::move(item));
-        }
 
-        callback(jsonResp({
-            {"object", "list"},
-            {"data", std::move(data)},
-            {"model", response.model.empty() ? model : response.model},
-            {"usage", {{"prompt_tokens", response.prompt_tokens},
-                       {"total_tokens", response.prompt_tokens}}},
-        }));
-    } catch (const GenAIException& e) {
-        callback(common::errors::makeErrorResponse(e));
-    } catch (const std::exception& e) {
-        callback(detailResp(std::string("Internal error: ") + e.what(),
-                            k500InternalServerError));
-    }
+            response = jsonResp({
+                {"object", "list"},
+                {"data", std::move(data)},
+                {"model", result.model.empty() ? model : result.model},
+                {"usage", {{"prompt_tokens", result.prompt_tokens},
+                           {"total_tokens", result.prompt_tokens}}},
+            });
+        } catch (const GenAIException& e) {
+            response = common::errors::makeErrorResponse(e);
+        } catch (const std::exception& e) {
+            response = detailResp(std::string("Internal error: ") + e.what(),
+                                   k500InternalServerError);
+        }
+        loop->queueInLoop([callback, response]() { callback(response); });
+    }).detach();
 }

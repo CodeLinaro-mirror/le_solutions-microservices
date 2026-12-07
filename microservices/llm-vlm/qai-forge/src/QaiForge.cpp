@@ -387,7 +387,7 @@ struct QaiForge::Impl {
                     [](std::promise<StandardResponse>& value) {
                         value.set_exception(std::make_exception_ptr(
                             GenAIException(
-                                GenAIErrorCode::INTERNAL_ERROR,
+                                GenAIErrorCode::REQUEST_CANCELLED,
                                 "Scheduled inference request was cancelled")));
                     });
             };
@@ -561,7 +561,7 @@ struct QaiForge::Impl {
                     [](std::promise<DecisionInferenceResult>& value) {
                         value.set_exception(std::make_exception_ptr(
                             GenAIException(
-                                GenAIErrorCode::INTERNAL_ERROR,
+                                GenAIErrorCode::REQUEST_CANCELLED,
                                 "Scheduled decision request was cancelled")));
                     });
             };
@@ -621,8 +621,6 @@ struct QaiForge::Impl {
         scheduler::EmbeddingRuntimeHandle handle =
             scheduler_.reserve(metadata);
         job->trace.mark("reserved");
-        job->trace_id = qai_forge::telemetry::generateHexId(32);
-        job->root_span_id = qai_forge::telemetry::generateHexId(16);
         const scheduler::SubmitResult result = handle.submit(job);
         if (!result.accepted()) {
             throw submitErrorToException(result);

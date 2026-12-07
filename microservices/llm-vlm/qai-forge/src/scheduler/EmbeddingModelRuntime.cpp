@@ -4,7 +4,6 @@
 #include "qai_forge/scheduler/EmbeddingModelRuntime.h"
 
 #include "qai_forge/errors/ErrorCodeMapping.h"
-#include "qai_forge/telemetry/TelemetryManager.h"
 #include "qai_forge/utils/Logger.h"
 #include "qai_forge/utils/RequestTrace.h"
 
@@ -16,20 +15,6 @@
 
 namespace scheduler {
 namespace {
-
-// Pushes job.trace spans to the exporter, subject to sampling;
-// failures are always sampled. No-op if telemetry is disabled.
-void exportTraceSpans(const EmbeddingJob& job, const std::string& model_id,
-                      bool is_error) {
-    auto& telemetry = qai_forge::telemetry::TelemetryManager::getInstance();
-    if (!telemetry.shouldSample(is_error)) {
-        return;
-    }
-    for (const auto& span : job.trace.buildSpans(
-             job.trace_id, job.root_span_id, model_id, job.job_id, is_error)) {
-        telemetry.exporter().exportSpan(span);
-    }
-}
 
 GenAIException stoppedError(const std::string& model_id) {
     return GenAIException(
@@ -267,7 +252,6 @@ void EmbeddingModelRuntime::executorLoop() {
                       << " replica=" << runtime_id_.replica_id
                       << " request=" << job->job_id << " "
                       << job->trace.formatMarks());
-            exportTraceSpans(*job, model_id_, /*is_error=*/false);
             notifyComplete(job, response);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -301,7 +285,6 @@ void EmbeddingModelRuntime::executorLoop() {
                       << " replica=" << runtime_id_.replica_id
                       << " request=" << job->job_id << " "
                       << job->trace.formatMarks());
-            exportTraceSpans(*job, model_id_, /*is_error=*/true);
             notifyError(job, error);
             if (backend_loaded &&
                 !qai_forge::errors::requiresBackendRecovery(error.code)) {
@@ -318,7 +301,6 @@ void EmbeddingModelRuntime::executorLoop() {
                       << " replica=" << runtime_id_.replica_id
                       << " request=" << job->job_id << " "
                       << job->trace.formatMarks());
-            exportTraceSpans(*job, model_id_, /*is_error=*/true);
             notifyError(job, executionError(model_id_, error));
             recoverBackend();
         }
@@ -435,9 +417,6 @@ void EmbeddingModelRuntime::failJobs(
     std::deque<EmbeddingJobPtr> jobs,
     const GenAIException& error) {
     while (!jobs.empty()) {
-        if (jobs.front()) {
-            exportTraceSpans(*jobs.front(), model_id_, /*is_error=*/true);
-        }
         notifyError(jobs.front(), error);
         jobs.pop_front();
     }

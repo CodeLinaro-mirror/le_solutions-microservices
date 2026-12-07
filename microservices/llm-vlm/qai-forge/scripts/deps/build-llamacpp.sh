@@ -15,6 +15,7 @@ DEPLOY_DIR="${DEPLOY_DIR:-/build/deploy}"
 LLAMACPP_VERSION="${LLAMACPP_VERSION:-8ca5a8008b57aa39f2601546c0d07912045080a5}"
 LLAMACPP_SRC_DIR="${LLAMACPP_SRC_DIR:-/build/llama.cpp}"
 LLAMACPP_INSTALL_DIR="${LLAMACPP_INSTALL_DIR:-/build/llamacpp-install}"
+LLAMACPP_BUILD_SERVER="${LLAMACPP_BUILD_SERVER:-OFF}"
 
 echo "=== Building llama.cpp ${LLAMACPP_VERSION} (CPU-only) ==="
 
@@ -48,7 +49,10 @@ cmake -S "${LLAMACPP_SRC_DIR}" -B "${LLAMACPP_SRC_DIR}/build" \
     ${CROSS_CMAKE_ARGS} \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=ON \
-    -DLLAMA_BUILD_SERVER=ON \
+    -DLLAMA_BUILD_SERVER=${LLAMACPP_BUILD_SERVER} \
+    -DLLAMA_BUILD_APP=OFF \
+    -DLLAMA_BUILD_UI=OFF \
+    -DLLAMA_USE_PREBUILT_UI=OFF \
     -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_CURL=OFF \
@@ -63,7 +67,9 @@ cmake --install "${LLAMACPP_SRC_DIR}/build"
 
 # Copy artifacts to deploy directory
 mkdir -p "${DEPLOY_DIR}/usr/bin" "${DEPLOY_DIR}/usr/lib"
-cp "${LLAMACPP_INSTALL_DIR}/bin/llama-server" "${DEPLOY_DIR}/usr/bin/"
+if [ "${LLAMACPP_BUILD_SERVER}" = "ON" ]; then
+    cp "${LLAMACPP_INSTALL_DIR}/bin/llama-server" "${DEPLOY_DIR}/usr/bin/"
+fi
 find "${LLAMACPP_INSTALL_DIR}/lib" -name "*.so*" -exec cp -P {} "${DEPLOY_DIR}/usr/lib/" \;
 
 # Copy headers to system include path (for qai-forge build)

@@ -96,7 +96,10 @@ enum class GenAIErrorCode {
     // does not exist (as opposed to timing out waiting on it).
     RESPONSE_NOT_FOUND,
     // Backend does not implement an optional capability.
-    NOT_IMPLEMENTED
+    NOT_IMPLEMENTED,
+    // Split out of INTERNAL_ERROR: the request was cancelled mid-flight
+    // (client cancel call, not a backend/scheduler fault).
+    REQUEST_CANCELLED
 };
 
 struct GenAIException : std::exception {

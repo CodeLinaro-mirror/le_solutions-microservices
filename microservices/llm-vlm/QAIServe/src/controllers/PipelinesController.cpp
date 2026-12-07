@@ -14,6 +14,9 @@
 
 #include <drogon/HttpResponse.h>
 #include <nlohmann/json.hpp>
+#include <trantor/net/EventLoop.h>
+
+#include <thread>
 
 using json = nlohmann::ordered_json;
 using qai_forge::pipelines::PipelineInputs;
@@ -161,17 +164,25 @@ void PipelinesController::runRegisteredPipeline(
 
     const PipelineRunOptions options = parseRunOptions(req);
 
-    try {
-        PipelineResponse response =
-            QaiServePipelineManager::getInstance().run(name, inputs, options);
-        callback(makeJson(pipelineResponseToJson(response)));
-    } catch (const PipelineSpecError& e) {
-        callback(makeError(400, std::string("pipeline execution error: ") + e.what()));
-    } catch (const GenAIException& e) {
-        callback(common::errors::makeErrorResponse(e));
-    } catch (const std::exception& e) {
-        callback(makeError(500, std::string("internal error: ") + e.what()));
-    }
+    // Run the pipeline on a background thread: execution blocks for the
+    // full multi-stage graph, which would otherwise pin a Drogon IO thread.
+    auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    std::thread([name, inputs = std::move(inputs), options, loop,
+                 callback]() mutable {
+        HttpResponsePtr response;
+        try {
+            PipelineResponse result =
+                QaiServePipelineManager::getInstance().run(name, inputs, options);
+            response = makeJson(pipelineResponseToJson(result));
+        } catch (const PipelineSpecError& e) {
+            response = makeError(400, std::string("pipeline execution error: ") + e.what());
+        } catch (const GenAIException& e) {
+            response = common::errors::makeErrorResponse(e);
+        } catch (const std::exception& e) {
+            response = makeError(500, std::string("internal error: ") + e.what());
+        }
+        loop->queueInLoop([callback, response]() { callback(response); });
+    }).detach();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -203,26 +214,34 @@ void PipelinesController::runInlinePipeline(
 
     const PipelineRunOptions options = parseRunOptions(req);
 
-    try {
-        qai_forge::pipelines::PipelineExecutor executor(
-            qai_forge::pipelines::PipelineServices{
-                qai_forge::QaiForge::getInstance(),
-                // No public accessor for a registry's services, so an inline
-                // run uses its own resolver — cheap, no real state.
-                []() -> qai_forge::pipelines::TransformResolver& {
-                    static qai_forge::pipelines::PostprocessTransformResolver resolver;
-                    return resolver;
-                }(),
-            });
-        PipelineResponse response = executor.run(spec, inputs, options);
-        callback(makeJson(pipelineResponseToJson(response)));
-    } catch (const PipelineSpecError& e) {
-        callback(makeError(400, std::string("pipeline execution error: ") + e.what()));
-    } catch (const GenAIException& e) {
-        callback(common::errors::makeErrorResponse(e));
-    } catch (const std::exception& e) {
-        callback(makeError(500, std::string("internal error: ") + e.what()));
-    }
+    // Run the pipeline on a background thread: execution blocks for the
+    // full multi-stage graph, which would otherwise pin a Drogon IO thread.
+    auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    std::thread([spec = std::move(spec), inputs = std::move(inputs), options,
+                 loop, callback]() mutable {
+        HttpResponsePtr response;
+        try {
+            qai_forge::pipelines::PipelineExecutor executor(
+                qai_forge::pipelines::PipelineServices{
+                    qai_forge::QaiForge::getInstance(),
+                    // No public accessor for a registry's services, so an inline
+                    // run uses its own resolver — cheap, no real state.
+                    []() -> qai_forge::pipelines::TransformResolver& {
+                        static qai_forge::pipelines::PostprocessTransformResolver resolver;
+                        return resolver;
+                    }(),
+                });
+            PipelineResponse result = executor.run(spec, inputs, options);
+            response = makeJson(pipelineResponseToJson(result));
+        } catch (const PipelineSpecError& e) {
+            response = makeError(400, std::string("pipeline execution error: ") + e.what());
+        } catch (const GenAIException& e) {
+            response = common::errors::makeErrorResponse(e);
+        } catch (const std::exception& e) {
+            response = makeError(500, std::string("internal error: ") + e.what());
+        }
+        loop->queueInLoop([callback, response]() { callback(response); });
+    }).detach();
 }
 
 #endif // QAISERVE_ENABLE_PIPELINES

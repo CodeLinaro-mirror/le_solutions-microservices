@@ -38,7 +38,6 @@
 #include <sstream>
 #include <iostream>
 #include <thread>
-#include <future>
 
 using json = nlohmann::ordered_json;
 
@@ -758,35 +757,31 @@ void InferController::generateStream(
     chat_req.stream = true;
 
     // Set up SSE response.
-    // newAsyncStreamResponse lambda must NOT return until all SSE data is sent.
-    // QaiForge::generateStream is async (returns immediately, pushes tokens via
-    // callbacks from the scheduler thread). We use a promise/future to block the
-    // lambda until onComplete/onError/onCancelled fires, keeping the stream open.
+    // generateStream is async: it returns immediately, pushing tokens via
+    // callbacks from the scheduler thread, so this IO thread stays free.
     auto sse_resp = HttpResponse::newAsyncStreamResponse(
         [model_name, chat_req, oip_req]
         (drogon::ResponseStreamPtr stream) mutable {
-            int completion_tokens = 0;
+            auto completion_tokens = std::make_shared<int>(0);
             auto shared_stream = std::shared_ptr<drogon::ResponseStream>(std::move(stream));
-            auto done_promise = std::make_shared<std::promise<void>>();
-            auto done_future  = done_promise->get_future();
 
             try {
                 qai_forge::GenerateOptions opts =
                     makeOipGenerateOptions(oip_req, chat_req);
 
                 qai_forge::StreamCallbacks callbacks;
-                callbacks.onToken = [shared_stream, model_name, &completion_tokens]
-                    (const StreamChunk& chunk) mutable {
+                callbacks.onToken = [shared_stream, model_name, completion_tokens]
+                    (const StreamChunk& chunk) {
                         OipStreamChunk oip_chunk;
                         oip_chunk.model_name = model_name;
 
                         if (chunk.finish_reason.has_value() && !chunk.finish_reason->empty()) {
                             oip_chunk.finish_reason     = chunk.finish_reason.value();
-                            oip_chunk.completion_tokens = completion_tokens;
+                            oip_chunk.completion_tokens = *completion_tokens;
                         } else {
                             if (chunk.content_delta.has_value()) {
                                 oip_chunk.text_output = chunk.content_delta.value();
-                                completion_tokens++;
+                                (*completion_tokens)++;
                             }
                             if (chunk.reasoning_content.has_value()) {
                                 oip_chunk.reasoning_output = chunk.reasoning_content.value();
@@ -810,22 +805,19 @@ void InferController::generateStream(
                             LOG_WARN << "[InferController] shared_stream->send failed (unknown)";
                         }
                     };
-                callbacks.onComplete = [shared_stream, done_promise](const StandardResponse& resp) {
+                callbacks.onComplete = [shared_stream](const StandardResponse& resp) {
                     shared_stream->send("data: [DONE]\n\n");
                     shared_stream->close();
-                    done_promise->set_value();
                 };
-                callbacks.onError = [shared_stream, done_promise](const GenAIException& e) {
+                callbacks.onError = [shared_stream](const GenAIException& e) {
                     std::string err_event = "data: {\"error\":\"" + std::string(e.what()) + "\"}\n\n";
                     shared_stream->send(err_event);
                     shared_stream->close();
-                    done_promise->set_value();
                 };
-                callbacks.onCancelled = [shared_stream, done_promise]() {
+                callbacks.onCancelled = [shared_stream]() {
                     std::string cancel_event = "data: {\"error\":\"Request cancelled\"}\n\n";
                     shared_stream->send(cancel_event);
                     shared_stream->close();
-                    done_promise->set_value();
                 };
 
                 qai_forge::QaiForge::getInstance().generateStream(
@@ -837,11 +829,7 @@ void InferController::generateStream(
                 std::string err_event = "data: {\"error\":\"" + std::string(e.what()) + "\"}\n\n";
                 shared_stream->send(err_event);
                 shared_stream->close();
-                done_promise->set_value();
             }
-
-            // Block until the scheduler finishes (calls onComplete/onError/onCancelled)
-            done_future.wait();
         });
 
     sse_resp->setStatusCode(k200OK);

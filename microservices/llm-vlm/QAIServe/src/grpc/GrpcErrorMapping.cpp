@@ -39,6 +39,8 @@ grpc::StatusCode MapErrorCode(GenAIErrorCode code) {
             return grpc::StatusCode::NOT_FOUND;
         case GenAIErrorCode::NOT_IMPLEMENTED:
             return grpc::StatusCode::UNIMPLEMENTED;
+        case GenAIErrorCode::REQUEST_CANCELLED:
+            return grpc::StatusCode::CANCELLED;
     }
     return grpc::StatusCode::INTERNAL;  // unreachable: silences -Wreturn-type without a default: case
 }

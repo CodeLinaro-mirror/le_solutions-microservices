@@ -11,10 +11,13 @@
 #include <qai_forge/managers/ModelConfigManager.h>
 #include <drogon/drogon.h>
 #include <nlohmann/json.hpp>
+#include <trantor/net/EventLoop.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <string>
+#include <thread>
 
 using json = nlohmann::ordered_json;
 using namespace qai_forge;
@@ -477,9 +480,22 @@ void ChatCompletionsController::handleStreamingRequest(
             auto accumulated_tool_calls = std::make_shared<json>();
             auto has_tool_calls = std::make_shared<bool>(false);
 
+            // send() only reports a closed connection once the IO loop has
+            // processed the close event, so this is best-effort; once it
+            // fires, stop sending and cancel the job.
+            auto cancelled = std::make_shared<std::atomic<bool>>(false);
+            auto trySend = [stream, cancelled,
+                             completion_id = turn.completion_id](
+                                const std::string& data) {
+                if (cancelled->load()) return;
+                if (!stream->send(data) && !cancelled->exchange(true)) {
+                    qai_forge::QaiForge::getInstance().cancel(completion_id);
+                }
+            };
+
             callbacks.onToken = [stream, turn, accumulated_content,
                                  accumulated_tool_calls,
-                                 has_tool_calls](const StreamChunk& chunk) {
+                                 has_tool_calls, trySend](const StreamChunk& chunk) {
                 // Accumulate content
                 if (chunk.content_delta) {
                     *accumulated_content += *chunk.content_delta;
@@ -521,12 +537,12 @@ void ChatCompletionsController::handleStreamingRequest(
 
                 // Send as SSE
                 std::string sse = "data: " + chunk_json.dump() + "\n\n";
-                stream->send(sse);
+                trySend(sse);
             };
 
             callbacks.onComplete = [stream, turn, request_body, accumulated_content,
                                     accumulated_tool_calls, has_tool_calls,
-                                    this](
+                                    trySend, this](
                 const StandardResponse& final_response
             ) {
                 // Use final response content if available
@@ -605,17 +621,17 @@ void ChatCompletionsController::handleStreamingRequest(
                 };
 
                 std::string final_sse = "data: " + final_chunk.dump() + "\n\n";
-                stream->send(final_sse);
+                trySend(final_sse);
 
                 std::string done_sse = "data: [DONE]\n\n";
-                stream->send(done_sse);
+                trySend(done_sse);
                 stream->close();
 
                 LOG_INFO << "Streaming completed for session "
                          << turn.completion_id;
             };
 
-            callbacks.onError = [stream, turn, this](const GenAIException& error) {
+            callbacks.onError = [stream, turn, trySend, this](const GenAIException& error) {
                 store_->abortTurn(turn.completion_id, turn.turn_id);
                 LOG_ERROR << "Streaming error for session " << turn.completion_id
                           << ": " << error.message;
@@ -631,7 +647,7 @@ void ChatCompletionsController::handleStreamingRequest(
                 };
 
                 std::string error_sse = "data: " + error_chunk.dump() + "\n\n";
-                stream->send(error_sse);
+                trySend(error_sse);
                 stream->close();
             };
 
@@ -685,110 +701,116 @@ void ChatCompletionsController::handleNonStreamingRequest(
     const json& request_body,
     std::function<void(const HttpResponsePtr&)>&& callback
 ) {
-    try {
-        // Prepare options
-        GenerateOptions options =
-            makeChatGenerateOptions(turn, request.messages);
+    // Run generate() on a background thread: it blocks for the full
+    // duration of inference, which would otherwise pin a Drogon IO thread.
+    auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+    std::thread([this, turn, request, request_body, loop,
+                 callback]() mutable {
+        HttpResponsePtr response;
+        try {
+            // Prepare options
+            GenerateOptions options =
+                makeChatGenerateOptions(turn, request.messages);
 
-        // Synchronous generation
-        auto response = qai_forge::QaiForge::getInstance().generate(request, options);
+            // Synchronous generation
+            auto gen_response = qai_forge::QaiForge::getInstance().generate(request, options);
 
-        // Build assistant message
-        json assistant_msg = {
-            {"role", "assistant"}
-        };
+            // Build assistant message
+            json assistant_msg = {
+                {"role", "assistant"}
+            };
 
-        if (response.content) {
-            assistant_msg["content"] = *response.content;
-        } else {
-            assistant_msg["content"] = "";
+            if (gen_response.content) {
+                assistant_msg["content"] = *gen_response.content;
+            } else {
+                assistant_msg["content"] = "";
+            }
+
+            // Handle tool calls
+            bool has_tool_calls = false;
+            if (gen_response.tool_calls && !gen_response.tool_calls->empty()) {
+                assistant_msg["tool_calls"] = *gen_response.tool_calls;
+                has_tool_calls = true;
+            }
+
+            json replay_result = {
+                {"content", getStringOrDefault(assistant_msg, "content")},
+                {"finish_reason", gen_response.finish_reason},
+                {"prompt_tokens", gen_response.prompt_tokens},
+                {"completion_tokens", gen_response.completion_tokens},
+                {"total_tokens", gen_response.total_tokens}
+            };
+            if (gen_response.prompt_audio_tokens > 0) {
+                replay_result["audio_tokens"] = gen_response.prompt_audio_tokens;
+            }
+            if (has_tool_calls) {
+                replay_result["tool_calls"] = *gen_response.tool_calls;
+            }
+
+            if (!store_->completeTurn(
+                    turn.completion_id, turn.turn_id, assistant_msg,
+                    request_body, replay_result)) {
+                response = formatErrorResponse(
+                    "Chat completion was cancelled or deleted",
+                    "invalid_request_error",
+                    k409Conflict);
+            } else {
+                // Build usage object separately to avoid nested initializer issues
+                json usage_obj = buildUsage(gen_response.prompt_tokens,
+                                           gen_response.completion_tokens,
+                                           gen_response.total_tokens,
+                                           gen_response.prompt_audio_tokens);
+
+                // Format OpenAI-compatible response
+                json response_json = {
+                    {"id", turn.completion_id},
+                    {"object", "chat.completion"},
+                    {"created", std::time(nullptr)},
+                    {"model", turn.model},
+                    {"choices", json::array({
+                        {
+                            {"index", 0},
+                            {"message", assistant_msg},
+                            {"finish_reason", gen_response.finish_reason}
+                        }
+                    })},
+                    {"usage", usage_obj}
+                };
+
+                response = HttpResponse::newHttpResponse();
+                response->setBody(response_json.dump());
+                response->setContentTypeCode(CT_APPLICATION_JSON);
+                response->addHeader("Access-Control-Allow-Origin", "*");
+
+                LOG_INFO << "Non-streaming completed for session "
+                         << turn.completion_id;
+            }
+
+        } catch (const GenAIException& e) {
+            store_->abortTurn(turn.completion_id, turn.turn_id);
+            LOG_ERROR << "Generation error for session " << turn.completion_id
+                      << ": " << e.message;
+
+            response = formatErrorResponse(
+                e.message,
+                qai_forge::errors::httpStatusFor(e.code) >= 500
+                    ? "server_error" : "invalid_request_error",
+                static_cast<HttpStatusCode>(qai_forge::errors::httpStatusFor(e.code)),
+                qai_forge::errors::wireCodeFor(e.code)
+            );
+
+        } catch (const std::exception& e) {
+            store_->abortTurn(turn.completion_id, turn.turn_id);
+            LOG_ERROR << "Exception in handleNonStreamingRequest: " << e.what();
+
+            response = formatErrorResponse(
+                std::string("Internal error: ") + e.what(),
+                "internal_error",
+                k500InternalServerError
+            );
         }
-
-        // Handle tool calls
-        bool has_tool_calls = false;
-        if (response.tool_calls && !response.tool_calls->empty()) {
-            assistant_msg["tool_calls"] = *response.tool_calls;
-            has_tool_calls = true;
-        }
-
-        json replay_result = {
-            {"content", getStringOrDefault(assistant_msg, "content")},
-            {"finish_reason", response.finish_reason},
-            {"prompt_tokens", response.prompt_tokens},
-            {"completion_tokens", response.completion_tokens},
-            {"total_tokens", response.total_tokens}
-        };
-        if (response.prompt_audio_tokens > 0) {
-            replay_result["audio_tokens"] = response.prompt_audio_tokens;
-        }
-        if (has_tool_calls) {
-            replay_result["tool_calls"] = *response.tool_calls;
-        }
-
-        if (!store_->completeTurn(
-                turn.completion_id, turn.turn_id, assistant_msg,
-                request_body, replay_result)) {
-            callback(formatErrorResponse(
-                "Chat completion was cancelled or deleted",
-                "invalid_request_error",
-                k409Conflict));
-            return;
-        }
-
-        // Build usage object separately to avoid nested initializer issues
-        json usage_obj = buildUsage(response.prompt_tokens,
-                                   response.completion_tokens,
-                                   response.total_tokens,
-                                   response.prompt_audio_tokens);
-
-        // Format OpenAI-compatible response
-        json response_json = {
-            {"id", turn.completion_id},
-            {"object", "chat.completion"},
-            {"created", std::time(nullptr)},
-            {"model", turn.model},
-            {"choices", json::array({
-                {
-                    {"index", 0},
-                    {"message", assistant_msg},
-                    {"finish_reason", response.finish_reason}
-                }
-            })},
-            {"usage", usage_obj}
-        };
-
-        auto resp = HttpResponse::newHttpResponse();
-        resp->setBody(response_json.dump());
-        resp->setContentTypeCode(CT_APPLICATION_JSON);
-        resp->addHeader("Access-Control-Allow-Origin", "*");
-        callback(resp);
-
-        LOG_INFO << "Non-streaming completed for session "
-                 << turn.completion_id;
-
-    } catch (const GenAIException& e) {
-        store_->abortTurn(turn.completion_id, turn.turn_id);
-        LOG_ERROR << "Generation error for session " << turn.completion_id
-                  << ": " << e.message;
-
-        callback(formatErrorResponse(
-            e.message,
-            qai_forge::errors::httpStatusFor(e.code) >= 500
-                ? "server_error" : "invalid_request_error",
-            static_cast<HttpStatusCode>(qai_forge::errors::httpStatusFor(e.code)),
-            qai_forge::errors::wireCodeFor(e.code)
-        ));
-
-    } catch (const std::exception& e) {
-        store_->abortTurn(turn.completion_id, turn.turn_id);
-        LOG_ERROR << "Exception in handleNonStreamingRequest: " << e.what();
-
-        callback(formatErrorResponse(
-            std::string("Internal error: ") + e.what(),
-            "internal_error",
-            k500InternalServerError
-        ));
-    }
+        loop->queueInLoop([callback, response]() { callback(response); });
+    }).detach();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
