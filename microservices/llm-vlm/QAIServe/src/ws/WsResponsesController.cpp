@@ -30,6 +30,7 @@
 #include <random>
 #include <thread>
 #include <chrono>
+#include <vector>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -100,6 +101,59 @@ static qai_forge::GenerateOptions make_generate_options(
     return options;
 }
 
+// Starts the idle-connection sweep thread; stopped and joined on destroy.
+WsResponsesController::WsResponsesController() {
+    sweep_thread_ = std::thread([this] { sweepExpiredConnections(); });
+}
+
+WsResponsesController::~WsResponsesController() {
+    {
+        std::lock_guard<std::mutex> lock(sweep_mutex_);
+        sweep_stop_ = true;
+    }
+    sweep_cv_.notify_all();
+    if (sweep_thread_.joinable()) sweep_thread_.join();
+}
+
+// Actively closes connections past the timeout instead of waiting for the
+// next inbound frame (handleNewMessage) to notice.
+void WsResponsesController::sweepExpiredConnections() {
+    const auto max_age = std::chrono::minutes(WsProtocol::connection_timeout_minutes());
+    const auto interval = std::max(std::chrono::seconds(5),
+        std::min(std::chrono::duration_cast<std::chrono::seconds>(max_age) / 4,
+                 std::chrono::seconds(60)));
+
+    std::unique_lock<std::mutex> lock(sweep_mutex_);
+    while (!sweep_stop_) {
+        if (sweep_cv_.wait_for(lock, interval, [this] { return sweep_stop_; })) {
+            break;
+        }
+        lock.unlock();
+
+        std::vector<drogon::WebSocketConnectionPtr> expired;
+        {
+            std::shared_lock<std::shared_mutex> state_lock(mutex_);
+            for (const auto& entry : states_) {
+                if (entry.second->isExpired() && entry.second->conn) {
+                    expired.push_back(entry.second->conn);
+                }
+            }
+        }
+
+        int timeout_min = WsProtocol::connection_timeout_minutes();
+        for (const auto& conn : expired) {
+            sendEvent(conn, WsProtocol::make_error(400,
+                WsProtocol::ERR_CONNECTION_LIMIT_REACHED,
+                "Responses websocket connection limit reached (" +
+                std::to_string(timeout_min) +
+                " minutes). Create a new websocket connection to continue."));
+            conn->shutdown();
+        }
+
+        lock.lock();
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // sendEvent — send a JSON event as a WebSocket text frame
 // Thread-safe: Drogon's conn->send() is thread-safe.
@@ -137,6 +191,7 @@ void WsResponsesController::handleNewConnection(
     auto state = std::make_shared<WsConnectionState>();
     state->connection_id = conn_id;
     state->connected_at  = std::chrono::steady_clock::now();
+    state->conn          = conn;
 
     {
         std::unique_lock<std::shared_mutex> lock(mutex_);

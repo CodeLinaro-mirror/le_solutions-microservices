@@ -33,8 +33,11 @@
 #include "qai_forge/InternalDTOs.h"
 #include <drogon/WebSocketController.h>
 #include <nlohmann/json.hpp>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 #include <string>
 
@@ -43,6 +46,9 @@ using json = nlohmann::ordered_json;
 class WsResponsesController
     : public drogon::WebSocketController<WsResponsesController> {
 public:
+    WsResponsesController();
+    ~WsResponsesController();
+
     WS_PATH_LIST_BEGIN
         WS_PATH_ADD("/v1/responses/ws");
     WS_PATH_LIST_END
@@ -153,6 +159,10 @@ private:
      */
     static std::string getConnectionId(const drogon::WebSocketConnectionPtr& conn);
 
+    // Periodically shuts down connections past RESPONSES_WS_TIMEOUT_MINUTES,
+    // instead of relying on the next inbound frame to trigger the check.
+    void sweepExpiredConnections();
+
     // ── Connection state map ──────────────────────────────────────────────────
     // Maps connection_id → WsConnectionState.
     // Protected by shared_mutex: multiple readers (sendEvent, runResponse)
@@ -160,4 +170,9 @@ private:
     // state updates after inference).
     mutable std::shared_mutex                              mutex_;
     std::unordered_map<std::string, std::shared_ptr<WsConnectionState>> states_;
+
+    std::thread sweep_thread_;
+    std::mutex sweep_mutex_;
+    std::condition_variable sweep_cv_;
+    bool sweep_stop_ = false;
 };

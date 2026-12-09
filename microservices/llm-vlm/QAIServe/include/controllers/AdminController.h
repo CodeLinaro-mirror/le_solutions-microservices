@@ -11,7 +11,7 @@
 // incorrect token receive 403 Forbidden.
 //
 // Routes:
-//   POST   /admin/models/fetch              — Start async AI Hub download
+//   POST   /admin/models/fetch              — Start async model download
 //   GET    /admin/models/fetch/{job_id}     — Poll download progress
 //   POST   /admin/models/reload             — Rescan models directory (hot reload)
 //   GET    /admin/models                    — List installed models
@@ -28,7 +28,7 @@ using namespace drogon;
 class AdminController : public drogon::HttpController<AdminController> {
 public:
     METHOD_LIST_BEGIN
-        // POST /admin/models/fetch — start async download from AI Hub
+        // POST /admin/models/fetch — start async model download
         ADD_METHOD_TO(AdminController::fetchModel,
                       "/admin/models/fetch", Post, Options);
 

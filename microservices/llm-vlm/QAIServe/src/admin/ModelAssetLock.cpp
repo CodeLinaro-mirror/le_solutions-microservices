@@ -150,8 +150,8 @@ std::string expectedInstallPath(const std::string& models_dir,
 }
 
 // ── cleanupOnStartup ─────────────────────────────────────────────────────────
-// Remove qaiserve-owned .download.lock/.use.lock files (process-scoped,
-// invalid after restart) and orphan .partial-* ZIP files left by a previous crash.
+// Remove qaiserve-owned lock files, orphan .partial-* ZIPs, and orphan
+// "<bundle>.tmp" extraction staging dirs left by a previous crash.
 void cleanupOnStartup(const std::string& models_dir, const std::string& tmp_dir) {
     std::error_code ec;
 
@@ -193,6 +193,26 @@ void cleanupOnStartup(const std::string& models_dir, const std::string& tmp_dir)
                     LOG_INFO << "[ModelAssetLock] cleanupOnStartup: removed orphan partial "
                              << entry.path().string();
                 }
+            }
+        }
+    }
+
+    // extractZip() stages into "<name>.tmp" then renames atomically — a
+    // crash mid-extraction leaves only the ".tmp" dir, never a half bundle.
+    fs::path models(models_dir);
+    if (fs::exists(models, ec)) {
+        for (const auto& entry : fs::directory_iterator(models, ec)) {
+            if (!entry.is_directory()) continue;
+            std::string name = entry.path().filename().string();
+            if (name.size() <= 4 || name.compare(name.size() - 4, 4, ".tmp") != 0) continue;
+
+            fs::remove_all(entry.path(), ec);
+            if (ec) {
+                LOG_WARN << "[ModelAssetLock] cleanupOnStartup: failed to remove "
+                         << entry.path().string() << ": " << ec.message();
+            } else {
+                LOG_INFO << "[ModelAssetLock] cleanupOnStartup: removed orphan extraction "
+                         << entry.path().string();
             }
         }
     }

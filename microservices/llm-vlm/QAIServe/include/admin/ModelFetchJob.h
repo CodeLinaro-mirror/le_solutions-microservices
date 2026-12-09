@@ -6,7 +6,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // ModelFetchJob — Async model download job state
 //
-// Tracks the progress of a background model download from AI Hub.
+// Tracks the progress of a background model download (AI Hub, GenieX, or HF).
 // All progress fields are atomic so they can be read from any thread
 // without holding a lock.
 //
@@ -17,6 +17,7 @@
 
 #include <string>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -50,6 +51,9 @@ struct ModelFetchJob {
     std::atomic<FetchStatus> status{FetchStatus::PENDING};
     std::atomic<int64_t>     bytes_downloaded{0};
     std::atomic<int64_t>     total_bytes{0};
+    // Epoch seconds when status last became DONE/FAILED; 0 = not terminal
+    // yet. Used by ModelFetchJobRegistry::pruneOldJobs() for real aging.
+    std::atomic<int64_t>     completed_at{0};
 
     // Set on completion or failure. Protected because background download
     // threads update these while GET /admin/models/fetch/{job_id} reads them.
@@ -76,6 +80,16 @@ struct ModelFetchJob {
             case FetchStatus::FAILED:      return "failed";
         }
         return "unknown";
+    }
+
+    // Transition status; stamps completed_at when entering a terminal state
+    // so pruneOldJobs() can age jobs out by real elapsed time.
+    void setStatus(FetchStatus s) {
+        if (s == FetchStatus::DONE || s == FetchStatus::FAILED) {
+            completed_at.store(std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+        }
+        status.store(s);
     }
 
     void setError(const std::string& value) {

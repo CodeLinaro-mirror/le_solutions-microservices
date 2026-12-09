@@ -28,6 +28,7 @@
 #include <drogon/HttpResponse.h>
 #include <trantor/net/EventLoop.h>
 #include <nlohmann/json.hpp>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
@@ -56,10 +57,8 @@ HttpResponsePtr makeError(int status, const std::string& message) {
     return resp;
 }
 
-// OipBinaryParseError is a distinct wire-protocol parse error, not a
-// GenAIException — but still routes through the canonical formatter so its
-// envelope shape (type/code/param) matches every other error on this
-// endpoint instead of the legacy numeric-"code" shape makeError() produces.
+// Not a GenAIException, but still formatted via the canonical envelope
+// so its shape matches every other error on this endpoint.
 HttpResponsePtr makeParseErrorResponse(const std::string& message) {
     qai_forge::errors::ErrorEnvelope envelope{
         400, "invalid_request_error", "invalid_request", message, std::nullopt};
@@ -206,8 +205,8 @@ CreateChatCompletionRequest buildChatRequest(
         // Server applies chat template
         req.messages = oip_req.messages.value();
     } else if (oip_req.text_input.has_value()) {
-        // Raw prompt — wrap as a single user message
-        // The orchestrator will feed it directly without re-applying the template
+        // Raw prompt — wrap as a single user message; the orchestrator
+        // feeds it directly without re-applying the chat template.
         req.messages = json::array({
             {{"role", "user"}, {"content", oip_req.text_input.value()}}
         });
@@ -215,18 +214,15 @@ CreateChatCompletionRequest buildChatRequest(
         req.raw_prompt = oip_req.text_input.value();
     }
 
-    // Raw compressed image bytes (already in memory from images_shm/images/
-    // multipart) pass straight through to the vision preprocessor — no
-    // base64 re-encoding, preserving the shm extension's zero-copy benefit.
+    // Raw image bytes pass straight through to the vision preprocessor —
+    // no base64 re-encoding, preserving the shm path's zero-copy benefit.
     req.raw_images = std::move(oip_req.images);
 
     return req;
 }
 
-// Resolves oip_req.image_shm_refs (client shared memory) and appends the
-// copied bytes to oip_req.images, so downstream code only ever sees
-// oip_req.images regardless of how the image bytes arrived.
-// Throws std::runtime_error on malformed/unregistered/disabled shm.
+// Copies oip_req.image_shm_refs into oip_req.images so downstream code
+// only sees .images. Throws on malformed/unregistered/disabled shm.
 void resolveShmImageRefs(OipGenerateRequest& oip_req) {
     if (oip_req.image_shm_refs.empty()) return;
     if (!SharedMemoryManager::getInstance().allowClientShm()) {
@@ -247,18 +243,8 @@ void resolveShmImageRefs(OipGenerateRequest& oip_req) {
     }
 }
 
-// Parse request body (JSON or binary extension) into a TensorInferenceRequest.
-//
-// Zero-copy where the wire format allows it: binary-extension tensors and
-// client-shm tensors are NOT copied — the returned InputTensors borrow the
-// HTTP request body / the mapped shm region (kept alive via view_owner).
-// Only JSON `data` arrays are decoded into owned storage.
-//
-// If `requested_outputs` is non-null, the parsed request's requested outputs
-// (including any shared_memory_region directives) are copied out through it
-// — callers that care about output-side shm (InferController::infer) pass a
-// pointer; callers that don't (inferPostprocess) leave it null.
-// Throws OipBinaryParseError on malformed input (caller catches).
+// Parses body into a TensorInferenceRequest; binary/shm input tensors
+// are zero-copy views. Throws OipBinaryParseError on malformed input.
 TensorInferenceRequest buildInferRequest(const HttpRequestPtr& req, const std::string& model_name,
                                           std::vector<OipRequestedOutput>* requested_outputs = nullptr) {
     OipInferRequest oip_req;
@@ -324,12 +310,8 @@ TensorInferenceRequest buildInferRequest(const HttpRequestPtr& req, const std::s
     return request;
 }
 
-// Build the OIP outputs[] JSON array from a TensorInferenceResponse.
-// `requested` carries per-output shm directives from the request (empty by
-// default — callers with no requested-output concept, e.g. inferPostprocess's
-// include_raw echo, get plain JSON data arrays for every output).
-// Throws OipBinaryParseError if a requested output's shared_memory_region is
-// disabled/not registered/too small.
+// Builds the OIP outputs[] array; `requested` carries per-output shm
+// directives (empty default = plain JSON data array for every output).
 json buildRawOutputsJson(const TensorInferenceResponse& result,
                           const std::vector<OipRequestedOutput>& requested = {}) {
     json outputs_json = json::array();
@@ -387,10 +369,8 @@ int parseIntParam(const HttpRequestPtr& req, const std::string& key, int default
     }
 }
 
-// Resolves the model's labels file path — expected to sit alongside the
-// model file itself, i.e. in the same directory as ModelConfig::config_file
-// (e.g. config_file=/mnt/work/models/abc/abc.tflite -> labels.txt at
-// /mnt/work/models/abc/labels.txt). Empty if config_file is empty.
+// labels.txt is expected alongside the model file (same directory as
+// ModelConfig::config_file). Empty if config_file is empty.
 std::string resolveLabelsPath(const ModelConfig& model_cfg) {
     if (model_cfg.config_file.empty()) return "";
     return (std::filesystem::path(model_cfg.config_file).parent_path() / "labels.txt").string();
@@ -430,12 +410,8 @@ void InferController::infer(
         return;
     }
 
-    // Route to QaiForge::infer (predictive AI) on a background thread.
-    // infer() runs synchronously and can block for seconds on first-load
-    // (DSP model load) or during inference — running it directly on this
-    // Drogon IO thread would stall that thread's event loop, starving the
-    // socket reads of any other in-flight request pinned to the same loop
-    // (observed as a stalled/slow request body upload on a concurrent request).
+    // infer() blocks synchronously (DSP load + inference), so run it on
+    // a background thread — inline would stall this Drogon IO thread.
     auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
     std::thread([request = std::move(request), requested_outputs = std::move(requested_outputs),
                  loop, callback]() mutable {
@@ -494,9 +470,8 @@ void InferController::inferPostprocess(
         return;
     }
 
-    // The postprocess is matched against the model's full output layout
-    // (matchLayout below) and expects every output tensor, so a client-supplied
-    // "outputs" subset must not narrow what inference returns. Empty = all.
+    // matchLayout (below) expects every output tensor, so a client-supplied
+    // "outputs" subset must not narrow what inference returns.
     infer_req.output_names.clear();
 
     // Look up postprocess by name (done before the inference thread so
@@ -523,19 +498,14 @@ void InferController::inferPostprocess(
     pp_cfg.layout_index = layout_idx;  // postprocess branches on this
     pp_cfg.input_specs  = model_cfg->input_specs;
     pp_cfg.output_specs = model_cfg->output_specs;  // carries quant_scale/quant_zero_point
-    // Resolved from ModelConfig::config_file's directory (labels.txt is
-    // expected alongside the model file) — postprocessors needing class
-    // names read this path via PostprocessUtils::loadLabelsFile(); empty
-    // if config_file is empty.
+    // Labels path from config_file's directory; postprocessors needing
+    // class names read it via PostprocessUtils::loadLabelsFile().
     pp_cfg.labels_path = resolveLabelsPath(*model_cfg);
     for (const auto& [k, v] : req->getParameters())
         pp_cfg.extra[k] = v;  // all query params forwarded; postprocess reads what it needs
 
-    // Run inference — same call /infer uses today, and (like /infer) this
-    // whole handler body runs on a detached std::thread, not the Drogon IO
-    // loop, since inference can block for seconds. process() below
-    // therefore executes concurrently across threads for concurrent
-    // requests — instance is required to be stateless.
+    // Runs on a detached thread like /infer (inference can block for
+    // seconds); process() below must stay stateless for concurrent calls.
     auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
     std::thread([infer_req = std::move(infer_req), pp_cfg, info, loop, callback]() mutable {
         HttpResponsePtr response;
@@ -543,10 +513,8 @@ void InferController::inferPostprocess(
             TensorInferenceResponse raw =
                 qai_forge::QaiForge::getInstance().infer(std::move(infer_req));
 
-            // Decode — stateless instance, no allocation. Wrapped in
-            // try/catch like every other handler (/infer, /generate) —
-            // there is no Drogon exception filter/global handler in this
-            // codebase, so each handler is responsible for its own try/catch.
+            // No global Drogon exception handler exists, so each handler
+            // (like /infer, /generate) must catch its own errors here.
             nlohmann::json result;
             try {
                 result = info->instance->process(raw, pp_cfg);
@@ -651,12 +619,8 @@ void InferController::generate(
     qai_forge::GenerateOptions opts =
         makeOipGenerateOptions(oip_req, chat_req);
 
-    // Route to QaiForge::generate (generative AI) on a background thread.
-    // generate() runs synchronously and blocks for the full duration of
-    // inference — running it directly on this Drogon IO thread would pin
-    // that thread for the whole call, capping real request concurrency at
-    // the number of Drogon IO threads instead of the model's own batch
-    // capacity (see /infer above for the same reasoning).
+    // generate() blocks for the full inference duration; run it on a
+    // background thread so it doesn't pin this Drogon IO thread (see /infer).
     auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
     std::thread([chat_req = std::move(chat_req), opts = std::move(opts),
                  model_name, loop, callback]() mutable {
@@ -756,9 +720,8 @@ void InferController::generateStream(
     CreateChatCompletionRequest chat_req = buildChatRequest(oip_req, model_name);
     chat_req.stream = true;
 
-    // Set up SSE response.
-    // generateStream is async: it returns immediately, pushing tokens via
-    // callbacks from the scheduler thread, so this IO thread stays free.
+    // generateStream returns immediately and pushes tokens via callbacks
+    // from the scheduler thread, so this IO thread stays free.
     auto sse_resp = HttpResponse::newAsyncStreamResponse(
         [model_name, chat_req, oip_req]
         (drogon::ResponseStreamPtr stream) mutable {
@@ -769,8 +732,29 @@ void InferController::generateStream(
                 qai_forge::GenerateOptions opts =
                     makeOipGenerateOptions(oip_req, chat_req);
 
+                // Best-effort: send() only reports a disconnect once the IO
+                // loop notices. Cancel the job on the first failed send.
+                auto cancelled = std::make_shared<std::atomic<bool>>(false);
+                auto trySend = [shared_stream, cancelled,
+                                 completion_id = opts.response_id](
+                                    const std::string& data) {
+                    if (cancelled->load()) return;
+                    bool sent = false;
+                    try {
+                        sent = shared_stream->send(data);
+                    } catch (const std::exception& e) {
+                        LOG_WARN << "[InferController] shared_stream->send failed: "
+                                 << e.what();
+                    } catch (...) {
+                        LOG_WARN << "[InferController] shared_stream->send failed (unknown)";
+                    }
+                    if (!sent && !cancelled->exchange(true)) {
+                        qai_forge::QaiForge::getInstance().cancel(completion_id);
+                    }
+                };
+
                 qai_forge::StreamCallbacks callbacks;
-                callbacks.onToken = [shared_stream, model_name, completion_tokens]
+                callbacks.onToken = [trySend, model_name, completion_tokens]
                     (const StreamChunk& chunk) {
                         OipStreamChunk oip_chunk;
                         oip_chunk.model_name = model_name;
@@ -796,27 +780,20 @@ void InferController::generateStream(
                                      << e.what();
                             return;
                         }
-                        try {
-                            shared_stream->send(event);
-                        } catch (const std::exception& e) {
-                            LOG_WARN << "[InferController] shared_stream->send failed: "
-                                     << e.what();
-                        } catch (...) {
-                            LOG_WARN << "[InferController] shared_stream->send failed (unknown)";
-                        }
+                        trySend(event);
                     };
-                callbacks.onComplete = [shared_stream](const StandardResponse& resp) {
-                    shared_stream->send("data: [DONE]\n\n");
+                callbacks.onComplete = [trySend, shared_stream](const StandardResponse& resp) {
+                    trySend("data: [DONE]\n\n");
                     shared_stream->close();
                 };
-                callbacks.onError = [shared_stream](const GenAIException& e) {
+                callbacks.onError = [trySend, shared_stream](const GenAIException& e) {
                     std::string err_event = "data: {\"error\":\"" + std::string(e.what()) + "\"}\n\n";
-                    shared_stream->send(err_event);
+                    trySend(err_event);
                     shared_stream->close();
                 };
-                callbacks.onCancelled = [shared_stream]() {
+                callbacks.onCancelled = [trySend, shared_stream]() {
                     std::string cancel_event = "data: {\"error\":\"Request cancelled\"}\n\n";
-                    shared_stream->send(cancel_event);
+                    trySend(cancel_event);
                     shared_stream->close();
                 };
 

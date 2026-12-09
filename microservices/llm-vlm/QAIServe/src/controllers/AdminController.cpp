@@ -33,10 +33,12 @@
 #include <cctype>
 #include <set>
 #include <vector>
+#include <mutex>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
-// Note: ModelConfigManager.h already declares `using json = nlohmann::ordered_json`
-// at file scope; do not redeclare here to avoid a conflicting-declaration error.
+// ModelConfigManager.h already declares the ordered_json alias at file
+// scope — don't redeclare it here.
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -63,21 +65,8 @@ std::string modelsDir() {
     return env ? std::string(env) : "/mnt/work/models";
 }
 
-// GenieX SDK's own internal convention is to write pulled models under
-// <data_dir>/models/<org>/<repo> — this is fixed inside the closed-source
-// SDK (libgeniex.so) and cannot be changed, only the data_dir argument we
-// pass to it can be chosen. If data_dir were GENAI_MODELS_DIR itself (whose
-// directory name is already "models"), the SDK's own nested "models/"
-// subfolder would produce double nesting on disk, e.g.
-// /mnt/work/models/models/<org>/<repo>. Passing the *parent* of
-// GENAI_MODELS_DIR instead makes the SDK's nested path resolve back to
-// exactly GENAI_MODELS_DIR/<org>/<repo> — matching the AI-Hub install
-// convention and what ModelConfigManager::scanModelBundles() expects.
-//
-// Not set by our own docker-compose (deliberately not exposed there) —
-// GENIEX_DATADIR may still be supplied by an external orchestrator/program
-// if it needs a different cache root; falls back to "/mnt/work" (the
-// conventional parent of GENAI_MODELS_DIR=/mnt/work/models) otherwise.
+// GenieX's SDK always appends "models/<org>/<repo>" under data_dir, so we
+// pass GENAI_MODELS_DIR's *parent* to land exactly on GENAI_MODELS_DIR.
 std::string genieXDataDir() {
     const char* env = std::getenv("GENIEX_DATADIR");
     return (env && env[0] != '\0') ? std::string(env) : "/mnt/work";
@@ -162,9 +151,8 @@ std::string findRegisteredModelIdByPath(const fs::path& install_path,
 
         if (!install_path.empty()) {
             auto models = ModelConfigManager::getInstance().getAvailableModels();
-            // Two-pass: first try models whose id contains the precision hint,
-            // then fall back to any match. This avoids returning the wrong
-            // precision for multi-precision GGUF bundles (same bundle_path).
+            // Two-pass: try models matching the precision hint first, then
+            // fall back to any match (handles multi-precision GGUF bundles).
             for (int pass = 0; pass < 2; ++pass) {
                 for (const auto& config : models) {
                     // Precision filter on first pass only.
@@ -183,7 +171,8 @@ std::string findRegisteredModelIdByPath(const fs::path& install_path,
                             return config.id;
                         }
                     }
-                    // Fallback: match config_file (legacy bundles without bundle_path).
+                    // Fallback: match config_file (legacy bundles without
+                    // bundle_path).
                     if (!config.config_file.empty()) {
                         fs::path config_path(config.config_file);
                         if (isPathAtOrUnder(config_path, install_path)) return config.id;
@@ -228,15 +217,12 @@ json modelSummaryJson(const ModelConfig& m, bool include_config_file = false) {
     return entry;
 }
 
-// AI Hub publishes assets under format-specific runtime tags rather than the
-// logical backend name — "qnn" assets are named "qnn_context_binary" and
-// "snpe" assets are named "qnn_dlc" (mirrors BackendFactory's acceptance of
-// both spellings for backend selection). Translate the logical name to the
-// asset tag before building the S3 URL / filenames; unrecognized runtimes
-// pass through unchanged.
+// AI Hub names assets by format, not logical runtime — "qnn" and "snpe"
+// map to "qnn_context_binary"/"qnn_dlc"; "litert" maps to "tflite".
 std::string assetRuntime(const std::string& runtime) {
-    if (runtime == "qnn")  return "qnn_context_binary";
-    if (runtime == "snpe") return "qnn_dlc";
+    if (runtime == "qnn")    return "qnn_context_binary";
+    if (runtime == "snpe")   return "qnn_dlc";
+    if (runtime == "litert") return "tflite";
     return runtime;
 }
 
@@ -265,10 +251,8 @@ std::string normalizePrecisionTag(std::string precision) {
     return precision;
 }
 
-// Predictive AI backends (QNN, SNPE, LiteRT) accept either the logical
-// runtime name or the AI-Hub asset tag it maps to (see assetRuntime() /
-// BackendFactory) — metadata.json downloaded from AI Hub carries the asset
-// tag (e.g. "qnn_dlc"), so both spellings must be recognized here.
+// Predictive backends accept both the logical runtime name and the AI-Hub
+// asset tag it maps to (see assetRuntime()) — metadata.json uses the tag.
 bool isPredictiveRuntime(const std::string& runtime) {
     static const std::set<std::string> predictive_runtimes = {
         "qnn", "qnn_context_binary",
@@ -278,10 +262,8 @@ bool isPredictiveRuntime(const std::string& runtime) {
     return predictive_runtimes.count(normalizeRuntimeTag(runtime)) > 0;
 }
 
-// AI Hub's published metadata.json has no "model_type" field — backfill it
-// from "runtime" so ModelConfigManager (which defaults missing model_type to
-// "generative") routes predictive bundles correctly. Inserted right after
-// "model_name" to match the field ordering the rest of metadata.json uses.
+// AI Hub's metadata.json has no "model_type" — backfill it from "runtime"
+// so predictive bundles aren't misclassified as "generative" by default.
 void backfillModelType(const fs::path& meta_path) {
     json meta;
     try {
@@ -310,16 +292,8 @@ void backfillModelType(const fs::path& meta_path) {
     out << patched.dump(4);
 }
 
-// After a GenieX pull, if the bundle's mmproj (CLIP/vision projector) file is
-// the F32 precision variant, fetch a lower-precision variant from the same HF
-// repo and swap it in — BF16 preferred (same dynamic range as F32, so no
-// overflow/underflow risk), falling back to F16 if the repo has no BF16
-// mmproj. Either way: same model quality for vision, smaller/faster
-// projector file.
-//
-// Best-effort only: any failure (no BF16/F16 sibling on the repo, network
-// error, manifest parse error, etc.) is logged and treated as a no-op — this
-// must never fail the fetch job itself.
+// Best-effort: swap an F32 mmproj for a smaller BF16/F16 sibling from the
+// same HF repo after a GenieX pull. Any failure here is logged, not thrown.
 void maybeUpgradeMmprojPrecision(const std::string& repo,
                                   const std::string& model_dir,
                                   const std::string& current_mmproj_path) {
@@ -413,8 +387,8 @@ void maybeUpgradeMmprojPrecision(const std::string& repo,
                       << "F32 file " << old_path << ": " << rm_ec.message() << "\n";
         }
 
-        // Update geniex.json: MMProjFile.Name/Size/Downloaded - same
-        // read-modify-write pattern used elsewhere in this file for manifest edits.
+        // Update geniex.json MMProjFile fields with the same read-modify-write
+        // pattern used elsewhere in this file for manifest edits.
         fs::path geniex_json_path = fs::path(model_dir) / "geniex.json";
         try {
             std::ifstream fin(geniex_json_path);
@@ -506,6 +480,52 @@ void maybeApplyClipEnginePolicy(const std::string& repo,
     }
 }
 
+// Constant-time comparison — avoids leaking how many leading bytes of the
+// token matched via response-time differences.
+bool constantTimeEquals(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff |= static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i]);
+    }
+    return diff == 0;
+}
+
+constexpr int kMaxAuthFailures = 10;
+constexpr std::chrono::seconds kAuthLockoutWindow{60};
+
+std::mutex g_auth_mutex;
+struct AuthFailureState {
+    int count = 0;
+    std::chrono::steady_clock::time_point window_start;
+};
+std::unordered_map<std::string, AuthFailureState> g_auth_failures;
+
+// Per-IP lockout after repeated bad tokens, resetting once the window
+// elapses — a minimal guard against unthrottled brute-force attempts.
+bool isAuthLockedOut(const std::string& client_ip) {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    auto it = g_auth_failures.find(client_ip);
+    if (it == g_auth_failures.end()) return false;
+    if (std::chrono::steady_clock::now() - it->second.window_start
+            > kAuthLockoutWindow) {
+        g_auth_failures.erase(it);
+        return false;
+    }
+    return it->second.count >= kMaxAuthFailures;
+}
+
+void recordAuthFailure(const std::string& client_ip) {
+    std::lock_guard<std::mutex> lock(g_auth_mutex);
+    auto now = std::chrono::steady_clock::now();
+    auto& state = g_auth_failures[client_ip];
+    if (now - state.window_start > kAuthLockoutWindow) {
+        state.count = 0;
+        state.window_start = now;
+    }
+    ++state.count;
+}
+
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -522,8 +542,17 @@ bool AdminController::checkAuth(const HttpRequestPtr& req,
         return false;
     }
 
+    const std::string client_ip = req->getPeerAddr().toIp();
+    if (isAuthLockedOut(client_ip)) {
+        callback(errorResp(
+            "Too many failed admin auth attempts; try again later.",
+            k429TooManyRequests));
+        return false;
+    }
+
     std::string token = req->getHeader("X-Admin-Token");
-    if (token != expected) {
+    if (!constantTimeEquals(token, std::string(expected))) {
+        recordAuthFailure(client_ip);
         callback(errorResp("Invalid or missing X-Admin-Token.", k403Forbidden));
         return false;
     }
@@ -615,11 +644,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
         }
     }
 
-    // Reject up front if the destination bundle directory already exists —
-    // extractZip() only checks this after the download completes, which
-    // wastes a full download just to fail. Only applies to AI Hub where the
-    // install path is deterministic. For GenieX, the SDK handles idempotency
-    // internally (pull.rs merges manifests and skips already-downloaded files).
+    // Reject early if the AI-Hub bundle dir already exists, instead of wasting
+    // a full download — GenieX handles idempotency itself (pull.rs).
     if (source == "aihub") {
         std::string dest_path = admin::expectedInstallPath(
             models_dir, source, model, runtime, precision, chipset);
@@ -665,7 +691,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
             lock_error,
             &existing_lock)) {
         job->setError(lock_error);
-        job->status.store(FetchStatus::FAILED);
+        job->setStatus(FetchStatus::FAILED);
         json resp = {{"error", lock_error}};
         if (!existing_lock.empty()) {
             resp["details"] = {{"lock_file", lock_path.string()}, {"lock", existing_lock}};
@@ -674,9 +700,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
         return;
     }
 
-    // Launch background download thread. The lock is already created here; if
-    // std::thread construction itself fails, remove it so future fetches are not
-    // blocked by a stale pending lock.
+    // Lock is already created; if thread construction itself fails, remove it
+    // so a stale pending lock doesn't block future fetches.
     try {
         std::thread worker([job, model, runtime, precision, version, chipset,
                             source, lock_path, models_dir]() {
@@ -686,16 +711,9 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
             try {
                 if (source == "geniex") {
                     // ── GenieX path: delegate to the native SDK ────────────────
-                    // The SDK resolves the hub (HuggingFace / AI Hub / …), downloads
-                    // (with resume), and writes the bundle + geniex.json manifest
-                    // under its data dir. We point that data dir at the scanned
-                    // models directory so the hot-reload picks it up.
-                    //
-                    // Fallback: if the SDK rejects the repo because it contains file
-                    // formats it doesn't recognise (e.g. .task/.tflite/.litertlm),
-                    // we fall back to HfDirectClient which downloads directly from HF
-                    // and writes a geniex.json-compatible hf_manifest.json.
-                    job->status.store(FetchStatus::DOWNLOADING);
+                    // SDK resolves the hub, writes bundle+manifest; falls back
+                    // to HfDirectClient for unrecognized file formats.
+                    job->setStatus(FetchStatus::DOWNLOADING);
                     admin::requireMinimumFreeSpace(models_dir, "GENAI_MODELS_DIR");
                     std::string lock_error;
                     admin::writeJsonFile(
@@ -705,9 +723,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                             runtime, precision, version, chipset, "downloading"),
                         lock_error);
 
-                    // If an HF-fallback bundle already exists (hf_manifest.json
-                    // present), skip GenieX entirely — it would only pollute the
-                    // directory and force a redundant re-download.
+                    // Skip GenieX if an HF-fallback bundle already exists
+                    // (hf_manifest.json) — avoids a redundant re-download.
                     bool use_hf_fallback = false;
                     {
                         fs::path hf_bundle = fs::path(models_dir) / model;
@@ -726,10 +743,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                             });
                     } catch (const GenieXDownloadError& e) {
                         std::string msg = e.what();
-                        // GenieX rejects repos whose files it doesn't recognise
-                        // (e.g. .task/.tflite), and also can't authenticate against
-                        // gated HF repos (e.g. Google Gemma) — fall back to direct
-                        // HF download, which does support GENIEX_HFTOKEN auth.
+                        // GenieX rejects unrecognized formats/gated repos (no
+                        // auth) — fall back to direct HF download.
                         if (msg.find("no recognizable model files") != std::string::npos ||
                             msg.find("could not infer manifest") != std::string::npos ||
                             msg.find("HTTP 401") != std::string::npos ||
@@ -744,11 +759,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                     }
 
                     if (use_hf_fallback) {
-                        // HF fallback installs directly under models_dir/<org>/<repo>,
-                        // matching where the GenieX SDK now also lands (since its
-                        // data_dir is set to genieXDataDir(), the parent of
-                        // models_dir) — so DELETE and scan see both paths
-                        // consistently.
+                        // HF fallback installs under models_dir/<org>/<repo>,
+                        // same path GenieX uses.
                         fs::path hf_install = fs::path(models_dir) / model;
                         {
                             admin::LockJson updated = admin::buildUpdatedDownloadLockJson(
@@ -768,9 +780,9 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                                 job->total_bytes.store(total);
                             });
 
-                        // HF direct path: scanModelBundles picks up hf_manifest.json
-                        // and registers the model; resolve installed_id from registry.
-                        job->status.store(FetchStatus::EXTRACTING);
+                        // scanModelBundles picks up hf_manifest.json and
+                        // registers the model; resolve installed_id from it.
+                        job->setStatus(FetchStatus::EXTRACTING);
                         {
                             admin::LockJson updated = admin::buildUpdatedDownloadLockJson(
                                 lock_path, models_dir, job->job_id, source, model,
@@ -783,9 +795,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         }
                         ModelConfigManager::getInstance().scanModelBundles();
 
-                        // Resolve the registered id from the scan result.
-                        // HF fallback IDs include the ModelFile quant key
-                        // (usually "default"), so do not hand-build them.
+                        // Resolve the registered id from the scan result — HF
+                        // fallback ids include the ModelFile quant key.
                         std::string hf_id = findRegisteredModelIdByPath(hf_install, "");
                         if (hf_id.empty()) {
                             throw std::runtime_error(
@@ -793,8 +804,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                                 " but not found in registry after scan");
                         }
 
-                        // Back-fill runtime from registry so the job response shows
-                        // the actual runtime (e.g. "litert_lm", "llamacpp").
+                        // Back-fill runtime from registry so the response
+                        // shows the actual runtime (e.g. "litert_lm").
                         {
                             const ModelConfig* cfg =
                                 ModelConfigManager::getInstance().getModelConfig(hf_id);
@@ -802,7 +813,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         }
 
                         job->setInstalled(hf_id, hf_install.string());
-                        job->status.store(FetchStatus::DONE);
+                        job->setStatus(FetchStatus::DONE);
                         admin::removeDownloadLock(lock_path);
                         std::cout << "[AdminController] HF direct model installed: "
                                   << hf_id << " at " << hf_install.string() << "\n";
@@ -810,7 +821,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                     }
 
                     // ── Hot-reload model registry ──────────────────────────────
-                    job->status.store(FetchStatus::EXTRACTING);
+                    job->setStatus(FetchStatus::EXTRACTING);
                     admin::writeJsonFile(
                         lock_path,
                         admin::buildUpdatedDownloadLockJson(
@@ -819,7 +830,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         lock_error);
                     ModelConfigManager::getInstance().scanModelBundles();
 
-                    // Detect cache hit: SDK skipped download (file already present)
+                    // Detect cache hit: SDK skipped download (file present)
                     if (job->bytes_downloaded.load() == 0) {
                         job->setCachedMessage("loaded from local cache, no download needed");
                     }
@@ -827,10 +838,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                     // Resolve the installed paths from the SDK.
                     GenieXClient::ModelPaths paths = GenieXClient::getPaths(model);
 
-                    // Best-effort: upgrade F32 mmproj -> BF16 (preferred) or F16
-                    // (fallback) if a lower-precision variant exists on the same
-                    // HF repo. Defense-in-depth try/catch - never allowed to fail
-                    // the fetch job.
+                    // Best-effort F32->BF16/F16 mmproj upgrade; failure here
+                    // must never fail the fetch job.
                     try {
                         maybeUpgradeMmprojPrecision(model, paths.model_dir, paths.mmproj_path);
                     } catch (const std::exception& e) {
@@ -853,30 +862,28 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                     if (auto slash = mname.find_last_of('/'); slash != std::string::npos)
                         mname = mname.substr(slash + 1);
 
-                    // Prefer the id that was actually registered by scanModelBundles so
-                    // it includes the precision suffix (e.g. "...-q4_k_m-llamacpp").
-                    // Fall back to the legacy mname+rt form only if nothing matched.
+                    // Prefer the id scanModelBundles registered (includes
+                    // precision suffix) over the legacy mname+rt form.
                     std::string registered_id;
                     {
                         std::string prec_lower = precision;
                         for (auto& c : prec_lower) c = static_cast<char>(std::tolower(c));
-                        // normalizeRuntime strips underscores/hyphens: "llama_cpp" → "llamacpp"
+                        // normalizeRuntime strips separators: "llama_cpp" ->
+                        // "llamacpp".
                         std::string rt_norm = rt;
                         rt_norm.erase(std::remove(rt_norm.begin(), rt_norm.end(), '_'), rt_norm.end());
                         std::string candidate = mname + "-" + prec_lower + "-" + rt_norm;
                         if (ModelConfigManager::getInstance().getModelConfig(candidate)) {
                             registered_id = candidate;
                         } else {
-                            // fallback: plain mname-rt (non-GGUF or precision not in ModelFile)
+                            // Fallback: mname-rt (non-GGUF or precision not
+                            // in ModelFile).
                             registered_id = mname + "-" + rt_norm;
                         }
                     }
 
-                    // Confirm GenieX model was actually registered.
-                    // findRegisteredModelIdByPath now matches against bundle_path
-                    // (set by scanModelBundles for every bundle type), so this
-                    // correctly resolves qairt/metadata.json bundles whose config_file
-                    // lives in /tmp/configs rather than the install dir.
+                    // Confirm registration via bundle_path — also resolves
+                    // qairt bundles whose config_file lives under /tmp/configs.
                     std::string verified_id = findRegisteredModelIdByPath(
                         paths.model_dir, registered_id, precision);
 
@@ -884,9 +891,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         registered_id = verified_id;
                     }
 
-                    // Strong check: registered_id must exist in the registry.
-                    // If it does not, the model was installed on disk but not
-                    // picked up by scanModelBundles — surface this as a real error.
+                    // registered_id must exist in the registry, else the model
+                    // installed on disk was never picked up by the scan.
                     if (!ModelConfigManager::getInstance().getModelConfig(registered_id)) {
                         throw std::runtime_error(
                             "GenieX model installed at " + paths.model_dir +
@@ -901,7 +907,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                     }
 
                     job->setInstalled(registered_id, paths.model_dir);
-                    job->status.store(FetchStatus::DONE);
+                    job->setStatus(FetchStatus::DONE);
                     admin::removeDownloadLock(lock_path);
 
                     std::cout << "[AdminController] GenieX model installed: "
@@ -917,7 +923,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                 admin::requireAiHubFreeSpace(tmp_dir, models_dir, zip_bytes);
 
                 // ── Step 2: Download ZIP ───────────────────────────────────────
-                job->status.store(FetchStatus::DOWNLOADING);
+                job->setStatus(FetchStatus::DOWNLOADING);
                 std::string lock_error;
                 admin::writeJsonFile(
                     lock_path,
@@ -933,8 +939,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                 std::string zip_path = tmp_dir + "/" + zip_filename + ".partial-" + job->job_id;
                 fs::create_directories(tmp_dir);
 
-                // Remove a stale per-job partial file if the same job id somehow
-                // reuses the path after a process restart / retry.
+                // Remove a stale per-job partial file, reused after a
+                // process restart or retry.
                 if (fs::exists(zip_path)) {
                     fs::remove(zip_path);
                 }
@@ -947,7 +953,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                     });
 
                 // ── Step 3: Extract ZIP ────────────────────────────────────────
-                job->status.store(FetchStatus::EXTRACTING);
+                job->setStatus(FetchStatus::EXTRACTING);
                 admin::writeJsonFile(
                     lock_path,
                     admin::buildUpdatedDownloadLockJson(
@@ -955,8 +961,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         runtime, precision, version, chipset, "extracting"),
                     lock_error);
 
-                // Destination directory name mirrors the ZIP filename without .zip
-                // e.g. nomic_embed_text-qnn_dlc-float/
+                // Destination directory name mirrors the ZIP filename
+                // without .zip, e.g. nomic_embed_text-qnn_dlc-float/
                 std::string dest_name = model + "-" + asset_rt + "-" + precision;
                 if (!chipset.empty()) dest_name += "-" + chipset;
                 std::string dest_path = models_dir + "/" + dest_name;
@@ -982,10 +988,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                     }
                 }
 
-                // AI Hub's metadata.json has no "model_type" field — backfill it
-                // from "runtime" before the registry scans this bundle, so
-                // predictive bundles (qnn/snpe/litert) aren't misclassified as
-                // "generative" (ModelConfigManager's default).
+                // AI Hub's metadata.json has no "model_type" — backfill it
+                // before the scan, so predictive bundles aren't misclassified.
                 fs::path extracted_meta = fs::path(extracted) / "metadata.json";
                 if (fs::exists(extracted_meta)) {
                     backfillModelType(extracted_meta);
@@ -994,9 +998,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                 // ── Step 4: Hot-reload model registry ─────────────────────────
                 ModelConfigManager::getInstance().scanModelBundles();
 
-                // Determine the installed model ID from metadata.json. Keep this
-                // in sync with ModelConfigManager's metadata id convention:
-                // "{model_id}-{runtime}-{precision}".
+                // Determine the installed id from metadata.json; must match
+                // ModelConfigManager's "{model_id}-{runtime}-{precision}" key.
                 std::string installed_id = model + "-" + asset_rt + "-" + precision;
                 fs::path meta_path = fs::path(extracted) / "metadata.json";
                 if (fs::exists(meta_path)) {
@@ -1014,7 +1017,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                 requireRegisteredModelId(installed_id);
 
                 job->setInstalled(installed_id, extracted);
-                job->status.store(FetchStatus::DONE);
+                job->setStatus(FetchStatus::DONE);
 
                 std::cout << "[AdminController] Model installed: " << installed_id
                           << " at " << extracted << "\n";
@@ -1022,7 +1025,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
 
             } catch (const std::exception& e) {
                 job->setError(e.what());
-                job->status.store(FetchStatus::FAILED);
+                job->setStatus(FetchStatus::FAILED);
                 std::error_code cleanup_ec;
                 if (source == "aihub") {
                     // Clean partial ZIP
@@ -1036,8 +1039,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                                  << (fs::path(tmp_dir) / zip_filename).string()
                                  << ": " << cleanup_ec.message();
                     }
-                    // Clean partially extracted bundle directory if it exists and
-                    // has no valid manifest (i.e. extraction was incomplete).
+                    // Clean the partial bundle dir if extraction left no
+                    // valid manifest (i.e. was incomplete).
                     std::string dest_name = model + "-" + asset_rt + "-" + precision;
                     if (!chipset.empty()) dest_name += "-" + chipset;
                     fs::path dest_bundle = fs::path(models_dir) / dest_name;
@@ -1057,10 +1060,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                         }
                     }
                 } else if (source == "geniex") {
-                    // GenieX SDK may leave empty bundle dirs and internal lock
-                    // files (.lock, .inflight) on failure. If the bundle has no
-                    // valid manifest, it is incomplete — remove it so the next
-                    // retry starts clean.
+                    // GenieX may leave empty dirs/lock files on failure; no
+                    // manifest means incomplete, so remove for a clean retry.
                     auto cleanBundleIfEmpty = [&](const fs::path& bundle) {
                         if (!fs::exists(bundle, cleanup_ec)) return;
                         bool has_manifest = fs::exists(bundle / "geniex.json") ||
@@ -1077,12 +1078,8 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
                             }
                         }
                     };
-                    // Clean the current non-nested install path
-                    // (models_dir/org/repo, now that GenieX's data_dir is set to
-                    // genieXDataDir() rather than models_dir itself) as well as
-                    // the old double-nested path (models_dir/models/org/repo)
-                    // for backward compatibility with any bundle downloaded
-                    // before this fix.
+                    // Clean both the current and legacy double-nested install
+                    // paths, for bundles downloaded before this fix.
                     cleanBundleIfEmpty(fs::path(models_dir) / model);
                     cleanBundleIfEmpty(fs::path(models_dir) / "models" / model);
                     // Also remove empty parent org directories left behind,
@@ -1113,7 +1110,7 @@ void AdminController::fetchModel(const HttpRequestPtr& req,
         worker.detach();
     } catch (const std::exception& e) {
         job->setError(e.what());
-        job->status.store(FetchStatus::FAILED);
+        job->setStatus(FetchStatus::FAILED);
         admin::removeDownloadLock(lock_path);
         callback(errorResp(
             std::string("Failed to start model download worker: ") + e.what(),
@@ -1214,21 +1211,17 @@ void AdminController::deleteModel(const HttpRequestPtr& req,
 
     const ModelConfig* m = ModelConfigManager::getInstance().getModelConfig(model_id);
     if (!m) {
-        callback(jsonResp({{"deleted", model_id},
-                           {"message", "model not found, nothing to delete"}},
-                          k200OK));
+        callback(errorResp("Model not found: " + model_id, k404NotFound));
         return;
     }
 
-    // Derive the bundle directory from the config_file path
-    // config_file is in /tmp/configs/<bundle_name>/... — we need the original
-    // bundle in the models directory.
-    // Strategy: scan models_dir for a directory whose metadata.json yields this model_id
+    // Recursively scan models_dir for the metadata.json matching this
+    // model_id — nested GenieX bundles are 2+ levels deep, not top-level.
     std::string models_dir = modelsDir();
     std::string bundle_to_delete;
 
     std::error_code ec;
-    for (const auto& entry : fs::directory_iterator(models_dir, ec)) {
+    for (const auto& entry : fs::recursive_directory_iterator(models_dir, ec)) {
         if (!entry.is_directory()) continue;
         fs::path meta = entry.path() / "metadata.json";
         if (!fs::exists(meta)) continue;
@@ -1246,9 +1239,8 @@ void AdminController::deleteModel(const HttpRequestPtr& req,
     }
 
     if (bundle_to_delete.empty()) {
-        // metadata.json not found — fallback for GGUF/bare-file bundles.
-        // config_file points directly to the .gguf file; its parent directory
-        // is the bundle directory. Verify it lives somewhere under models_dir.
+        // GGUF/bare-file fallback: config_file is the .gguf file itself, so
+        // its parent dir is the bundle — verify it's under models_dir.
         fs::path cfg(m->config_file);
         fs::path candidate = cfg.parent_path();
         fs::path models_path(models_dir);
@@ -1261,13 +1253,11 @@ void AdminController::deleteModel(const HttpRequestPtr& req,
     if (bundle_to_delete.empty()) {
         // Still not found — rescan to sync in-memory registry and report
         ModelConfigManager::getInstance().scanModelBundles();
-        callback(jsonResp({{"deleted", model_id},
-                           {"message", "model not found on disk, nothing to delete"}},
-                          k200OK));
+        callback(errorResp("Model not found on disk: " + model_id, k404NotFound));
         return;
     }
 
-    // Safety check: bundle_to_delete must be under models_dir and not models_dir itself
+    // Safety check: bundle_to_delete must stay under models_dir.
     {
         fs::path bundle_path = fs::path(bundle_to_delete).lexically_normal();
         fs::path models_path = fs::path(models_dir).lexically_normal();
@@ -1298,9 +1288,8 @@ void AdminController::deleteModel(const HttpRequestPtr& req,
         return;
     }
 
-    // For GenieX GGUF bundles (geniex.json present), multiple precisions share the
-    // same bundle directory. Only remove the specific .gguf file and its ModelFile
-    // entry; delete the whole directory only when no downloaded precisions remain.
+    // GenieX GGUF bundles share one dir across precisions — remove only this
+    // .gguf and its ModelFile entry; drop the dir once none remain downloaded.
     fs::path geniex_json_path = fs::path(bundle_to_delete) / "geniex.json";
     std::error_code rm_ec;
     bool geniex_bundle = fs::exists(geniex_json_path);
@@ -1331,8 +1320,8 @@ void AdminController::deleteModel(const HttpRequestPtr& req,
                 std::string fname = gguf_file.filename().string();
                 for (auto it = model_file.begin(); it != model_file.end(); ++it) {
                     if (it.value().value("Name", "") == fname) {
-                        // Mark as not downloaded so GenieX SDK re-downloads next time
-                        // instead of treating the missing file as a cache hit.
+                        // Mark not downloaded so GenieX re-downloads next
+                        // time, instead of treating this as a cache hit.
                         it.value()["Downloaded"] = false;
                         break;
                     }
@@ -1345,7 +1334,8 @@ void AdminController::deleteModel(const HttpRequestPtr& req,
             LOG_WARN << "[AdminController] Could not update geniex.json: " << e.what();
         }
 
-        // Check if any downloaded precisions remain (Downloaded=true AND file exists).
+        // Check whether any downloaded precisions remain (Downloaded=true,
+        // file exists).
         bool any_remaining = false;
         try {
             std::ifstream fi(geniex_json_path);

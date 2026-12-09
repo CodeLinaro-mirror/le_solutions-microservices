@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <drogon/WebSocketConnection.h>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -42,6 +43,9 @@ struct WsConnectionState {
     // ── Connection identity ───────────────────────────────────────────────────
     std::string connection_id;   // UUID assigned at connect time
     std::chrono::steady_clock::time_point connected_at;
+    // Held so the sweep thread can shut down an idle connection on its own,
+    // rather than waiting for the next inbound frame to notice the timeout.
+    drogon::WebSocketConnectionPtr conn;
 
     // ── Connection-owned response lineage ────────────────────────────────────
     std::unordered_map<std::string, WsStoredResponse> responses;

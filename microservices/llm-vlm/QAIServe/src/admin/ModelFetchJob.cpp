@@ -4,6 +4,7 @@
 #include "admin/ModelFetchJob.h"
 
 #include <chrono>
+#include <iterator>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -115,24 +116,19 @@ std::shared_ptr<ModelFetchJob> ModelFetchJobRegistry::get(const std::string& job
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// pruneOldJobs — remove completed/failed jobs to prevent memory growth
-//
-// Since ModelFetchJob doesn't store a timestamp, we prune all jobs that are
-// in a terminal state (DONE or FAILED) when the registry grows large.
-// A more precise implementation would store a completion timestamp.
+// pruneOldJobs — remove terminal jobs whose completed_at is past max_age
 // ─────────────────────────────────────────────────────────────────────────────
-void ModelFetchJobRegistry::pruneOldJobs(int /*max_age_seconds*/) {
-    std::unique_lock lock(mutex_);
-    // Keep at most 100 jobs; remove terminal ones when over limit
-    if (jobs_.size() <= 100) return;
+void ModelFetchJobRegistry::pruneOldJobs(int max_age_seconds) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
 
+    std::unique_lock lock(mutex_);
     for (auto it = jobs_.begin(); it != jobs_.end(); ) {
         FetchStatus s = it->second->status.load();
-        if (s == FetchStatus::DONE || s == FetchStatus::FAILED) {
-            it = jobs_.erase(it);
-        } else {
-            ++it;
-        }
-        if (jobs_.size() <= 50) break;
+        int64_t completed_at = it->second->completed_at.load();
+        bool expired = (s == FetchStatus::DONE || s == FetchStatus::FAILED) &&
+                       completed_at > 0 &&
+                       (now - completed_at) >= max_age_seconds;
+        it = expired ? jobs_.erase(it) : std::next(it);
     }
 }
