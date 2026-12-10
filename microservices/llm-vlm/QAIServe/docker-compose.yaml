@@ -35,7 +35,7 @@ services:
         - BUILD_LITERT=${BUILD_LITERT:-ON}
         # qai-forge extensions — see ../qai-forge/extensions/{postprocess,pipelines}/.
         - QAISERVE_ENABLE_POSTPROCESS=${QAISERVE_ENABLE_POSTPROCESS:-ON}
-        - QAISERVE_ENABLE_PIPELINES=${QAISERVE_ENABLE_PIPELINES:-ON}
+        - QAISERVE_ENABLE_PIPELINES=${QAISERVE_ENABLE_PIPELINES:-OFF}
         # Low by default — Bazel deadlocks under QEMU; raise on a native aarch64 builder.
         - BAZEL_JOBS=${BAZEL_JOBS:-4}
     ports:

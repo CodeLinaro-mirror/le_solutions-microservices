@@ -118,6 +118,22 @@ static const char* kDefaultClientPluginsDir = "/mnt/work/plugins";
 static const char* kDefaultImsdkModulesDir = "/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules";
 #endif
 
+// Parses an env var with the given numeric-parsing function, falling back
+// to `fallback` and logging a warning instead of letting an invalid value
+// (e.g. non-numeric) throw out of main() and crash the whole process.
+template <typename T, typename ParseFn>
+static T parseEnvOr(const char* value, T fallback, const char* var_name, ParseFn&& parse) {
+    if (!value) return fallback;
+    try {
+        return parse(value);
+    } catch (const std::exception& e) {
+        std::cerr << "[main] WARNING: invalid value for " << var_name
+                  << " (\"" << value << "\"): " << e.what()
+                  << " -- falling back to default" << std::endl;
+        return fallback;
+    }
+}
+
 int main() {
     // Install the SIGTERM/SIGINT handler before anything else starts (event
     // loop, listeners, worker subprocesses) so there is no startup window
@@ -142,12 +158,15 @@ int main() {
     // Step 2: Read port from environment variable (default 9002)
     const char* port_env = std::getenv("QAISERVE_PORT");
     if (!port_env) port_env = std::getenv("RESPONSES_PORT"); // fallback
-    int port = port_env ? std::stoi(port_env) : 9002;
+    int port = parseEnvOr(port_env, 9002, "QAISERVE_PORT/RESPONSES_PORT",
+                          [](const char* s) { return std::stoi(s); });
 
     // Read max body size from env (bytes). Default 16 MB.
     // Set higher for models with large input tensors.
     const char* body_size_env = std::getenv("QAISERVE_MAX_BODY_SIZE");
-    size_t max_body_size = body_size_env ? std::stoull(body_size_env) : 16ULL * 1024 * 1024;
+    size_t max_body_size = parseEnvOr(body_size_env, 16ULL * 1024 * 1024,
+                                       "QAISERVE_MAX_BODY_SIZE",
+                                       [](const char* s) { return std::stoull(s); });
 
     // Log admin token status (never log the token value itself)
     const char* admin_token = std::getenv("QAISERVE_ADMIN_TOKEN");
@@ -177,7 +196,8 @@ int main() {
 
     // Read gRPC listener port from environment variable (default 50051).
     const char* grpc_port_env = std::getenv("GRPC_SERVER_PORT");
-    int grpc_port = grpc_port_env ? std::stoi(grpc_port_env) : 50051;
+    int grpc_port = parseEnvOr(grpc_port_env, 50051, "GRPC_SERVER_PORT",
+                                [](const char* s) { return std::stoi(s); });
 
     // gRPC server + ChatService live for the duration of main() — started
     // inside registerBeginningAdvice (once Drogon's event loop is up) and
@@ -353,7 +373,9 @@ int main() {
             // cannot help, since the server would refuse to send an
             // oversized response before it ever reaches the client.
             const char* grpc_max_msg_env = std::getenv("QAISERVE_GRPC_MAX_MESSAGE_SIZE");
-            int grpc_max_message_size = grpc_max_msg_env ? std::stoi(grpc_max_msg_env) : 64 * 1024 * 1024;
+            int grpc_max_message_size = parseEnvOr(grpc_max_msg_env, 64 * 1024 * 1024,
+                                                     "QAISERVE_GRPC_MAX_MESSAGE_SIZE",
+                                                     [](const char* s) { return std::stoi(s); });
             builder.SetMaxSendMessageSize(grpc_max_message_size);
             builder.SetMaxReceiveMessageSize(grpc_max_message_size);
             grpc_server = builder.BuildAndStart();

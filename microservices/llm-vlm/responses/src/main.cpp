@@ -107,6 +107,22 @@ std::size_t parse_max_request_body_bytes() {
     return static_cast<std::size_t>(parsed);
 }
 
+// Parses an env var with the given numeric-parsing function, falling back
+// to `fallback` and logging a warning instead of letting an invalid value
+// (e.g. non-numeric) throw out of main() and crash the whole process.
+template <typename T, typename ParseFn>
+T parseEnvOr(const char* value, T fallback, const char* var_name, ParseFn&& parse) {
+    if (!value) return fallback;
+    try {
+        return parse(value);
+    } catch (const std::exception& e) {
+        std::cerr << "[main] WARNING: invalid value for " << var_name
+                  << " (\"" << value << "\"): " << e.what()
+                  << " -- falling back to default" << std::endl;
+        return fallback;
+    }
+}
+
 } // namespace
 
 int main() {
@@ -129,13 +145,16 @@ int main() {
 
     // Step 2: Read port from environment variable (default 9002)
     const char* port_env = std::getenv("RESPONSES_PORT");
-    int port = port_env ? std::stoi(port_env) : 9002;
+    int port = parseEnvOr(port_env, 9002, "RESPONSES_PORT",
+                          [](const char* s) { return std::stoi(s); });
     const std::size_t max_request_body_bytes = parse_max_request_body_bytes();
 
     // Read max body size from env (bytes). Default 16 MB — large enough for
     // base64-encoded image inputs on the vision-model endpoints.
     const char* body_size_env = std::getenv("RESPONSES_MAX_BODY_SIZE");
-    size_t max_body_size = body_size_env ? std::stoull(body_size_env) : 16ULL * 1024 * 1024;
+    size_t max_body_size = parseEnvOr(body_size_env, 16ULL * 1024 * 1024,
+                                       "RESPONSES_MAX_BODY_SIZE",
+                                       [](const char* s) { return std::stoull(s); });
 
     std::cout << "[main] Starting GenAI Responses API server on port " << port << std::endl;
 

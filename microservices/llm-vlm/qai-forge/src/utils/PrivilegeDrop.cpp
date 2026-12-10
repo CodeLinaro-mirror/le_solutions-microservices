@@ -79,7 +79,9 @@ void drop_privileges_and_bind_devices() {
     // ── 4. Detect target UID/GID from mounted models volume ──────────────────
     uid_t target_uid = 10000;
     gid_t target_gid = 10000;
-    const char* models_dir = "/mnt/work/models";
+    const char* models_dir_env = std::getenv("GENAI_MODELS_DIR");
+    const char* models_dir = (models_dir_env && models_dir_env[0] != '\0')
+        ? models_dir_env : "/mnt/work/models";
     if (stat(models_dir, &st) == 0) {
         target_uid = st.st_uid;
         target_gid = st.st_gid;
