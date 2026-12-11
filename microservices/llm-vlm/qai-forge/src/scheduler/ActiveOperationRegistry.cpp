@@ -81,6 +81,15 @@ ActiveOperationRegistry::CancelInfo ActiveOperationRegistry::markCancelled(
     return info;
 }
 
+bool ActiveOperationRegistry::isCancelled(const std::string& response_id) const {
+    if (response_id.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto found = operations_.find(response_id);
+    return found != operations_.end() && found->second.cancelled;
+}
+
 std::vector<std::pair<std::string, std::string>>
 ActiveOperationRegistry::expireIdle(std::chrono::milliseconds ttl) {
     std::vector<std::pair<std::string, std::string>> expired_leases;

@@ -298,17 +298,6 @@ void ChatCompletionsController::createChatCompletion(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback
 ) {
-    // Handle CORS preflight
-    if (req->method() == Options) {
-        auto resp = HttpResponse::newHttpResponse();
-        resp->setStatusCode(k204NoContent);
-        resp->addHeader("Access-Control-Allow-Origin", "*");
-        resp->addHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-        resp->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-        callback(resp);
-        return;
-    }
-
     std::optional<BeginChatTurnResult> active_turn;
     try {
         // Parse request body
@@ -822,17 +811,6 @@ void ChatCompletionsController::deleteChatCompletion(
     std::function<void(const HttpResponsePtr&)>&& callback,
     const std::string& completion_id
 ) {
-    // Handle CORS preflight
-    if (req->method() == Options) {
-        auto resp = HttpResponse::newHttpResponse();
-        resp->setStatusCode(k204NoContent);
-        resp->addHeader("Access-Control-Allow-Origin", "*");
-        resp->addHeader("Access-Control-Allow-Methods", "DELETE, OPTIONS");
-        resp->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-        callback(resp);
-        return;
-    }
-
     try {
         // Find session
         std::optional<ChatSession> session = store_->getSession(completion_id);
@@ -890,17 +868,6 @@ void ChatCompletionsController::cancelChatCompletion(
     std::function<void(const HttpResponsePtr&)>&& callback,
     const std::string& completion_id
 ) {
-    // Handle CORS preflight
-    if (req->method() == Options) {
-        auto resp = HttpResponse::newHttpResponse();
-        resp->setStatusCode(k204NoContent);
-        resp->addHeader("Access-Control-Allow-Origin", "*");
-        resp->addHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-        resp->addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-        callback(resp);
-        return;
-    }
-
     try {
         // Find session
         std::optional<ChatSession> session = store_->getSession(completion_id);

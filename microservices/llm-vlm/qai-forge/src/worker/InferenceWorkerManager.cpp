@@ -697,6 +697,13 @@ void InferenceWorkerManager::readerThreadFunc() {
             break;
         }
 
+        // Valid JSON but non-object (e.g. a bare number): .value() below
+        // would throw on it, so drop it instead of crashing this thread.
+        if (!msg.is_object()) {
+            LOG_WARN("[" << process_type_ << "Worker] Reader thread: dropped non-object message");
+            continue;
+        }
+
         std::string type       = msg.value("type", "");
         std::string event_id   = msg.value("event_id", "");
         std::string command_id = msg.value("command_id", "");

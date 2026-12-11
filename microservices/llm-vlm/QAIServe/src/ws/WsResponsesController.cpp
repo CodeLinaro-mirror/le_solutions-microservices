@@ -240,16 +240,19 @@ void WsResponsesController::handleNewMessage(
 
     // ── Parse JSON ────────────────────────────────────────────────────────────
     json event;
+    std::string event_type;
     try {
         event = json::parse(message);
+        if (!event.is_object()) {
+            throw std::invalid_argument("event is not an object");
+        }
+        event_type = event.value("type", "");
     } catch (...) {
         sendEvent(conn, WsProtocol::make_error(400,
             WsProtocol::ERR_INVALID_REQUEST,
             "Invalid JSON message"));
         return;
     }
-
-    std::string event_type = event.value("type", "");
 
     // ── Dispatch ──────────────────────────────────────────────────────────────
     if (event_type == WsProtocol::CLIENT_RESPONSE_CREATE) {

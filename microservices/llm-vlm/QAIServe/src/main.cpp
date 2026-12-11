@@ -108,19 +108,15 @@ private:
 };
 
 #ifdef QAISERVE_ENABLE_POSTPROCESS
-// Default postprocess plugins dirs, overridable via env vars. Built-ins now
-// live under qai-forge's extensions/postprocess install tree.
+// Default postprocess plugin dirs; overridable via env vars below.
 static const char* kDefaultBuiltinPluginsDir = "/usr/lib/qai-forge/extensions/postprocess/plugins";
 static const char* kDefaultClientPluginsDir = "/mnt/work/plugins";
-// IMSDK-bridged modules (libml-postprocess-*.so) — no-op if the directory
-// is absent, so this is safe to leave at its default on platforms without
-// IMSDK installed/mounted.
+// IMSDK-bridged modules dir; no-op (safe default) if absent.
 static const char* kDefaultImsdkModulesDir = "/opt/imsdk/usr/lib/imsdk/qtimlpostprocess/modules";
 #endif
 
-// Parses an env var with the given numeric-parsing function, falling back
-// to `fallback` and logging a warning instead of letting an invalid value
-// (e.g. non-numeric) throw out of main() and crash the whole process.
+// Parses an env var via `parse`; on failure, warns and returns `fallback`
+// instead of letting a bad value throw out of main() and crash the process.
 template <typename T, typename ParseFn>
 static T parseEnvOr(const char* value, T fallback, const char* var_name, ParseFn&& parse) {
     if (!value) return fallback;
@@ -135,19 +131,14 @@ static T parseEnvOr(const char* value, T fallback, const char* var_name, ParseFn
 }
 
 int main() {
-    // Install the SIGTERM/SIGINT handler before anything else starts (event
-    // loop, listeners, worker subprocesses) so there is no startup window
-    // during which a termination signal would still fall through to the
-    // default (ignored-for-PID-1 / process-killing-otherwise) disposition.
-    // See handleTerminationSignal()'s comment above for the full rationale.
+    // Install handlers before anything else starts, so there's no startup
+    // window where a signal falls through to the default disposition.
     ::signal(SIGTERM, handleTerminationSignal);
     ::signal(SIGINT, handleTerminationSignal);
     TerminationWatcher termination_watcher;
 
-    // Step 1: Drop privileges before any threads or sockets are opened.
-    // Discovers host GIDs for DSP/DMA devices, sets 0666 permissions on them,
-    // deploys the fastrpc DSP config, and drops from root to the models-dir owner.
-    // Child processes (genai-inference-worker, MCP servers, qnn/snpe workers) will inherit these privileges.
+    // Step 1: Drop privileges before any threads/sockets open. Sets up DSP
+    // device perms + fastrpc config, then drops root to the models-dir owner.
     qai_forge::utils::drop_privileges_and_bind_devices();
     termination_watcher.start();
     // run() replaces the ::signal() handlers above with Drogon's own, so the
@@ -161,8 +152,7 @@ int main() {
     int port = parseEnvOr(port_env, 9002, "QAISERVE_PORT/RESPONSES_PORT",
                           [](const char* s) { return std::stoi(s); });
 
-    // Read max body size from env (bytes). Default 16 MB.
-    // Set higher for models with large input tensors.
+    // Max HTTP body size (bytes, env-overridable); raise for large tensors.
     const char* body_size_env = std::getenv("QAISERVE_MAX_BODY_SIZE");
     size_t max_body_size = parseEnvOr(body_size_env, 16ULL * 1024 * 1024,
                                        "QAISERVE_MAX_BODY_SIZE",
@@ -177,10 +167,8 @@ int main() {
                   << "(set QAISERVE_ADMIN_TOKEN to enable /admin/models/* endpoints)" << std::endl;
     }
 
-    // Client-facing shared memory (/v2/systemsharedmemory + shm-referenced
-    // /infer and /generate inputs). Same-host trust boundary — a client with
-    // a valid region name can make the server shm_open() any key it names —
-    // so this is gated independently of QAISERVE_ADMIN_TOKEN.
+    // Client-facing shm (/v2/systemsharedmemory): same-host trust boundary
+    // (client picks the shm_open() key), gated independently of admin auth.
     const char* allow_shm_env = std::getenv("QAISERVE_ALLOW_CLIENT_SHM");
     bool allow_client_shm = allow_shm_env && std::string(allow_shm_env) == "1";
     SharedMemoryManager::getInstance().setAllowClientShm(allow_client_shm);
@@ -199,18 +187,15 @@ int main() {
     int grpc_port = parseEnvOr(grpc_port_env, 50051, "GRPC_SERVER_PORT",
                                 [](const char* s) { return std::stoi(s); });
 
-    // gRPC server + ChatService live for the duration of main() — started
-    // inside registerBeginningAdvice (once Drogon's event loop is up) and
-    // torn down after drogon::app()....run() returns below. Declared here,
-    // not inside the advice lambda, so they outlive that one-shot callback.
+    // gRPC server/services live for all of main(); started inside the
+    // advice lambda below but declared here so they outlive that callback.
     ChatServiceImpl chat_service;
     InferServiceImpl infer_service;
     std::unique_ptr<grpc::Server> grpc_server;
     std::thread grpc_thread;
 
-    // Step 3: Configure and run the Drogon HTTP server
-    // Log to stdout — standard practice for containerised services.
-    // Return JSON for oversized requests; preserve all other HTTP error handling.
+    // Step 3: Configure and run the Drogon HTTP server (stdout logging).
+    // Custom handler only overrides the oversized-body (413) error path.
     const auto fallback_error_handler = drogon::app().getCustomErrorHandler();
     drogon::app().setCustomErrorHandler(
         [fallback_error_handler](drogon::HttpStatusCode status,
@@ -256,10 +241,8 @@ int main() {
 
 #ifdef QAISERVE_ENABLE_POSTPROCESS
             // ── Step 3a-2: Load postprocess plugins ─────────────────────────
-            // Built-in plugins first (baked into the image), then any client-supplied
-            // plugins mounted at POSTPROC_PLUGINS_DIR — a client plugin whose
-            // name collides with a built-in is skipped. Finally, bridge any
-            // IMSDK-installed/mounted postprocess modules (no-op if absent).
+            // Order: built-in plugins, then client-supplied ones at
+            // POSTPROC_PLUGINS_DIR (collisions skipped), then IMSDK bridge.
             auto& postproc_registry = PostprocessRegistry::getInstance();
             const char* builtin_env = std::getenv("POSTPROC_BUILTIN_PLUGINS_DIR");
             const std::string builtin_dir =
@@ -297,8 +280,8 @@ int main() {
 
             // ── Step 3b: Register built-in native tools ───────────────────────
             // Native tools run in-process (no subprocess, no network).
-            // They are automatically injected into every request so the model
-            // always knows what built-in capabilities are available.
+            // Auto-injected only once a request already selects the MCP
+            // tool path (see ResponsesController's native-tool inject step).
             //
             // To add a new native tool:
             //   1. Implement ITool in include/tools/MyTool.h + src/tools/MyTool.cpp
@@ -318,7 +301,6 @@ int main() {
             // Determine config file path:
             //   1. QAISERVE_MCP_CONFIG or RESPONSES_MCP_CONFIG env var (explicit path)
             //   2. ./mcp_servers.json (same directory as binary)
-            //   3. /etc/QAIServe/mcp_servers.json (system-wide config)
             auto& mcp_registry = McpClientRegistry::getInstance();
 
             // Always register the "native" virtual server.
@@ -355,23 +337,16 @@ int main() {
             }
 
             // ── Step 3d: Build and start the gRPC ChatService server ──────────
-            // Runs on its own background thread since grpc::Server::Wait() is
-            // a blocking call, same shape as drogon::app()....run() below —
-            // rather than intertwine the two event loops, each blocking call
-            // gets its own thread. Shares the same QaiForge singleton/worker
-            // pool as the HTTP/WS transport started above.
+            // Runs on its own thread since grpc::Server::Wait() blocks (same
+            // shape as .run() below); shares QaiForge's pool with HTTP/WS.
             grpc::ServerBuilder builder;
             std::string grpc_address = "0.0.0.0:" + std::to_string(grpc_port);
             builder.AddListeningPort(grpc_address, grpc::InsecureServerCredentials());
             builder.RegisterService(&chat_service);
             builder.RegisterService(&infer_service);
 
-            // gRPC's built-in default max message size is 4 MiB, both for
-            // messages this server sends and receives — predictive model
-            // outputs (e.g. detection/segmentation tensors) can exceed that.
-            // Raise both limits; a client-side receive-limit increase alone
-            // cannot help, since the server would refuse to send an
-            // oversized response before it ever reaches the client.
+            // gRPC defaults to a 4 MiB max message size; predictive tensor
+            // outputs can exceed that, so raise both send/receive limits here.
             const char* grpc_max_msg_env = std::getenv("QAISERVE_GRPC_MAX_MESSAGE_SIZE");
             int grpc_max_message_size = parseEnvOr(grpc_max_msg_env, 64 * 1024 * 1024,
                                                      "QAISERVE_GRPC_MAX_MESSAGE_SIZE",
@@ -386,8 +361,7 @@ int main() {
         })
         .run();
 
-    // Cleanup: shut down the gRPC server first, then the inference engine,
-    // then disconnect MCP servers.
+    // Cleanup order: gRPC server, then inference engine, then MCP servers.
     if (grpc_server) {
         grpc_server->Shutdown();
     }

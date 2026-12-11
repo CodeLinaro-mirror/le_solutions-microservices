@@ -113,7 +113,7 @@ json buildExpectsJson(const std::vector<std::vector<TensorExpectation>>& layouts
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
-// GET /v1/models — OpenAI-compatible (generative models only)
+// GET /v1/models — OpenAI-compatible (generative + embedding models)
 // ─────────────────────────────────────────────────────────────────────────────
 void ModelsController::listModelsV1(const HttpRequestPtr& /*req*/,
                                      std::function<void(const HttpResponsePtr&)>&& callback) {

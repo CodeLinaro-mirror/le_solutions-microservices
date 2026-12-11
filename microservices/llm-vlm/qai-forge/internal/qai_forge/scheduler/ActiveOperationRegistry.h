@@ -74,8 +74,12 @@ public:
     std::vector<std::pair<std::string, std::string>> expireIdle(
         std::chrono::milliseconds ttl);
 
+    // Non-mutating cancel check for use between scheduler submissions.
+    // False if response_id has no active operation.
+    bool isCancelled(const std::string& response_id) const;
+
 private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::unordered_map<std::string, Operation> operations_;
 };
 

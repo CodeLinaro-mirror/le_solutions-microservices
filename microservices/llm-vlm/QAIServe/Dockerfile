@@ -12,7 +12,7 @@
 # from source with DB/cache backends disabled (avoids libpq via apt).
 #
 # Stages: 1 (builder) compile+strip, 2 (stager) cherry-pick runtime .so,
-# 3 (runtime) debian:trixie-slim. Privilege drop handled by the C++ binary.
+# 3 (runtime) distroless/cc-debian13. Privilege drop handled by the C++ binary.
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Build-arg defaults preserve historical "build everything" behavior.
@@ -583,15 +583,14 @@ RUN apt-get update && \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# Assemble the /export tree that will be COPY'd into the trixie-slim runtime.
+# Assemble the /export tree that will be COPY'd into the distroless runtime.
 RUN mkdir -p /export/usr/bin \
              /export/usr/lib/rfsa/adsp \
              /export/etc/fastrpc \
              /export/etc/ssl/certs
 
-# Stage CA certificates so in-container HTTPS works (AiHubClient libcurl +
-# libgeniex both do TLS to S3/HuggingFace). trixie-slim does not ship certs by
-# default; without this, all HTTPS fails with "SSL CA cert (path? access rights?)".
+# Stage CA certs for in-container HTTPS (AiHubClient/libgeniex TLS calls).
+# distroless/cc-debian13 ships none by default; omitting this breaks it.
 RUN cp -a /etc/ssl/certs/. /export/etc/ssl/certs/ && \
     mkdir -p /export/usr/share/ca-certificates && \
     cp -a /usr/share/ca-certificates/. /export/usr/share/ca-certificates/ 2>/dev/null || true

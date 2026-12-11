@@ -276,45 +276,57 @@ std::optional<ChatSession> ChatCompletionStore::getSession(
 }
 
 bool ChatCompletionStore::deleteSession(const std::string& completion_id) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto found = sessions_.find(completion_id);
-    if (found == sessions_.end()) {
-        return false;
+    std::string model;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto found = sessions_.find(completion_id);
+        if (found == sessions_.end()) {
+            return false;
+        }
+        model = found->second.model;
+        unregisterHashMappings(found->second);
+        sessions_.erase(found);
     }
-    if (!found->second.model.empty()) {
-        qai_forge::QaiForge::getInstance().clearSession(
-            found->second.model, completion_id);
+    // clearSession runs outside mutex_ so a slow backend release
+    // doesn't block every other request that needs the store.
+    if (!model.empty()) {
+        qai_forge::QaiForge::getInstance().clearSession(model, completion_id);
     }
-    unregisterHashMappings(found->second);
-    sessions_.erase(found);
     return true;
 }
 
 std::vector<std::string> ChatCompletionStore::cleanupExpiredSessions(
     std::chrono::seconds max_age) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto now = std::chrono::steady_clock::now();
     std::vector<std::string> expired_ids;
+    std::vector<std::pair<std::string, std::string>> to_clear; // model, id
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto now = std::chrono::steady_clock::now();
 
-    for (const auto& item : sessions_) {
-        const ChatSession& session = item.second;
-        const auto age = std::chrono::duration_cast<std::chrono::seconds>(
-            now - session.last_accessed);
-        if (session.active_turn_id.empty() && age > max_age) {
-            expired_ids.push_back(item.first);
+        for (const auto& item : sessions_) {
+            const ChatSession& session = item.second;
+            const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                now - session.last_accessed);
+            if (session.active_turn_id.empty() && age > max_age) {
+                expired_ids.push_back(item.first);
+            }
+        }
+
+        for (const std::string& completion_id : expired_ids) {
+            auto found = sessions_.find(completion_id);
+            if (found != sessions_.end()) {
+                if (!found->second.model.empty()) {
+                    to_clear.emplace_back(found->second.model, completion_id);
+                }
+                unregisterHashMappings(found->second);
+                sessions_.erase(found);
+            }
         }
     }
-
-    for (const std::string& completion_id : expired_ids) {
-        auto found = sessions_.find(completion_id);
-        if (found != sessions_.end()) {
-            if (!found->second.model.empty()) {
-                qai_forge::QaiForge::getInstance().clearSession(
-                    found->second.model, completion_id);
-            }
-            unregisterHashMappings(found->second);
-            sessions_.erase(found);
-        }
+    // clearSession runs outside mutex_ so a slow backend release
+    // doesn't block every other request that needs the store.
+    for (const auto& [model, completion_id] : to_clear) {
+        qai_forge::QaiForge::getInstance().clearSession(model, completion_id);
     }
     return expired_ids;
 }

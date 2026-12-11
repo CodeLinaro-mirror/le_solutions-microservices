@@ -221,7 +221,7 @@ void WsResponsesController::handleNewMessage(
     std::string conn_id = getConnectionId(conn);
     if (conn_id.empty()) return;
 
-    // ── Check connection timeout ──────────────────────────────────────────────
+    // Check connection timeout
     {
         std::shared_lock<std::shared_mutex> lock(mutex_);
         auto it = states_.find(conn_id);
@@ -239,10 +239,15 @@ void WsResponsesController::handleNewMessage(
         }
     }
 
-    // ── Parse JSON ────────────────────────────────────────────────────────────
+    // Parse JSON
     json event;
+    std::string event_type;
     try {
         event = json::parse(message);
+        if (!event.is_object()) {
+            throw std::invalid_argument("event is not an object");
+        }
+        event_type = event.value("type", "");
     } catch (...) {
         sendEvent(conn, WsProtocol::make_error(400,
             WsProtocol::ERR_INVALID_REQUEST,
@@ -250,9 +255,7 @@ void WsResponsesController::handleNewMessage(
         return;
     }
 
-    std::string event_type = event.value("type", "");
-
-    // ── Dispatch ──────────────────────────────────────────────────────────────
+    // Dispatch
     if (event_type == WsProtocol::CLIENT_RESPONSE_CREATE) {
         // Acquire exclusive lock once, get a reference, then release before
         // calling onResponseCreate (which may itself acquire the lock).

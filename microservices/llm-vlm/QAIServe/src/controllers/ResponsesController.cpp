@@ -53,10 +53,8 @@ using json = nlohmann::ordered_json;
 
 namespace {
 
-// nlohmann::json's .value(key, default) only falls back to `default` when
-// the key is absent — if the key is present but explicitly null,
-// .value<std::string>() throws json::type_error.302. This helper treats an
-// explicit null the same as an absent key.
+// .value(key, default) doesn't fall back for an explicit null (throws
+// type_error.302); this helper treats null the same as an absent key.
 std::string getStringOrDefault(const json& obj,
                                 const std::string& key,
                                 const std::string& def = "") {
@@ -69,9 +67,7 @@ std::string getStringOrDefault(const json& obj,
 
 } // namespace
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Helpers
-// ─────────────────────────────────────────────────────────────────────────────
 enum class RetrieveStreamParam {
     Disabled,
     Enabled,
@@ -691,9 +687,7 @@ static std::optional<json> get_stored_cancelled_response_object(
     return stored->response_object;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /v1/responses — Create a response
-// ─────────────────────────────────────────────────────────────────────────────
 void ResponsesController::createResponse(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback) {
@@ -739,7 +733,7 @@ void ResponsesController::createResponse(
         previous_response_id = body["previous_response_id"].get<std::string>();
     }
 
-    // ── Parse reasoning parameters ────────────────────────────────────────────
+    // Parse reasoning parameters
     std::string reasoning_effort  = "medium";  // default
     std::string reasoning_summary = "";         // "" = no summary output item
     std::optional<int> reasoning_max_tokens = std::nullopt;
@@ -752,7 +746,7 @@ void ResponsesController::createResponse(
         }
     }
 
-    // ── Tool type analysis ────────────────────────────────────────────────────
+    // Tool type analysis
     bool has_mcp_tools      = false;
     bool has_function_tools = false;
 
@@ -791,9 +785,8 @@ void ResponsesController::createResponse(
                 has_function_tools = true;
                 function_tools.push_back(normalized_tool);
             } else if (tool_type == "web_search") {
-                // Map OpenAI built-in web_search → native tool (if registered).
-                // No HTTP 400 — if a web_search native tool is registered it
-                // will be included; if not, the model simply won't see it.
+                // Map to the native web_search tool if registered; no 400
+                // if not — the model just won't see a web_search tool.
                 has_mcp_tools = true;
                 McpToolRequest web_req;
                 web_req.server_label  = "native";
@@ -845,10 +838,8 @@ void ResponsesController::createResponse(
     bool expose_function_tools =
         has_function_tools && !function_tools_for_request.empty();
 
-    // ── Auto-inject native tools ──────────────────────────────────────────────
-    // Native tools are only auto-injected after an explicit MCP/built-in tool
-    // request has selected the MCP path. Function-only requests must remain on
-    // the standard ResponseStore-backed path because the client executes them.
+    // Auto-inject native tools only once an explicit MCP/built-in tool has
+    // selected the MCP path; function-only requests stay on the client path.
     {
         auto& native_reg = NativeToolRegistry::getInstance();
         auto& mcp_reg    = McpClientRegistry::getInstance();
@@ -894,7 +885,7 @@ void ResponsesController::createResponse(
             sdk_body["top_p"] = body["top_p"];
         if (!previous_response_id.empty())
             sdk_body["user"] = previous_response_id;
-        // Pass reasoning parameters to the SDK (used by ReasoningBudgetCalculator)
+        // Reasoning params for ReasoningBudgetCalculator
         sdk_body["reasoning_effort"]  = reasoning_effort;
         if (!reasoning_summary.empty())
             sdk_body["reasoning_summary"] = reasoning_summary;
@@ -937,7 +928,7 @@ void ResponsesController::createResponse(
         return;
     }
 
-    // ── MCP path ──────────────────────────────────────────────────────────────
+    // MCP path
     if (has_mcp_tools) {
         LOG_INFO("[ResponsesController] Routing through MCP loop: response="
                  << response_id << " model=" << model
@@ -1027,18 +1018,38 @@ void ResponsesController::createResponse(
 
         if (streaming) {
             try {
-                // ── MCP Streaming ─────────────────────────────────────────────
+                // MCP Streaming
                 auto resp = HttpResponse::newAsyncStreamResponse(
                     [sdk_request, mcp_function_tools, mcp_options, response_id, model,
                      max_iterations, previous_response_id,
                      metadata, begin_created_at = begin.created_at](
                          ResponseStreamPtr stream) {
+                        auto shared_stream =
+                            std::shared_ptr<ResponseStream>(std::move(stream));
 
-                        auto emit_event = [&stream](const std::string& event_type,
+                        // runStreaming blocks for the tool-call cycle; run
+                        // it off the IO thread, like the non-streaming path.
+                        std::thread([sdk_request, mcp_function_tools, mcp_options,
+                                     response_id, model, max_iterations,
+                                     previous_response_id, metadata,
+                                     begin_created_at, shared_stream]() mutable {
+                        // send() only reports a closed connection once the IO
+                        // loop processes the close event; best-effort check.
+                        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+                        auto trySend = [shared_stream, cancelled, response_id](
+                                           const std::string& data) {
+                            if (cancelled->load()) return;
+                            if (!shared_stream->send(data)
+                                && !cancelled->exchange(true)) {
+                                qai_forge::QaiForge::getInstance().cancel(response_id);
+                            }
+                        };
+
+                        auto emit_event = [trySend](const std::string& event_type,
                                                      const json& data) {
-                            stream->send("event: " + event_type + "\n");
-                            stream->send("data: " + data.dump() + "\n\n");
-                            // Yield control to allow Drogon's event loop to flush the stream
+                            trySend("event: " + event_type + "\n");
+                            trySend("data: " + data.dump() + "\n\n");
+                            // Yield so the event loop can flush the stream.
                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         };
 
@@ -1055,11 +1066,8 @@ void ResponsesController::createResponse(
                             }}
                         });
 
-                        // The final message's output_item.added is emitted by
-                        // McpAgenticLoop::runStreaming (via emitFinalMessageEvents)
-                        // once its real output_index is known — it may be
-                        // preceded by one output_item.added/done pair per mcp_call,
-                        // so it cannot be assumed to sit at index 0 up front.
+                        // McpAgenticLoop emits output_item.added after the
+                        // final message's actual output index is known.
 
                         McpLoopResult loop_result;
                         bool had_error = false;
@@ -1092,76 +1100,84 @@ void ResponsesController::createResponse(
                         }
 
                         if (!had_error) {
-                            std::string final_text =
-                                loop_result.final_response.content.value_or("");
-                            int output_index =
-                                static_cast<int>(loop_result.call_records.size());
+                            // Catches post-loop errors too, so this
+                            // detached thread can't std::terminate().
+                            try {
+                                std::string final_text =
+                                    loop_result.final_response.content.value_or("");
+                                int output_index =
+                                    static_cast<int>(loop_result.call_records.size());
 
-                            // response.output_item.done
-                            emit_event("response.output_item.done", {
-                                {"type",         "response.output_item.done"},
-                                {"output_index", output_index},
-                                {"item", {
-                                    {"type",    "message"},
-                                    {"id",      "msg_" + response_id},
-                                    {"role",    "assistant"},
-                                    {"content", {{{"type", "output_text"},
-                                                  {"text", final_text}}}},
-                                    {"status",  "completed"}
-                                }}
-                            });
-
-                            // Build final output array
-                            json output = ResponsesUtils::build_output_array(
-                                loop_result.final_response, loop_result.call_records);
-
-                            json response_obj = ResponsesUtils::build_response_object(
-                                response_id,
-                                model,
-                                output,
-                                loop_result.truncated
-                                    ? "incomplete"
-                                    : "completed",
-                                loop_result.final_response.prompt_tokens,
-                                loop_result.final_response.completion_tokens,
-                                begin_created_at,
-                                json(nullptr),
-                                loop_result.truncated
-                                    ? json({{"reason", "max_tool_calls"}})
-                                    : json(nullptr),
-                                previous_response_id,
-                                metadata);
-                            bool completed =
-                                ResponseStore::getInstance().completeResponse(
-                                    response_id,
-                                    loop_result.generated_messages,
-                                    output,
-                                    response_obj,
-                                    response_obj["usage"]);
-                            if (completed) {
-                                emit_event("response.completed", {
-                                    {"type", "response.completed"},
-                                    {"response", response_obj}
+                                // response.output_item.done
+                                emit_event("response.output_item.done", {
+                                    {"type",         "response.output_item.done"},
+                                    {"output_index", output_index},
+                                    {"item", {
+                                        {"type",    "message"},
+                                        {"id",      "msg_" + response_id},
+                                        {"role",    "assistant"},
+                                        {"content", {{{"type", "output_text"},
+                                                      {"text", final_text}}}},
+                                        {"status",  "completed"}
+                                    }}
                                 });
-                            } else {
-                                std::optional<json> cancelled_response =
-                                    get_stored_cancelled_response_object(
-                                        response_id);
-                                if (cancelled_response.has_value()) {
-                                    emit_event("response.cancelled", {
-                                        {"type", "response.cancelled"},
-                                        {"response", cancelled_response.value()}
+
+                                // Build final output array
+                                json output = ResponsesUtils::build_output_array(
+                                    loop_result.final_response, loop_result.call_records);
+
+                                json response_obj = ResponsesUtils::build_response_object(
+                                    response_id,
+                                    model,
+                                    output,
+                                    loop_result.truncated
+                                        ? "incomplete"
+                                        : "completed",
+                                    loop_result.final_response.prompt_tokens,
+                                    loop_result.final_response.completion_tokens,
+                                    begin_created_at,
+                                    json(nullptr),
+                                    loop_result.truncated
+                                        ? json({{"reason", "max_tool_calls"}})
+                                        : json(nullptr),
+                                    previous_response_id,
+                                    metadata);
+                                bool completed =
+                                    ResponseStore::getInstance().completeResponse(
+                                        response_id,
+                                        loop_result.generated_messages,
+                                        output,
+                                        response_obj,
+                                        response_obj["usage"]);
+                                if (completed) {
+                                    emit_event("response.completed", {
+                                        {"type", "response.completed"},
+                                        {"response", response_obj}
                                     });
                                 } else {
-                                    emit_event("error", {
-                                        {"type", "error"},
-                                        {"code", "server_error"},
-                                        {"message",
-                                         "Response completion could not be stored"}
-                                    });
+                                    std::optional<json> cancelled_response =
+                                        get_stored_cancelled_response_object(
+                                            response_id);
+                                    if (cancelled_response.has_value()) {
+                                        emit_event("response.cancelled", {
+                                            {"type", "response.cancelled"},
+                                            {"response", cancelled_response.value()}
+                                        });
+                                    } else {
+                                        emit_event("error", {
+                                            {"type", "error"},
+                                            {"code", "server_error"},
+                                            {"message",
+                                             "Response completion could not be stored"}
+                                        });
+                                    }
                                 }
+                            } catch (const std::exception& e) {
+                                had_error = true;
+                                error_msg = e.what();
                             }
-                        } else {
+                        }
+                        if (had_error) {
                             qai_forge::QaiForge::getInstance().cancel(response_id);
                             ResponseStore::getInstance().failResponse(
                                 response_id,
@@ -1177,8 +1193,9 @@ void ResponsesController::createResponse(
                             });
                         }
 
-                        stream->send("data: [DONE]\n\n");
-                        stream->close();
+                        trySend("data: [DONE]\n\n");
+                        shared_stream->close();
+                        }).detach();
                     }
                 );
                 resp->setContentTypeString("text/event-stream");
@@ -1207,9 +1224,8 @@ void ResponsesController::createResponse(
             return;
         }
 
-        // ── MCP Non-streaming ─────────────────────────────────────────────────
-        // Run the multi-iteration MCP tool-calling loop on a background
-        // thread: it blocks for the whole loop, not a single generate call.
+        // MCP Non-streaming: run on a background thread, since it
+        // blocks for the whole tool-call cycle, unlike generate().
         auto* loop_event = trantor::EventLoop::getEventLoopOfCurrentThread();
         std::thread([sdk_request, mcp_function_tools, mcp_options, response_id,
                      model, max_iterations, previous_response_id, metadata,
@@ -1305,7 +1321,7 @@ void ResponsesController::createResponse(
         return;
     }
 
-    // ── Standard (non-MCP) path ───────────────────────────────────────────────
+    // Standard (non-MCP) path
     std::string base_system_prompt = system_prompt.empty()
         ? std::string(ResponsesConstants::DEFAULT_SYSTEM_PROMPT)
         : system_prompt;
@@ -1471,14 +1487,14 @@ void ResponsesController::createResponse(
 
     if (streaming) {
         try {
-            // ── Streaming: emit Responses API SSE events ──────────────────────
+            // Streaming: emit Responses API SSE events
             auto resp = HttpResponse::newAsyncStreamResponse(
                 [standard_request, invoke_options, response_id, model,
                  previous_response_id, metadata,
                  function_tool_policy, function_tools, has_function_tools,
                  expose_function_tools,
                  begin_created_at = begin.created_at](ResponseStreamPtr stream) {
-                // Convert unique_ptr to shared_ptr so callbacks can keep stream alive
+                // shared_ptr so callbacks can keep the stream alive.
                 auto shared_stream = std::shared_ptr<ResponseStream>(std::move(stream));
 
                 // send() only reports a closed connection once the IO loop
@@ -1492,12 +1508,12 @@ void ResponsesController::createResponse(
                     }
                 };
 
-                // Create emit_event as a shared function that can be captured in callbacks
+                // Shared emit_event so callbacks can capture it too.
                 auto emit_event = [trySend](const std::string& event_type,
                                              const json& data) {
                     trySend("event: " + event_type + "\n");
                     trySend("data: " + data.dump() + "\n\n");
-                    // Yield control to allow Drogon's event loop to flush the stream
+                    // Yield so Drogon's event loop can flush the stream.
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 };
 
@@ -1550,7 +1566,7 @@ void ResponsesController::createResponse(
                                      << response_id << " expose_function_tools="
                                      << (expose_function_tools ? "true" : "false"));
 
-                            // Use new async API - callbacks will handle completion
+                            // Async API: callbacks handle completion.
                             qai_forge::StreamCallbacks callbacks;
 
                             callbacks.onToken = [expose_function_tools, response_id,
@@ -1788,7 +1804,7 @@ void ResponsesController::createResponse(
                             shared_stream->close();
                         };
 
-                        // Submit async - returns immediately, callbacks handle completion
+                        // Returns immediately; callbacks handle completion.
                         qai_forge::QaiForge::getInstance().generateStream(
                             streaming_req,
                             std::move(callbacks),
@@ -1858,9 +1874,8 @@ void ResponsesController::createResponse(
         return;
     }
 
-    // ── Non-streaming ─────────────────────────────────────────────────────────
-    // Run generate() on a background thread: it blocks for the full
-    // duration of inference, which would otherwise pin a Drogon IO thread.
+    // Non-streaming: run generate() on a background thread so it
+    // doesn't pin a Drogon IO thread for the full inference duration.
     auto* loop_event = trantor::EventLoop::getEventLoopOfCurrentThread();
     std::thread([standard_request, invoke_options, response_id, model,
                  previous_response_id, metadata, function_tool_policy,
@@ -1874,10 +1889,8 @@ void ResponsesController::createResponse(
                     standard_request, invoke_options);
             apply_function_tool_policy(result, function_tool_policy);
 
-            // Build output array.
-            // build_output_array() automatically emits a separate top-level
-            // {"type":"reasoning"} item when reasoning_content is non-empty,
-            // per the OpenAI Responses API spec.
+            // build_output_array() emits a separate top-level "reasoning"
+            // item when reasoning_content is non-empty, per the spec.
             json output = ResponsesUtils::build_output_array(result);
 
             // Build response object
@@ -1955,9 +1968,7 @@ void ResponsesController::createResponse(
     }).detach();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // GET /v1/responses/{response_id}
-// ─────────────────────────────────────────────────────────────────────────────
 void ResponsesController::getResponse(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback,
@@ -2018,9 +2029,7 @@ void ResponsesController::getResponse(
     callback(resp);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // DELETE /v1/responses/{response_id}
-// ─────────────────────────────────────────────────────────────────────────────
 void ResponsesController::deleteResponse(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback,
@@ -2059,9 +2068,7 @@ void ResponsesController::deleteResponse(
     callback(resp);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // POST /v1/responses/{response_id}/cancel
-// ─────────────────────────────────────────────────────────────────────────────
 void ResponsesController::cancelResponse(
     const HttpRequestPtr& req,
     std::function<void(const HttpResponsePtr&)>&& callback,

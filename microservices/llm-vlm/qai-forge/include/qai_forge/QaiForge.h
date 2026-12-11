@@ -228,6 +228,9 @@ public:
      */
     bool cancel(const std::string& response_id);
 
+    // Non-mutating cancel check, e.g. between MCP tool-call rounds.
+    bool isCancelled(const std::string& response_id) const;
+
     /** @brief Release one turn and all of its descendants. */
     bool releaseConversationSubtree(const ConversationReference& reference);
 

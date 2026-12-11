@@ -702,6 +702,10 @@ struct QaiForge::Impl {
         return info.found || result.cancelled();
     }
 
+    bool isCancelled(const std::string& response_id) const {
+        return active_operations_.isCancelled(response_id);
+    }
+
     bool releaseConversationSubtree(
         const ConversationReference& reference) {
         return memory_coordinator_->releaseSubtree(reference);
@@ -1217,6 +1221,10 @@ void QaiForge::shutdown(bool force) {
 
 bool QaiForge::cancel(const std::string& response_id) {
     return impl_->cancel(response_id);
+}
+
+bool QaiForge::isCancelled(const std::string& response_id) const {
+    return impl_->isCancelled(response_id);
 }
 
 bool QaiForge::releaseConversationSubtree(

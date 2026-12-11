@@ -261,84 +261,88 @@ CancelResponseResult ResponseStore::cancelResponseDetailed(
 
 DeleteCascadeResult ResponseStore::deleteCascade(
     const std::string& response_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (responses_by_id_.find(response_id) == responses_by_id_.end()) {
-        DeleteCascadeResult result;
-        result.ok = false;
-        result.error_code = GenAIErrorCode::RESPONSE_NOT_FOUND;
-        result.error_message = "Response " + response_id + " not found";
-        return result;
-    }
-
-    std::vector<std::string> subtree;
-    std::vector<std::string> stack = {response_id};
-    while (!stack.empty()) {
-        std::string current = stack.back();
-        stack.pop_back();
-        subtree.push_back(current);
-
-        auto children_it = children_by_response_id_.find(current);
-        if (children_it != children_by_response_id_.end()) {
-            for (const auto& child : children_it->second) {
-                stack.push_back(child);
-            }
-        }
-    }
-
-    for (const auto& id : subtree) {
-        auto it = responses_by_id_.find(id);
-        if (it != responses_by_id_.end()
-            && it->second.status == StoredResponseStatus::InProgress) {
+    std::vector<std::pair<std::string, std::string>> to_clear; // model, id
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (responses_by_id_.find(response_id) == responses_by_id_.end()) {
             DeleteCascadeResult result;
             result.ok = false;
-            result.error_code = GenAIErrorCode::REQUEST_CONFLICT;
-            result.error_message =
-                "Cancel response " + id + " before deleting this subtree";
+            result.error_code = GenAIErrorCode::RESPONSE_NOT_FOUND;
+            result.error_message = "Response " + response_id + " not found";
             return result;
         }
-    }
 
-    for (const auto& id : subtree) {
-        auto it = responses_by_id_.find(id);
-        if (it == responses_by_id_.end()) {
-            continue;
-        }
+        std::vector<std::string> subtree;
+        std::vector<std::string> stack = {response_id};
+        while (!stack.empty()) {
+            std::string current = stack.back();
+            stack.pop_back();
+            subtree.push_back(current);
 
-        // Release any per-response backend state (e.g. LiteRT-LM KV cache
-        // session) scoped to the model this response actually used.
-        // Centralized here — at the store layer — rather than in individual
-        // controllers, so every current and future caller of deleteCascade()
-        // (any transport) gets this cleanup automatically.
-        if (!it->second.model.empty()) {
-            qai_forge::QaiForge::getInstance().clearSession(it->second.model, id);
-        }
-
-        std::string session_id = it->second.session_id;
-        std::string parent_id = it->second.previous_response_id;
-        if (!parent_id.empty()) {
-            auto parent_children_it = children_by_response_id_.find(parent_id);
-            if (parent_children_it != children_by_response_id_.end()) {
-                auto& children = parent_children_it->second;
-                children.erase(
-                    std::remove(children.begin(), children.end(), id),
-                    children.end());
-                if (children.empty()) {
-                    children_by_response_id_.erase(parent_children_it);
+            auto children_it = children_by_response_id_.find(current);
+            if (children_it != children_by_response_id_.end()) {
+                for (const auto& child : children_it->second) {
+                    stack.push_back(child);
                 }
             }
         }
 
-        children_by_response_id_.erase(id);
-
-        auto session_it = sessions_by_id_.find(session_id);
-        if (session_it != sessions_by_id_.end()) {
-            session_it->second.response_ids.erase(id);
-            if (session_it->second.response_ids.empty()) {
-                sessions_by_id_.erase(session_it);
+        for (const auto& id : subtree) {
+            auto it = responses_by_id_.find(id);
+            if (it != responses_by_id_.end()
+                && it->second.status == StoredResponseStatus::InProgress) {
+                DeleteCascadeResult result;
+                result.ok = false;
+                result.error_code = GenAIErrorCode::REQUEST_CONFLICT;
+                result.error_message =
+                    "Cancel response " + id + " before deleting this subtree";
+                return result;
             }
         }
 
-        responses_by_id_.erase(it);
+        for (const auto& id : subtree) {
+            auto it = responses_by_id_.find(id);
+            if (it == responses_by_id_.end()) {
+                continue;
+            }
+
+            if (!it->second.model.empty()) {
+                to_clear.emplace_back(it->second.model, id);
+            }
+
+            std::string session_id = it->second.session_id;
+            std::string parent_id = it->second.previous_response_id;
+            if (!parent_id.empty()) {
+                auto parent_children_it = children_by_response_id_.find(parent_id);
+                if (parent_children_it != children_by_response_id_.end()) {
+                    auto& children = parent_children_it->second;
+                    children.erase(
+                        std::remove(children.begin(), children.end(), id),
+                        children.end());
+                    if (children.empty()) {
+                        children_by_response_id_.erase(parent_children_it);
+                    }
+                }
+            }
+
+            children_by_response_id_.erase(id);
+
+            auto session_it = sessions_by_id_.find(session_id);
+            if (session_it != sessions_by_id_.end()) {
+                session_it->second.response_ids.erase(id);
+                if (session_it->second.response_ids.empty()) {
+                    sessions_by_id_.erase(session_it);
+                }
+            }
+
+            responses_by_id_.erase(it);
+        }
+    }
+
+    // Release backend session state outside mu_, since a slow
+    // clearSession call would otherwise block every store lookup.
+    for (const auto& [model, id] : to_clear) {
+        qai_forge::QaiForge::getInstance().clearSession(model, id);
     }
 
     DeleteCascadeResult result;

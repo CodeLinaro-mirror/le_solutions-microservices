@@ -284,6 +284,13 @@ McpLoopResult McpAgenticLoop::run(const CreateChatCompletionRequest& base_reques
         json tool_result_messages = executeToolCalls(
             tool_calls, loop_result.call_records, nullptr, output_index_start);
 
+        // A cancel during the (possibly slow) tool calls above would
+        // otherwise go unnoticed until the next round's registration.
+        if (qai_forge::QaiForge::getInstance().isCancelled(response_id)) {
+            throw GenAIException(GenAIErrorCode::REQUEST_CONFLICT,
+                "Request was cancelled and cannot be resumed");
+        }
+
         // Build the assistant message with tool_calls for the next turn
         json assistant_msg = {
             {"role",       "assistant"},
@@ -388,6 +395,13 @@ McpLoopResult McpAgenticLoop::runStreaming(const CreateChatCompletionRequest& ba
         int output_index_start = static_cast<int>(loop_result.call_records.size());
         json tool_result_messages = executeToolCalls(
             tool_calls, loop_result.call_records, &emitter, output_index_start);
+
+        // A cancel during the (possibly slow) tool calls above would
+        // otherwise go unnoticed until the next round's registration.
+        if (qai_forge::QaiForge::getInstance().isCancelled(response_id)) {
+            throw GenAIException(GenAIErrorCode::REQUEST_CONFLICT,
+                "Request was cancelled and cannot be resumed");
+        }
 
         // Build next turn messages
         json assistant_msg = {

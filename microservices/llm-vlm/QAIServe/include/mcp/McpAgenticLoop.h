@@ -11,7 +11,7 @@
 // handles the entire multi-step interaction internally.
 //
 // Loop algorithm:
-//   1. Submit request to ModelScheduler with MCP tools
+//   1. Submit request to QaiForge with MCP tools
 //   2. If finish_reason == "tool_calls":
 //        a. For each tool_call in the response:
 //             - Resolve server via McpClientRegistry
@@ -29,7 +29,7 @@
 //     response.output_text.delta     — for each token in the final answer
 //
 // Layer boundary:
-//   McpAgenticLoop calls ModelScheduler for model inference.
+//   McpAgenticLoop calls QaiForge for model inference.
 //   It never touches InferenceWorkerManager directly.
 //   It is called by ResponsesController (Layer 1).
 // ─────────────────────────────────────────────────────────────────────────────
