@@ -204,7 +204,7 @@ ENV LITERT_LM_DEPLOY_DIR=/mnt/work/deploy/usr
 
 # Always create the deploy tree (zero-cost) so downstream COPY --from= lines
 # succeed whether or not LiteRT-LM was actually built below.
-RUN mkdir -p ${LITERT_LM_DEPLOY_DIR}/lib ${LITERT_LM_DEPLOY_DIR}/bin ${LITERT_LM_DEPLOY_DIR}/include
+RUN mkdir -p ${LITERT_LM_DEPLOY_DIR}/lib ${LITERT_LM_DEPLOY_DIR}/bin ${LITERT_LM_DEPLOY_DIR}/include ${LITERT_LM_DEPLOY_DIR}/share/licenses
 
 # Same toolchain registration as litert_builder above (re-generated — fresh
 # stage layer, build-litert-lm-incremental.sh needs it too).
@@ -271,7 +271,6 @@ RUN apt-get update && \
         crossbuild-essential-arm64 \
         libssl-dev:arm64 \
         libjsoncpp-dev:arm64 \
-        uuid-dev:arm64 \
         zlib1g-dev:arm64 \
         libatomic1:arm64 \
         autoconf \
@@ -363,6 +362,8 @@ COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/lib /usr/lib
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/lib ${DEPLOY_DIR}/usr/lib
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/include /usr/include
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/bin ${DEPLOY_DIR}/usr/bin
+# LiteRT and LiteRT-LM license texts (litert_lm_builder is built FROM litert_builder, so both are in this tree)
+COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/share/licenses ${DEPLOY_DIR}/usr/share/licenses
 
 # ── Build llama.cpp (provides llamacpp-inference-worker + libllama.so + libggml*.so) ──
 # Uses modular script for maintainability and reusability. Skipped entirely
@@ -481,17 +482,74 @@ RUN mkdir -p ${DEPLOY_DIR}/usr/bin && \
         fi; \
     done
 
-# ── Install QAIServe-specific build deps (CURL + libzip) ─────────────────────
+# ── Install QAIServe-specific build deps (nghttp2 for libcurl) ────────────────
 # Placed here (just before COPY QAIServe) so that changes to this step do not
 # invalidate the expensive LiteRT / LiteRT-LM / qai-forge build cache above.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-        libcurl4-openssl-dev:arm64 \
-        libzip-dev:arm64 \
+        libnghttp2-dev:arm64 \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && touch /usr/bin/zipcmp /usr/bin/zipmerge /usr/bin/ziptool \
-    && chmod +x /usr/bin/zipcmp /usr/bin/zipmerge /usr/bin/ziptool
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Build libcurl from source: HTTP/HTTPS + HTTP/2 with OpenSSL only ──────────
+# Debian's libcurl4 links RTMP/IDN/LDAP/SSH/Kerberos/brotli, which drags in the
+# LGPL GnuTLS stack (librtmp -> gnutls/nettle/gmp) and libunistring. This build
+# has none of them, so none of those libraries are shipped in the runtime image.
+ARG CURL_VERSION=8.14.1
+RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
+    if [ "${BUILD_ARCH}" = "arm64" ]; then \
+        CROSS_CMAKE_ARGS=""; \
+    else \
+        CROSS_CMAKE_ARGS="-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc"; \
+    fi && \
+    git clone --depth 1 --branch "curl-$(echo ${CURL_VERSION} | tr . _)" https://github.com/curl/curl.git /tmp/curl && \
+    cmake -S /tmp/curl -B /tmp/curl/build \
+        ${CROSS_CMAKE_ARGS} \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=${DEPLOY_DIR}/usr \
+        -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF -DBUILD_CURL_EXE=OFF -DBUILD_TESTING=OFF \
+        -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF -DENABLE_CURL_MANUAL=OFF \
+        -DCURL_USE_OPENSSL=ON -DUSE_NGHTTP2=ON -DUSE_NGHTTP3=OFF -DCURL_ZLIB=ON \
+        -DCURL_BROTLI=OFF -DCURL_ZSTD=OFF -DUSE_LIBIDN2=OFF -DCURL_USE_LIBPSL=OFF \
+        -DCURL_USE_LIBSSH2=OFF -DCURL_USE_LIBSSH=OFF -DUSE_LIBRTMP=OFF -DCURL_USE_GSSAPI=OFF \
+        -DCURL_DISABLE_LDAP=ON -DCURL_DISABLE_LDAPS=ON -DCURL_DISABLE_FTP=ON -DCURL_DISABLE_DICT=ON \
+        -DCURL_DISABLE_GOPHER=ON -DCURL_DISABLE_IMAP=ON -DCURL_DISABLE_POP3=ON -DCURL_DISABLE_RTSP=ON \
+        -DCURL_DISABLE_SMB=ON -DCURL_DISABLE_SMTP=ON -DCURL_DISABLE_TELNET=ON -DCURL_DISABLE_TFTP=ON \
+        -DCURL_DISABLE_MQTT=ON \
+        -DCURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt -DCURL_CA_PATH=/etc/ssl/certs && \
+    cmake --build /tmp/curl/build -j$(nproc) && \
+    cmake --install /tmp/curl/build && \
+    test -e ${DEPLOY_DIR}/usr/lib/libcurl.so.4 && \
+    mkdir -p ${DEPLOY_DIR}/usr/share/licenses/curl && \
+    cp /tmp/curl/COPYING ${DEPLOY_DIR}/usr/share/licenses/curl/ && \
+    rm -rf /tmp/curl
+
+# ── Build libzip from source: ZIP extraction with zlib only ───────────────────
+# AiHubClient only unpacks ZIPs (deflate/stored). Debian's libzip5 also links
+# liblzma (LGPL/GPL files), libzstd and libbz2; none of that is built here, so
+# a ZIP with LZMA/XZ/zstd/bzip2 entries is reported as unsupported.
+ARG LIBZIP_VERSION=1.11.3
+RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
+    if [ "${BUILD_ARCH}" = "arm64" ]; then \
+        CROSS_CMAKE_ARGS=""; \
+    else \
+        CROSS_CMAKE_ARGS="-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc"; \
+    fi && \
+    git clone --depth 1 --branch "v${LIBZIP_VERSION}" https://github.com/nih-at/libzip.git /tmp/libzip && \
+    cmake -S /tmp/libzip -B /tmp/libzip/build \
+        ${CROSS_CMAKE_ARGS} \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=${DEPLOY_DIR}/usr \
+        -DBUILD_SHARED_LIBS=ON -DBUILD_TOOLS=OFF -DBUILD_REGRESS=OFF -DBUILD_OSSFUZZ=OFF \
+        -DBUILD_EXAMPLES=OFF -DBUILD_DOC=OFF \
+        -DENABLE_COMMONCRYPTO=OFF -DENABLE_GNUTLS=OFF -DENABLE_MBEDTLS=OFF -DENABLE_OPENSSL=OFF \
+        -DENABLE_WINDOWS_CRYPTO=OFF -DENABLE_BZIP2=OFF -DENABLE_LZMA=OFF -DENABLE_ZSTD=OFF && \
+    cmake --build /tmp/libzip/build -j$(nproc) && \
+    cmake --install /tmp/libzip/build && \
+    test -e ${DEPLOY_DIR}/usr/lib/libzip.so.5 && \
+    mkdir -p ${DEPLOY_DIR}/usr/share/licenses/libzip && \
+    cp /tmp/libzip/LICENSE ${DEPLOY_DIR}/usr/share/licenses/libzip/ && \
+    rm -rf /tmp/libzip
 
 # ── Build QAIServe server (Layer 1: Drogon HTTP server) ──────────────────────
 COPY QAIServe /build/QAIServe
@@ -532,6 +590,20 @@ RUN find ${DEPLOY_DIR}/usr/bin -type f \
     find ${DEPLOY_DIR}/usr/lib/qai-forge/plugins -maxdepth 1 -type f -name "*.so" \
         -exec strip --strip-unneeded {} \; 2>/dev/null || true
 
+# License texts of the components built from source (the others — curl, libzip, Drogon, fastrpc,
+# llama.cpp — are saved by their own build steps). Shipped in the image under /usr/share/licenses.
+RUN mkdir -p ${DEPLOY_DIR}/usr/share/licenses && \
+    for p in nlohmann_json stb minja; do \
+        if [ -d /opt/third_party/$p ]; then \
+            mkdir -p ${DEPLOY_DIR}/usr/share/licenses/$p && \
+            cp /opt/third_party/$p/LICENSE* ${DEPLOY_DIR}/usr/share/licenses/$p/; \
+        fi; \
+    done
+
+# The runtime base image, named so the stager can read its package list (copyleft notice below)
+# and the runtime stage can build on it.
+FROM --platform=linux/arm64 gcr.io/distroless/cc-debian13 AS runtime_base
+
 # Stage 2: Stager — installs runtime apt packages solely to obtain their
 # .so files, then cherry-picks only the required libraries into /export.
 # $BUILDPLATFORM: no target-arch code ever executes (.so files just copied).
@@ -557,25 +629,8 @@ RUN apt-get update && \
         libjsoncpp26:arm64 \
         libssl3:arm64 \
         zlib1g:arm64 \
-        libuuid1:arm64 \
         libatomic1:arm64 \
-        libcurl4:arm64 \
-        libzip5:arm64 \
         libnghttp2-14:arm64 \
-        libnghttp3-9:arm64 \
-        librtmp1:arm64 \
-        libidn2-0:arm64 \
-        libssh2-1:arm64 \
-        libpsl5:arm64 \
-        libgssapi-krb5-2:arm64 \
-        libldap2:arm64 \
-        libbrotli1:arm64 \
-        libzstd1:arm64 \
-        liblzma5:arm64 \
-        libbz2-1.0:arm64 \
-        libsasl2-2:arm64 \
-        libunistring5:arm64 \
-        libgnutls30:arm64 \
         libgrpc++1.51t64:arm64 \
         libgrpc29t64:arm64 \
         libprotobuf32t64:arm64 \
@@ -609,12 +664,53 @@ COPY --from=builder ${DEPLOY_DIR}/usr/bin/litert-lm-advanced /export/usr/bin/
 COPY --from=builder ${DEPLOY_DIR}/usr/bin/llamacpp-inference-worker /export/usr/bin/
 COPY --from=builder ${DEPLOY_DIR}/usr/bin/llamacpp-embedding-worker /export/usr/bin/
 COPY --from=builder ${DEPLOY_DIR}/usr/lib /export/usr/lib
+COPY --from=builder ${DEPLOY_DIR}/usr/share/licenses /export/usr/share/licenses
 
 # Cherry-pick only the required system .so files (with symlinks preserved).
 # Uses modular script for maintainability and reusability
 ENV EXPORT_DIR=/export
 COPY QAIServe/scripts/cherry-pick-system-libs.sh /tmp/
 RUN chmod +x /tmp/cherry-pick-system-libs.sh && /tmp/cherry-pick-system-libs.sh && rm /tmp/cherry-pick-system-libs.sh
+
+# ── Copyleft notice ───────────────────────────────────────────────────────────
+# Lists the packages (the ones copied in above and the runtime base image's own) whose Debian
+# copyright file names a GPL/LGPL license, with exact versions and the Debian source of each.
+# The runtime base is read here for its package list only; nothing from it is shipped twice.
+COPY --from=runtime_base /var/lib/dpkg/status.d /tmp/base-status.d
+COPY --from=runtime_base /usr/share/doc /tmp/base-doc
+RUN mkdir -p /export/usr/share/licenses && \
+    { \
+      for d in /export/usr/share/licenses/*/; do \
+        p=$(basename "$d"); \
+        grep -q GPL "$d/copyright" 2>/dev/null || continue; \
+        info=$(dpkg-query -W -f='${Version} ${source:Package}' "$p:arm64" 2>/dev/null) || continue; \
+        echo "$p ${info%% *} ${info##* }"; \
+      done; \
+      for f in /tmp/base-status.d/*; do \
+        case "$f" in *.md5sums) continue ;; esac; \
+        p=$(basename "$f"); \
+        grep -q GPL "/tmp/base-doc/$p/copyright" 2>/dev/null || continue; \
+        v=$(sed -n 's/^Version: //p' "$f" | head -n1); \
+        s=$(sed -n 's/^Source: *\([^ ]*\).*/\1/p' "$f" | head -n1); \
+        echo "$p $v ${s:-$p}"; \
+      done; \
+    } | sort -u > /tmp/copyleft.list && \
+    { \
+      echo "Copyleft (GPL/LGPL) packages in this image"; \
+      echo; \
+      echo "These are unmodified Debian packages, used as shared libraries. The list is every package whose"; \
+      echo "Debian copyright file names a GPL or LGPL license (for some, only on part of the package or on"; \
+      echo "build files). The source of each exact version is published by Debian at the link shown, and"; \
+      echo "also through apt-get source. License texts: /usr/share/doc/<package>/copyright"; \
+      echo "(or /usr/share/licenses/<package>/copyright for packages added by this image)."; \
+      echo; \
+      printf '%-28s %-32s %s\n' PACKAGE VERSION SOURCE; \
+      while read -r p v s; do \
+        sv=${v#*:}; sv=${sv%+b[0-9]*}; \
+        printf '%-28s %-32s https://sources.debian.org/src/%s/%s/\n' "$p" "$v" "$s" "$sv"; \
+      done < /tmp/copyleft.list; \
+    } > /export/usr/share/licenses/COPYLEFT-NOTICE.txt && \
+    rm -rf /tmp/copyleft.list /tmp/base-status.d /tmp/base-doc
 
 # Bake fastrpc DSP path config for all supported Qualcomm devices.
 RUN { \
@@ -632,7 +728,7 @@ RUN { \
 # Stage 3: Runtime (distroless/cc-debian13) — same glibc 2.41 + GCC 14
 # libstdc++ as the trixie-slim builder/stager stages (required by the
 # prebuilt GenieX SDK's GLIBC_2.39/GLIBCXX_3.4.32 deps).
-FROM --platform=linux/arm64 gcr.io/distroless/cc-debian13 AS qaiserve-runtime
+FROM runtime_base AS qaiserve-runtime
 
 # Brings in all server/worker binaries, libqai_forge.so + runtime .so deps
 # (Drogon, GenIE, QNN/SNPE/LiteRT, llama.cpp), Hexagon DSP blobs, and

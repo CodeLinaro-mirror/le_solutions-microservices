@@ -176,7 +176,7 @@ ENV LITERT_SRC_DIR=/mnt/work/src/litert
 ENV LITERT_LM_SRC_DIR=/mnt/work/src/litert-lm
 ENV LITERT_LM_DEPLOY_DIR=/mnt/work/deploy/usr
 
-RUN mkdir -p ${LITERT_LM_DEPLOY_DIR}/lib ${LITERT_LM_DEPLOY_DIR}/bin ${LITERT_LM_DEPLOY_DIR}/include
+RUN mkdir -p ${LITERT_LM_DEPLOY_DIR}/lib ${LITERT_LM_DEPLOY_DIR}/bin ${LITERT_LM_DEPLOY_DIR}/include ${LITERT_LM_DEPLOY_DIR}/share/licenses
 
 RUN { \
       echo '# SPDX-License-Identifier: BSD-3-Clause-Clear'; \
@@ -222,7 +222,7 @@ ARG BUILD_LLAMACPP=false
 # script's RUN step below is a no-op.
 ENV LLAMACPP_INSTALL_DIR=/build/llamacpp-install
 ENV DEPLOY_DIR=/build/deploy
-RUN mkdir -p ${DEPLOY_DIR}/usr/bin ${DEPLOY_DIR}/usr/lib/rfsa/adsp ${LLAMACPP_INSTALL_DIR}/include
+RUN mkdir -p ${DEPLOY_DIR}/usr/bin ${DEPLOY_DIR}/usr/lib/rfsa/adsp ${DEPLOY_DIR}/usr/share/licenses ${LLAMACPP_INSTALL_DIR}/include
 
 # dpkg --add-architecture arm64 + :arm64 -dev packages: cross-compiles to
 # aarch64 rather than QEMU; libatomic1:arm64/zlib1g:arm64 are runtime deps
@@ -300,7 +300,6 @@ RUN dpkg --add-architecture arm64 && \
         crossbuild-essential-arm64 \
         libssl-dev:arm64 \
         libjsoncpp-dev:arm64 \
-        uuid-dev:arm64 \
         zlib1g-dev:arm64 \
         autoconf \
         automake \
@@ -375,6 +374,8 @@ ENV LITERT_LM_DEPLOY_DIR=/mnt/work/deploy/usr
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/lib /usr/lib
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/lib ${DEPLOY_DIR}/usr/lib
 COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/include /usr/include
+# LiteRT and LiteRT-LM license texts (litert_lm_builder is built FROM litert_builder, so both are in this tree)
+COPY --from=litert_lm_builder ${LITERT_LM_DEPLOY_DIR}/share/licenses ${DEPLOY_DIR}/usr/share/licenses
 
 # Copy llama.cpp artifacts. Sources are the llamacpp_builder stage's own
 # default output paths (LLAMACPP_INSTALL_DIR=/build/llamacpp-install for
@@ -409,6 +410,7 @@ COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/bin ${DEPLOY_DIR
 COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/lib /usr/lib
 COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/lib ${DEPLOY_DIR}/usr/lib
 COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/lib/rfsa/adsp ${DEPLOY_DIR}/usr/lib/rfsa/adsp
+COPY --from=llamacpp_builder ${LLAMACPP_BUILDER_DEPLOY_DIR}/usr/share/licenses ${DEPLOY_DIR}/usr/share/licenses
 COPY --from=llamacpp_builder ${LLAMACPP_INSTALL_DIR}/include ${LLAMACPP_HEADERS_DIR}
 
 # ── Pre-fetch nlohmann/json / stb / minja (NOT via CMake FetchContent) ───────
@@ -526,6 +528,20 @@ RUN BUILD_ARCH="$(dpkg --print-architecture 2>/dev/null || echo amd64)" && \
     find ${DEPLOY_DIR}/usr/lib -maxdepth 1 -type f -name "*.so*" \
         -exec "${STRIP_BIN}" --strip-unneeded {} \; 2>/dev/null || true
 
+# License texts of the components built from source (the others — Drogon, fastrpc, llama.cpp — are
+# saved by their own build steps). Shipped in the image under /usr/share/licenses.
+RUN mkdir -p ${DEPLOY_DIR}/usr/share/licenses && \
+    for p in nlohmann_json stb minja; do \
+        if [ -d /opt/third_party/$p ]; then \
+            mkdir -p ${DEPLOY_DIR}/usr/share/licenses/$p && \
+            cp /opt/third_party/$p/LICENSE* ${DEPLOY_DIR}/usr/share/licenses/$p/; \
+        fi; \
+    done
+
+# The runtime base image, named so the stager can read its package list (copyleft notice below)
+# and the runtime stage can build on it.
+FROM --platform=linux/arm64 gcr.io/distroless/cc-debian13 AS runtime_base
+
 # Stage 3: Stager — installs runtime apt packages solely to obtain .so
 # files, cherry-picked into /export. $BUILDPLATFORM: no target-arch code
 # ever executes.
@@ -545,7 +561,6 @@ RUN apt-get update && \
         libjsoncpp26:arm64 \
         libssl3:arm64 \
         zlib1g:arm64 \
-        libuuid1:arm64 \
         libatomic1:arm64 \
         libgomp1:arm64 \
     && apt-get clean \
@@ -558,11 +573,52 @@ RUN mkdir -p /export/usr/bin \
 
 COPY --from=builder ${DEPLOY_DIR}/usr/bin /export/usr/bin
 COPY --from=builder ${DEPLOY_DIR}/usr/lib /export/usr/lib
+COPY --from=builder ${DEPLOY_DIR}/usr/share/licenses /export/usr/share/licenses
 
 # Cherry-pick system libraries using modular script
 ENV EXPORT_DIR=/export
 COPY responses/scripts/cherry-pick-system-libs.sh /tmp/
 RUN chmod +x /tmp/cherry-pick-system-libs.sh && /tmp/cherry-pick-system-libs.sh && rm /tmp/cherry-pick-system-libs.sh
+
+# ── Copyleft notice ───────────────────────────────────────────────────────────
+# Lists the packages (the ones copied in above and the runtime base image's own) whose Debian
+# copyright file names a GPL/LGPL license, with exact versions and the Debian source of each.
+# The runtime base is read here for its package list only; nothing from it is shipped twice.
+COPY --from=runtime_base /var/lib/dpkg/status.d /tmp/base-status.d
+COPY --from=runtime_base /usr/share/doc /tmp/base-doc
+RUN mkdir -p /export/usr/share/licenses && \
+    { \
+      for d in /export/usr/share/licenses/*/; do \
+        p=$(basename "$d"); \
+        grep -q GPL "$d/copyright" 2>/dev/null || continue; \
+        info=$(dpkg-query -W -f='${Version} ${source:Package}' "$p:arm64" 2>/dev/null) || continue; \
+        echo "$p ${info%% *} ${info##* }"; \
+      done; \
+      for f in /tmp/base-status.d/*; do \
+        case "$f" in *.md5sums) continue ;; esac; \
+        p=$(basename "$f"); \
+        grep -q GPL "/tmp/base-doc/$p/copyright" 2>/dev/null || continue; \
+        v=$(sed -n 's/^Version: //p' "$f" | head -n1); \
+        s=$(sed -n 's/^Source: *\([^ ]*\).*/\1/p' "$f" | head -n1); \
+        echo "$p $v ${s:-$p}"; \
+      done; \
+    } | sort -u > /tmp/copyleft.list && \
+    { \
+      echo "Copyleft (GPL/LGPL) packages in this image"; \
+      echo; \
+      echo "These are unmodified Debian packages, used as shared libraries. The list is every package whose"; \
+      echo "Debian copyright file names a GPL or LGPL license (for some, only on part of the package or on"; \
+      echo "build files). The source of each exact version is published by Debian at the link shown, and"; \
+      echo "also through apt-get source. License texts: /usr/share/doc/<package>/copyright"; \
+      echo "(or /usr/share/licenses/<package>/copyright for packages added by this image)."; \
+      echo; \
+      printf '%-28s %-32s %s\n' PACKAGE VERSION SOURCE; \
+      while read -r p v s; do \
+        sv=${v#*:}; sv=${sv%+b[0-9]*}; \
+        printf '%-28s %-32s https://sources.debian.org/src/%s/%s/\n' "$p" "$v" "$s" "$sv"; \
+      done < /tmp/copyleft.list; \
+    } > /export/usr/share/licenses/COPYLEFT-NOTICE.txt && \
+    rm -rf /tmp/copyleft.list /tmp/base-status.d /tmp/base-doc
 
 # Create fastrpc config
 RUN { \
@@ -580,7 +636,7 @@ RUN { \
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage 4: Runtime (distroless)
 # ─────────────────────────────────────────────────────────────────────────────
-FROM --platform=linux/arm64 gcr.io/distroless/cc-debian13 AS responses-runtime
+FROM runtime_base AS responses-runtime
 
 COPY --from=stager /export /
 

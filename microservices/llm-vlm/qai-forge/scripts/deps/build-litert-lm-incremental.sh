@@ -313,6 +313,10 @@ done
 # Copy headers
 cp c/engine.h "${LITERT_LM_DEPLOY_DIR}/include/litert_lm/c/"
 
+# License text, shipped in the image
+mkdir -p "${LITERT_LM_DEPLOY_DIR}/share/licenses/litert-lm"
+cp "${LITERT_LM_SRC_DIR}/LICENSE" "${LITERT_LM_DEPLOY_DIR}/share/licenses/litert-lm/"
+
 # Copy CLI binaries (or stub them if BUILD_LITERT_LM_CLI_TOOLS=false)
 if [ "$BUILD_LITERT_LM_CLI_TOOLS" = "true" ]; then
     cp -avL bazel-bin/runtime/engine/litert_lm_main \

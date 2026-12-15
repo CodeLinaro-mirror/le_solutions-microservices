@@ -85,6 +85,8 @@ cp -d /usr/lib/libadsprpc.so* "${DEPLOY_DIR}/usr/lib/" || true
 # ─────────────────────────────────────────────────────────────────────────────
 # Cleanup
 # ─────────────────────────────────────────────────────────────────────────────
+mkdir -p "${DEPLOY_DIR}/usr/share/licenses/fastrpc"
+cp /tmp/fastrpc/LICENSE* "${DEPLOY_DIR}/usr/share/licenses/fastrpc/"
 rm -rf /tmp/fastrpc
 
 echo "✓ fastrpc build complete"

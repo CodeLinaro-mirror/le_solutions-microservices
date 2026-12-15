@@ -408,6 +408,9 @@ fi
 # Cleanup
 # ─────────────────────────────────────────────────────────────────────────────
 echo "Cleaning up build artifacts..."
+mkdir -p "${DEPLOY_DIR}/usr/share/licenses/llama.cpp"
+cp /build/llama.cpp/LICENSE "${DEPLOY_DIR}/usr/share/licenses/llama.cpp/"
+cp -r /build/llama.cpp/licenses/. "${DEPLOY_DIR}/usr/share/licenses/llama.cpp/" 2>/dev/null || true
 rm -rf /build/llama.cpp
 
 # The Hexagon SDK and Tools (~1GB+ combined between the SDK zip contents and

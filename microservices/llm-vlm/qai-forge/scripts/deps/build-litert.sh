@@ -330,7 +330,8 @@ fi
 # Stage LiteRT shared libraries, plugins, binaries, and public headers
 # ─────────────────────────────────────────────────────────────────────────────
 echo "Staging LiteRT artifacts to ${LITERT_DEPLOY_DIR}..."
-mkdir -p "${LITERT_DEPLOY_DIR}/lib" "${LITERT_DEPLOY_DIR}/bin" "${LITERT_DEPLOY_DIR}/include"
+mkdir -p "${LITERT_DEPLOY_DIR}/lib" "${LITERT_DEPLOY_DIR}/bin" "${LITERT_DEPLOY_DIR}/include" "${LITERT_DEPLOY_DIR}/share/licenses/litert"
+cp "${LITERT_SRC_DIR}/LICENSE" "${LITERT_DEPLOY_DIR}/share/licenses/litert/"
 
 if [ "${BUILD_ARCH}" = "arm64" ]; then
     bazel cquery \
